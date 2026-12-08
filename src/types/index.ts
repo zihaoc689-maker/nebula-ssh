@@ -1,0 +1,311 @@
+export type AuthMethod = "password" | "publicKey" | "agent";
+
+export interface ProxyJumpHop {
+  id: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  privateKeyPath?: string | null;
+  hasPassword: boolean;
+  hasPassphrase: boolean;
+}
+
+export type PortForwardKind = "local" | "remote" | "dynamic";
+
+export interface PortForwardRule {
+  id: string;
+  name: string;
+  kind: PortForwardKind;
+  bindHost: string;
+  bindPort: number;
+  targetHost: string;
+  targetPort: number;
+  autoStart: boolean;
+}
+
+export type PortForwardRuntimeStatus = "stopped" | "listening" | "error";
+
+export interface PortForwardState {
+  rule: PortForwardRule;
+  status: PortForwardRuntimeStatus;
+  error?: string | null;
+}
+
+export interface Session {
+  id: string;
+  name: string;
+  groupId: string | null;
+  sortOrder: number;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  privateKeyPath?: string | null;
+  hasPassword: boolean;
+  hasPassphrase: boolean;
+  proxyJumps: ProxyJumpHop[];
+  portForwards: PortForwardRule[];
+  reconnectAttempts: number;
+  reconnectIntervalMs: number;
+  keepaliveIntervalSec: number;
+  notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HopSecretInput {
+  hopId: string;
+  password?: string;
+  clearPassword?: boolean;
+  passphrase?: string;
+  clearPassphrase?: boolean;
+}
+
+export interface SessionSecretInput {
+  password?: string;
+  clearPassword?: boolean;
+  passphrase?: string;
+  clearPassphrase?: boolean;
+  hopSecrets?: HopSecretInput[];
+}
+
+export interface SessionGroup {
+  id: string;
+  name: string;
+  parentId: string | null;
+  sortOrder: number;
+  collapsed: boolean;
+}
+
+export type SnippetScope = "global" | "session";
+
+export interface Snippet {
+  id: string;
+  name: string;
+  command: string;
+  description?: string | null;
+  scope: SnippetScope;
+  sessionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HistoryEntry {
+  id: number;
+  sessionId?: string | null;
+  sessionName: string;
+  command: string;
+  executedAt: string;
+}
+
+export type AppTheme =
+  | "dark"
+  | "nord-dark"
+  | "catppuccin-dark"
+  | "dracula-dark"
+  | "light"
+  | "github-light"
+  | "rose-dawn"
+  | "everforest-light";
+export type CursorStyle = "block" | "underline" | "bar";
+
+export interface AppSettings {
+  theme: AppTheme;
+  terminalScheme: string;
+  uiFontFamily: string;
+  uiFontSize: number;
+  fontFamily: string;
+  fontSize: number;
+  lineHeight: number;
+  cursorStyle: CursorStyle;
+  cursorBlink: boolean;
+  scrollback: number;
+  copyOnSelect: boolean;
+  webglEnabled: boolean;
+  opacity: number;
+  blur: number;
+  animationsEnabled: boolean;
+  animationSpeed: number;
+  defaultReconnectAttempts: number;
+  defaultReconnectIntervalMs: number;
+}
+
+export type ConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "authenticating"
+  | "connected"
+  | "reconnecting";
+
+export interface ConnectionStateEvent {
+  connectionId: string;
+  state: ConnectionState;
+  message?: string | null;
+  attempt?: number | null;
+  maxAttempts?: number | null;
+}
+
+export interface TerminalOutputEvent {
+  connectionId: string;
+  dataBase64: string;
+}
+
+export interface KnownHostEntry {
+  hostPort: string;
+  keyType: string;
+  fingerprint: string;
+  publicKeyBase64: string;
+  addedAt: string;
+}
+
+export interface HostKeyPromptEvent {
+  requestId: string;
+  connectionId: string;
+  host: string;
+  port: number;
+  hopLabel?: string | null;
+  keyType: string;
+  fingerprint: string;
+  previousFingerprint?: string | null;
+  isMismatch: boolean;
+}
+
+export interface ConnectionInfo {
+  connectionId: string;
+  sessionId?: string | null;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  state: ConnectionState;
+  connectedAt?: string | null;
+  proxyJumps: string[];
+  serverBanner?: string | null;
+}
+
+export interface SftpEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  size: number;
+  permissions: number;
+  permissionsStr: string;
+  modifiedAt?: number | null;
+}
+
+export interface DirListingResponse {
+  path: string;
+  entries: SftpEntry[];
+}
+
+export type TransferDirection = "upload" | "download";
+export type TransferStatus =
+  | "queued"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface TransferTask {
+  id: string;
+  connectionId: string;
+  direction: TransferDirection;
+  localPath: string;
+  remotePath: string;
+  fileName: string;
+  totalBytes: number;
+  transferredBytes: number;
+  speedBytesPerSec: number;
+  status: TransferStatus;
+  error?: string | null;
+}
+
+export interface ParsedSshConfigHost {
+  alias: string;
+  hostName: string;
+  port: number;
+  user: string;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+}
+
+export interface TestConnectionResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface QuickConnectRequest {
+  connectionId: string;
+  target: string;
+  authMethod?: AuthMethod;
+  password?: string;
+  privateKeyPath?: string;
+  passphrase?: string;
+  cols: number;
+  rows: number;
+}
+
+export type SplitDirection = "vertical" | "horizontal";
+
+export interface TerminalPaneModel {
+  id: string;
+  connectionId: string;
+  sessionId: string | null;
+  title: string;
+  host: string;
+  port: number;
+  username: string;
+  authMethod: AuthMethod;
+  proxyJumps: string[];
+  state: ConnectionState;
+  statusMessage?: string | null;
+  reconnectAttempt?: number | null;
+  reconnectMax?: number | null;
+  connectedAt?: string | null;
+  searchOpen: boolean;
+  themeOverride?: "dark" | "light" | null;
+  currentCwd?: string | null;
+  closing?: boolean;
+}
+
+export interface PendingSplitSlot {
+  side: "left" | "right" | "top" | "bottom";
+  direction: SplitDirection;
+  preferredTabId?: string | null;
+}
+
+export interface WorkspaceTab {
+  id: string;
+  title: string;
+  panes: TerminalPaneModel[];
+  splitDirection: SplitDirection;
+  activePaneId: string;
+  broadcastEnabled: boolean;
+  broadcastPaneIds: string[];
+  colRatio: number;
+  rowRatio: number;
+  pendingSplit?: PendingSplitSlot | null;
+  closing?: boolean;
+}
+
+export type RightPanelTab = "sftp" | "portForward" | "connectionInfo";
+export type BottomPanelTab = "history" | "broadcast";
+
+export interface RemoteEditorState {
+  connectionId: string;
+  remotePath: string;
+  fileName: string;
+  content: string;
+}
+
+export interface ChmodModalState {
+  connectionId: string;
+  remotePath: string;
+  fileName: string;
+  currentMode: number;
+}

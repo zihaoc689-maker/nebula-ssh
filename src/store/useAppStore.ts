@@ -1,0 +1,1332 @@
+import { create } from "zustand";
+import { api, isTauriRuntime } from "../lib/tauri";
+import { clearTerminalBuffer } from "../lib/terminalBuffer";
+import { getTerminalScheme } from "../lib/themes";
+import type {
+  AppSettings,
+  AuthMethod,
+  BottomPanelTab,
+  ChmodModalState,
+  ConnectionStateEvent,
+  HistoryEntry,
+  HostKeyPromptEvent,
+  PortForwardState,
+  RemoteEditorState,
+  RightPanelTab,
+  Session,
+  SessionGroup,
+  SessionSecretInput,
+  Snippet,
+  SplitDirection,
+  TerminalPaneModel,
+  TransferTask,
+  WorkspaceTab,
+} from "../types";
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: "dark",
+  terminalScheme: "tokyo-night",
+  uiFontFamily:
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+  uiFontSize: 13,
+  fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Consolas, monospace",
+  fontSize: 14,
+  lineHeight: 1.35,
+  cursorStyle: "block",
+  cursorBlink: true,
+  scrollback: 10000,
+  copyOnSelect: true,
+  webglEnabled: false,
+  opacity: 1,
+  blur: 0,
+  animationsEnabled: true,
+  animationSpeed: 1.0,
+  defaultReconnectAttempts: 3,
+  defaultReconnectIntervalMs: 2000,
+};
+
+function uid(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `id-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+export interface ToastMessage {
+  id: string;
+  kind: "info" | "success" | "warning" | "error";
+  text: string;
+  detail?: string;
+  actionLabel?: string;
+  onClick?: () => void;
+  closing?: boolean;
+}
+
+interface AppStoreState {
+  // Persistent data
+  groups: SessionGroup[];
+  sessions: Session[];
+  snippets: Snippet[];
+  history: HistoryEntry[];
+  settings: AppSettings;
+
+  // Workspace tabs & splits
+  tabs: WorkspaceTab[];
+  activeTabId: string | null;
+
+  // Live runtime state
+  portForwardsByConn: Record<string, PortForwardState[]>;
+  transfers: TransferTask[];
+  hostKeyQueue: HostKeyPromptEvent[];
+  toasts: ToastMessage[];
+
+  // Layout panels & resizable dimensions
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  rightPanelOpen: boolean;
+  rightPanelWidth: number;
+  rightPanelTab: RightPanelTab;
+  bottomPanelOpen: boolean;
+  bottomPanelHeight: number;
+  bottomPanelTab: BottomPanelTab;
+  sftpFollowTerminal: boolean;
+
+  // Modals
+  sessionModalOpen: boolean;
+  editingSession: Session | null;
+  defaultGroupIdForNewSession: string | null;
+  snippetModalOpen: boolean;
+  editingSnippet: Snippet | null;
+  snippetParamModal: Snippet | null;
+  settingsModalOpen: boolean;
+  commandPaletteOpen: boolean;
+  sshConfigImportOpen: boolean;
+  remoteEditor: RemoteEditorState | null;
+  chmodModal: ChmodModalState | null;
+
+  // Bootstrap & Events
+  bootstrap: () => Promise<void>;
+  pushToast: (
+    kind: ToastMessage["kind"],
+    text: string,
+    opts?: { detail?: string; actionLabel?: string; onClick?: () => void; durationMs?: number }
+  ) => void;
+  dismissToast: (id: string) => void;
+
+  // Sessions & Groups CRUD
+  saveSession: (session: Session, secrets?: SessionSecretInput) => Promise<Session>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  saveGroup: (group: SessionGroup) => Promise<SessionGroup>;
+  deleteGroup: (groupId: string) => Promise<void>;
+  toggleGroupCollapsed: (groupId: string) => Promise<void>;
+  reorderTree: (groups: SessionGroup[], sessions: Session[]) => Promise<void>;
+  setSessionsAndGroups: (groups: SessionGroup[], sessions: Session[]) => void;
+
+  // Snippets & History
+  saveSnippet: (snippet: Snippet) => Promise<void>;
+  deleteSnippet: (snippetId: string) => Promise<void>;
+  refreshHistory: (sessionId: string | null, query: string) => Promise<void>;
+  recordCommandHistory: (
+    sessionId: string | null,
+    sessionName: string,
+    command: string
+  ) => Promise<void>;
+  deleteHistoryEntry: (id: number) => Promise<void>;
+  clearHistory: (sessionId: string | null) => Promise<void>;
+
+  // Settings
+  updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+
+  // Connections & Tabs/Splits
+  openSessionInTab: (session: Session) => Promise<void>;
+  openQuickConnect: (
+    target: string,
+    opts?: {
+      authMethod?: AuthMethod;
+      password?: string;
+      privateKeyPath?: string;
+      passphrase?: string;
+    }
+  ) => Promise<void>;
+  splitActiveTab: (direction: SplitDirection, session?: Session) => Promise<void>;
+  closeTab: (tabId: string) => Promise<void>;
+  reorderTabs: (fromTabId: string, toTabId: string, position: "before" | "after") => void;
+  mergeTabIntoSplit: (
+    sourceTabId: string,
+    targetTabId: string,
+    placement: "right" | "bottom" | "left"
+  ) => void;
+  startPendingSplitFromTab: (
+    tabId: string,
+    placement: "right" | "bottom" | "left",
+    preferredTabId?: string | null
+  ) => void;
+  assignTabToPendingSplit: (targetTabId: string, sourceTabId: string) => void;
+  assignSessionToPendingSplit: (targetTabId: string, session: Session) => Promise<void>;
+  cancelPendingSplit: (tabId: string) => void;
+  swapPanes: (tabId: string, fromPaneId: string, toPaneId: string) => void;
+  rearrangeTwoPaneSplit: (
+    tabId: string,
+    draggedPaneId: string,
+    placement: "left" | "right" | "top" | "bottom"
+  ) => void;
+  detachPaneToTab: (tabId: string, paneId: string, insertIndex?: number) => void;
+  closePane: (tabId: string, paneId: string) => Promise<void>;
+  setActiveTab: (tabId: string) => void;
+  setActivePane: (tabId: string, paneId: string) => void;
+  cyclePaneFocus: (delta: 1 | -1) => void;
+  togglePaneSearch: (paneId?: string) => void;
+  togglePaneThemeMode: (tabId: string, paneId: string) => void;
+  updatePaneCwd: (connectionId: string, cwd: string) => void;
+  setTabSplitRatios: (tabId: string, ratios: { colRatio?: number; rowRatio?: number }) => void;
+  reconnectPane: (paneId: string) => Promise<void>;
+  disconnectPane: (paneId: string) => Promise<void>;
+  sendCommandToActiveTarget: (command: string, appendNewline?: boolean) => Promise<void>;
+
+  // Broadcast
+  toggleBroadcast: (tabId?: string) => void;
+  togglePaneBroadcastMembership: (tabId: string, paneId: string) => void;
+
+  // Runtime event handlers
+  handleConnectionStateEvent: (event: ConnectionStateEvent) => void;
+  enqueueHostKeyPrompt: (event: HostKeyPromptEvent) => void;
+  resolveHostKeyPrompt: (requestId: string, accept: boolean) => Promise<void>;
+  setPortForwards: (connectionId: string, forwards: PortForwardState[]) => void;
+  upsertTransfer: (task: TransferTask) => void;
+  refreshTransfers: () => Promise<void>;
+
+  // Layout toggles & resizers
+  toggleSidebar: () => void;
+  setSidebarWidth: (width: number) => void;
+  setRightPanel: (open: boolean, tab?: RightPanelTab) => void;
+  setRightPanelWidth: (width: number) => void;
+  setBottomPanel: (open: boolean, tab?: BottomPanelTab) => void;
+  setBottomPanelHeight: (height: number) => void;
+  setSftpFollowTerminal: (follow: boolean) => void;
+
+  // Modal controls
+  openSessionModal: (session?: Session | null, defaultGroupId?: string | null) => void;
+  closeSessionModal: () => void;
+  openSnippetModal: (snippet?: Snippet | null) => void;
+  closeSnippetModal: () => void;
+  setSnippetParamModal: (snippet: Snippet | null) => void;
+  setSettingsModalOpen: (open: boolean) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  setSshConfigImportOpen: (open: boolean) => void;
+  setRemoteEditor: (state: RemoteEditorState | null) => void;
+  setChmodModal: (state: ChmodModalState | null) => void;
+
+  // Selectors
+  getActiveTab: () => WorkspaceTab | null;
+  getActivePane: () => TerminalPaneModel | null;
+}
+
+function getAnimDurationMs(settings: AppSettings): number {
+  if (!settings.animationsEnabled) return 0;
+  const speed = Math.min(2.5, Math.max(0.4, settings.animationSpeed || 1.0));
+  return Math.round(260 / speed);
+}
+
+function getAnimExitMs(settings: AppSettings): number {
+  if (!settings.animationsEnabled) return 0;
+  const speed = Math.min(2.5, Math.max(0.4, settings.animationSpeed || 1.0));
+  return Math.round(210 / speed);
+}
+
+function applyThemeToDom(settings: AppSettings) {
+  const root = document.documentElement;
+  root.setAttribute("data-theme", settings.theme);
+  root.setAttribute("data-animations", settings.animationsEnabled ? "on" : "off");
+  const uiSize = Math.min(20, Math.max(11, settings.uiFontSize || 13));
+  root.style.setProperty("--ui-font-family", settings.uiFontFamily || DEFAULT_SETTINGS.uiFontFamily);
+  root.style.setProperty("--ui-font-size", `${uiSize}px`);
+  // Scale root rem proportionally so all Tailwind rem typography scales harmoniously across the whole UI
+  root.style.fontSize = `${((uiSize / 13) * 16).toFixed(2)}px`;
+  const animMs = getAnimDurationMs(settings);
+  const exitMs = getAnimExitMs(settings);
+  root.style.setProperty("--anim-duration", `${animMs}ms`);
+  root.style.setProperty("--anim-duration-exit", `${exitMs}ms`);
+  root.style.setProperty("--anim-duration-fast", `${Math.round(animMs * 0.72)}ms`);
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  groups: [],
+  sessions: [],
+  snippets: [],
+  history: [],
+  settings: DEFAULT_SETTINGS,
+
+  tabs: [],
+  activeTabId: null,
+
+  portForwardsByConn: {},
+  transfers: [],
+  hostKeyQueue: [],
+  toasts: [],
+
+  sidebarOpen: true,
+  sidebarWidth: 260,
+  rightPanelOpen: false,
+  rightPanelWidth: 320,
+  rightPanelTab: "sftp",
+  bottomPanelOpen: false,
+  bottomPanelHeight: 220,
+  bottomPanelTab: "history",
+  sftpFollowTerminal: false,
+
+  sessionModalOpen: false,
+  editingSession: null,
+  defaultGroupIdForNewSession: null,
+  snippetModalOpen: false,
+  editingSnippet: null,
+  snippetParamModal: null,
+  settingsModalOpen: false,
+  commandPaletteOpen: false,
+  sshConfigImportOpen: false,
+  remoteEditor: null,
+  chmodModal: null,
+
+  bootstrap: async () => {
+    if (!isTauriRuntime()) {
+      applyThemeToDom(DEFAULT_SETTINGS);
+      return;
+    }
+    try {
+      const [sg, snippets, settings, history, transfers] = await Promise.all([
+        api.listSessionsAndGroups(),
+        api.listSnippets(),
+        api.getSettings(),
+        api.searchHistory(null, "", 200),
+        api.sftpListTransfers(),
+      ]);
+      const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...settings };
+      applyThemeToDom(mergedSettings);
+      set({
+        groups: sg.groups,
+        sessions: sg.sessions,
+        snippets,
+        settings: mergedSettings,
+        history,
+        transfers,
+      });
+    } catch (err) {
+      get().pushToast("error", `初始化加载失败: ${String(err)}`);
+    }
+  },
+
+  pushToast: (kind, text, opts) => {
+    const id = uid();
+    set((s) => ({
+      toasts: [
+        ...s.toasts.slice(-3),
+        {
+          id,
+          kind,
+          text,
+          detail: opts?.detail,
+          actionLabel: opts?.actionLabel,
+          onClick: opts?.onClick,
+        },
+      ],
+    }));
+    setTimeout(() => {
+      get().dismissToast(id);
+    }, opts?.durationMs ?? 3800);
+  },
+
+  dismissToast: (id) => {
+    const existing = get().toasts.find((t) => t.id === id);
+    if (!existing || existing.closing) return;
+    const exitMs = getAnimExitMs(get().settings);
+    if (exitMs <= 0) {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+      return;
+    }
+    set((s) => ({
+      toasts: s.toasts.map((t) => (t.id === id ? { ...t, closing: true } : t)),
+    }));
+    setTimeout(() => {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    }, exitMs + 40);
+  },
+
+  saveSession: async (session, secrets) => {
+    const saved = await api.saveSession(session, secrets);
+    set((s) => {
+      const exists = s.sessions.some((x) => x.id === saved.id);
+      return {
+        sessions: exists
+          ? s.sessions.map((x) => (x.id === saved.id ? saved : x))
+          : [...s.sessions, saved],
+      };
+    });
+    return saved;
+  },
+
+  deleteSession: async (sessionId) => {
+    await api.deleteSession(sessionId);
+    set((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId) }));
+  },
+
+  saveGroup: async (group) => {
+    const saved = await api.saveGroup(group);
+    set((s) => {
+      const exists = s.groups.some((x) => x.id === saved.id);
+      return {
+        groups: exists
+          ? s.groups.map((x) => (x.id === saved.id ? saved : x))
+          : [...s.groups, saved],
+      };
+    });
+    return saved;
+  },
+
+  deleteGroup: async (groupId) => {
+    await api.deleteGroup(groupId);
+    const { groups, sessions } = await api.listSessionsAndGroups();
+    set({ groups, sessions });
+  },
+
+  toggleGroupCollapsed: async (groupId) => {
+    const target = get().groups.find((g) => g.id === groupId);
+    if (!target) return;
+    const updated = { ...target, collapsed: !target.collapsed };
+    set((s) => ({
+      groups: s.groups.map((g) => (g.id === groupId ? updated : g)),
+    }));
+    if (isTauriRuntime()) {
+      await api.saveGroup(updated).catch(() => {});
+    }
+  },
+
+  reorderTree: async (groups, sessions) => {
+    set({ groups, sessions });
+    if (isTauriRuntime()) {
+      await api.reorderTree(groups, sessions);
+    }
+  },
+
+  setSessionsAndGroups: (groups, sessions) => set({ groups, sessions }),
+
+  saveSnippet: async (snippet) => {
+    const saved = await api.saveSnippet(snippet);
+    set((s) => {
+      const exists = s.snippets.some((x) => x.id === saved.id);
+      return {
+        snippets: exists
+          ? s.snippets.map((x) => (x.id === saved.id ? saved : x))
+          : [...s.snippets, saved],
+      };
+    });
+  },
+
+  deleteSnippet: async (snippetId) => {
+    await api.deleteSnippet(snippetId);
+    set((s) => ({ snippets: s.snippets.filter((x) => x.id !== snippetId) }));
+  },
+
+  refreshHistory: async (sessionId, query) => {
+    if (!isTauriRuntime()) return;
+    const history = await api.searchHistory(sessionId, query, 200);
+    set({ history });
+  },
+
+  recordCommandHistory: async (sessionId, sessionName, command) => {
+    const cleaned = command.trim();
+    if (!cleaned || !isTauriRuntime()) return;
+    try {
+      const entry = await api.addHistoryEntry(sessionId, sessionName, cleaned);
+      set((s) => ({ history: [entry, ...s.history.slice(0, 199)] }));
+    } catch {
+      // ignore non-critical history errors
+    }
+  },
+
+  deleteHistoryEntry: async (id) => {
+    await api.deleteHistoryEntry(id);
+    set((s) => ({ history: s.history.filter((h) => h.id !== id) }));
+  },
+
+  clearHistory: async (sessionId) => {
+    await api.clearHistory(sessionId);
+    set((s) => ({
+      history: sessionId ? s.history.filter((h) => h.sessionId !== sessionId) : [],
+    }));
+  },
+
+  updateSettings: async (partial) => {
+    const merged = { ...get().settings, ...partial };
+    applyThemeToDom(merged);
+    set({ settings: merged });
+    if (isTauriRuntime()) {
+      await api.saveSettings(merged);
+    }
+  },
+
+  openSessionInTab: async (session) => {
+    const tabId = uid();
+    const paneId = uid();
+    const connectionId = uid();
+    const pane: TerminalPaneModel = {
+      id: paneId,
+      connectionId,
+      sessionId: session.id,
+      title: session.name,
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      authMethod: session.authMethod,
+      proxyJumps: session.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
+      state: "connecting",
+      searchOpen: false,
+    };
+    const tab: WorkspaceTab = {
+      id: tabId,
+      title: session.name,
+      panes: [pane],
+      splitDirection: "vertical",
+      activePaneId: paneId,
+      broadcastEnabled: false,
+      broadcastPaneIds: [paneId],
+      colRatio: 50,
+      rowRatio: 50,
+    };
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tabId,
+    }));
+
+    try {
+      await api.connectSession(connectionId, session.id, 100, 32);
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+      get().pushToast("error", `连接失败: ${String(err)}`);
+    }
+  },
+
+  openQuickConnect: async (target, opts) => {
+    const trimmed = target.trim();
+    if (!trimmed) return;
+
+    const atIdx = trimmed.indexOf("@");
+    const username = atIdx >= 0 ? trimmed.slice(0, atIdx) : "root";
+    const hostPort = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
+    const colonIdx = hostPort.lastIndexOf(":");
+    const host = colonIdx > 0 ? hostPort.slice(0, colonIdx) : hostPort;
+    const port = colonIdx > 0 ? Number(hostPort.slice(colonIdx + 1)) || 22 : 22;
+
+    const tabId = uid();
+    const paneId = uid();
+    const connectionId = uid();
+    const title = `${username}@${host}:${port}`;
+    const pane: TerminalPaneModel = {
+      id: paneId,
+      connectionId,
+      sessionId: null,
+      title,
+      host,
+      port,
+      username,
+      authMethod: opts?.authMethod ?? (opts?.password ? "password" : "agent"),
+      proxyJumps: [],
+      state: "connecting",
+      searchOpen: false,
+    };
+    const tab: WorkspaceTab = {
+      id: tabId,
+      title,
+      panes: [pane],
+      splitDirection: "vertical",
+      activePaneId: paneId,
+      broadcastEnabled: false,
+      broadcastPaneIds: [paneId],
+      colRatio: 50,
+      rowRatio: 50,
+    };
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tabId,
+    }));
+
+    try {
+      await api.connectQuick({
+        connectionId,
+        target: trimmed,
+        authMethod: opts?.authMethod,
+        password: opts?.password,
+        privateKeyPath: opts?.privateKeyPath,
+        passphrase: opts?.passphrase,
+        cols: 100,
+        rows: 32,
+      });
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+      get().pushToast("error", `快速连接失败: ${String(err)}`);
+    }
+  },
+
+  splitActiveTab: async (direction, targetSession) => {
+    const tab = get().getActiveTab();
+    if (!tab) {
+      if (targetSession) {
+        await get().openSessionInTab(targetSession);
+      } else {
+        get().pushToast("warning", "请先打开一个会话再执行分屏");
+      }
+      return;
+    }
+    if (tab.panes.length >= 4) {
+      get().pushToast("warning", "单个标签页最多支持 4 个分屏");
+      return;
+    }
+
+    const activePane = tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0]!;
+    const sourceSession =
+      targetSession ??
+      (activePane.sessionId
+        ? get().sessions.find((s) => s.id === activePane.sessionId)
+        : undefined);
+
+    const paneId = uid();
+    const connectionId = uid();
+    const newPane: TerminalPaneModel = sourceSession
+      ? {
+          id: paneId,
+          connectionId,
+          sessionId: sourceSession.id,
+          title: sourceSession.name,
+          host: sourceSession.host,
+          port: sourceSession.port,
+          username: sourceSession.username,
+          authMethod: sourceSession.authMethod,
+          proxyJumps: sourceSession.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
+          state: "connecting",
+          searchOpen: false,
+        }
+      : {
+          id: paneId,
+          connectionId,
+          sessionId: null,
+          title: activePane.title,
+          host: activePane.host,
+          port: activePane.port,
+          username: activePane.username,
+          authMethod: activePane.authMethod,
+          proxyJumps: [],
+          state: "connecting",
+          searchOpen: false,
+        };
+
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tab.id
+          ? {
+              ...t,
+              splitDirection: direction,
+              panes: [...t.panes, newPane],
+              activePaneId: paneId,
+              broadcastPaneIds: [...t.broadcastPaneIds, paneId],
+            }
+          : t
+      ),
+    }));
+
+    try {
+      if (sourceSession) {
+        await api.connectSession(connectionId, sourceSession.id, 80, 24);
+      } else {
+        await api.connectQuick({
+          connectionId,
+          target: `${activePane.username}@${activePane.host}:${activePane.port}`,
+          authMethod: activePane.authMethod,
+          cols: 80,
+          rows: 24,
+        });
+      }
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+    }
+  },
+
+  closeTab: async (tabId) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab || tab.closing) return;
+    const exitMs = getAnimExitMs(get().settings);
+    if (exitMs > 0) {
+      set((s) => ({
+        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, closing: true } : t)),
+      }));
+      await new Promise((r) => setTimeout(r, exitMs + 25));
+    }
+    await Promise.all(
+      tab.panes.map((p) => {
+        clearTerminalBuffer(p.connectionId);
+        return api.disconnectConnection(p.connectionId).catch(() => {});
+      })
+    );
+    set((s) => {
+      const remaining = s.tabs.filter((t) => t.id !== tabId);
+      const nextActive =
+        s.activeTabId === tabId ? remaining[remaining.length - 1]?.id ?? null : s.activeTabId;
+      return { tabs: remaining, activeTabId: nextActive };
+    });
+  },
+
+  reorderTabs: (fromTabId, toTabId, position) => {
+    if (fromTabId === toTabId) return;
+    set((s) => {
+      const fromIdx = s.tabs.findIndex((t) => t.id === fromTabId);
+      const toIdx = s.tabs.findIndex((t) => t.id === toTabId);
+      if (fromIdx < 0 || toIdx < 0) return s;
+      const next = [...s.tabs];
+      const [moved] = next.splice(fromIdx, 1);
+      if (!moved) return s;
+      const updatedTargetIdx = next.findIndex((t) => t.id === toTabId);
+      const insertAt = position === "after" ? updatedTargetIdx + 1 : updatedTargetIdx;
+      next.splice(insertAt, 0, moved);
+      return { tabs: next };
+    });
+  },
+
+  mergeTabIntoSplit: (sourceTabId, targetTabId, placement) => {
+    if (sourceTabId === targetTabId) return;
+    const { tabs } = get();
+    const sourceTab = tabs.find((t) => t.id === sourceTabId);
+    const targetTab = tabs.find((t) => t.id === targetTabId);
+    if (!sourceTab || !targetTab) return;
+
+    if (targetTab.panes.length + sourceTab.panes.length > 4) {
+      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      return;
+    }
+
+    const nextDirection: SplitDirection = placement === "bottom" ? "horizontal" : "vertical";
+    const mergedPanes =
+      placement === "left"
+        ? [...sourceTab.panes, ...targetTab.panes]
+        : [...targetTab.panes, ...sourceTab.panes];
+
+    const uniqueNames = Array.from(new Set(mergedPanes.map((p) => p.title)));
+    const mergedTitle =
+      uniqueNames.length <= 2
+        ? uniqueNames.join(" + ")
+        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+
+    const mergedBroadcastIds = Array.from(
+      new Set([...targetTab.broadcastPaneIds, ...sourceTab.panes.map((p) => p.id)])
+    );
+
+    set((s) => ({
+      tabs: s.tabs
+        .filter((t) => t.id !== sourceTabId)
+        .map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                title: mergedTitle,
+                panes: mergedPanes,
+                splitDirection: nextDirection,
+                activePaneId: sourceTab.activePaneId,
+                broadcastPaneIds: mergedBroadcastIds,
+                colRatio: 50,
+                rowRatio: 50,
+                pendingSplit: null,
+              }
+            : t
+        ),
+      activeTabId: targetTabId,
+    }));
+  },
+
+  startPendingSplitFromTab: (tabId, placement, preferredTabId = null) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.panes.length >= 4) {
+      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      return;
+    }
+    const direction: SplitDirection = placement === "bottom" ? "horizontal" : "vertical";
+    // The dragged tab occupies `placement`; the picker opens on the opposite side
+    const oppositeSide: "left" | "right" | "top" | "bottom" =
+      placement === "right" ? "left" : placement === "left" ? "right" : "top";
+
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              splitDirection: direction,
+              colRatio: 50,
+              rowRatio: 50,
+              pendingSplit: {
+                side: oppositeSide,
+                direction,
+                preferredTabId,
+              },
+            }
+          : t
+      ),
+      activeTabId: tabId,
+    }));
+  },
+
+  assignTabToPendingSplit: (targetTabId, sourceTabId) => {
+    if (targetTabId === sourceTabId) return;
+    const { tabs } = get();
+    const targetTab = tabs.find((t) => t.id === targetTabId);
+    const sourceTab = tabs.find((t) => t.id === sourceTabId);
+    if (!targetTab || !sourceTab || !targetTab.pendingSplit) return;
+
+    if (targetTab.panes.length + sourceTab.panes.length > 4) {
+      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      return;
+    }
+
+    const { side, direction } = targetTab.pendingSplit;
+    const prepend = side === "left" || side === "top";
+    const mergedPanes = prepend
+      ? [...sourceTab.panes, ...targetTab.panes]
+      : [...targetTab.panes, ...sourceTab.panes];
+
+    const uniqueNames = Array.from(new Set(mergedPanes.map((p) => p.title)));
+    const mergedTitle =
+      uniqueNames.length <= 2
+        ? uniqueNames.join(" + ")
+        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+
+    const mergedBroadcastIds = Array.from(
+      new Set([...targetTab.broadcastPaneIds, ...sourceTab.panes.map((p) => p.id)])
+    );
+
+    set((s) => ({
+      tabs: s.tabs
+        .filter((t) => t.id !== sourceTabId)
+        .map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                title: mergedTitle,
+                panes: mergedPanes,
+                splitDirection: direction,
+                activePaneId: sourceTab.activePaneId,
+                broadcastPaneIds: mergedBroadcastIds,
+                pendingSplit: null,
+              }
+            : t
+        ),
+      activeTabId: targetTabId,
+    }));
+  },
+
+  assignSessionToPendingSplit: async (targetTabId, session) => {
+    const targetTab = get().tabs.find((t) => t.id === targetTabId);
+    if (!targetTab || !targetTab.pendingSplit) return;
+    if (targetTab.panes.length >= 4) {
+      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      return;
+    }
+
+    const { side, direction } = targetTab.pendingSplit;
+    const prepend = side === "left" || side === "top";
+    const paneId = uid();
+    const connectionId = uid();
+    const newPane: TerminalPaneModel = {
+      id: paneId,
+      connectionId,
+      sessionId: session.id,
+      title: session.name,
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      authMethod: session.authMethod,
+      proxyJumps: session.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
+      state: "connecting",
+      searchOpen: false,
+    };
+
+    const nextPanes = prepend
+      ? [newPane, ...targetTab.panes]
+      : [...targetTab.panes, newPane];
+    const uniqueNames = Array.from(new Set(nextPanes.map((p) => p.title)));
+    const nextTitle =
+      uniqueNames.length <= 2
+        ? uniqueNames.join(" + ")
+        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === targetTabId
+          ? {
+              ...t,
+              title: nextTitle,
+              panes: nextPanes,
+              splitDirection: direction,
+              activePaneId: paneId,
+              broadcastPaneIds: [...t.broadcastPaneIds, paneId],
+              pendingSplit: null,
+            }
+          : t
+      ),
+      activeTabId: targetTabId,
+    }));
+
+    try {
+      await api.connectSession(connectionId, session.id, 80, 24);
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+    }
+  },
+
+  cancelPendingSplit: (tabId) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, pendingSplit: null } : t)),
+    })),
+
+  swapPanes: (tabId, fromPaneId, toPaneId) => {
+    if (fromPaneId === toPaneId) return;
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId) return t;
+        const fromIdx = t.panes.findIndex((p) => p.id === fromPaneId);
+        const toIdx = t.panes.findIndex((p) => p.id === toPaneId);
+        if (fromIdx < 0 || toIdx < 0) return t;
+        const nextPanes = [...t.panes];
+        const tmp = nextPanes[fromIdx]!;
+        nextPanes[fromIdx] = nextPanes[toIdx]!;
+        nextPanes[toIdx] = tmp;
+        const uniqueNames = Array.from(new Set(nextPanes.map((p) => p.title)));
+        const nextTitle =
+          uniqueNames.length <= 2
+            ? uniqueNames.join(" + ")
+            : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+        return {
+          ...t,
+          title: nextTitle,
+          panes: nextPanes,
+          activePaneId: fromPaneId,
+        };
+      }),
+    }));
+  },
+
+  rearrangeTwoPaneSplit: (tabId, draggedPaneId, placement) => {
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId || t.panes.length !== 2) return t;
+        const dragged = t.panes.find((p) => p.id === draggedPaneId);
+        const other = t.panes.find((p) => p.id !== draggedPaneId);
+        if (!dragged || !other) return t;
+
+        const nextDirection: SplitDirection =
+          placement === "left" || placement === "right" ? "vertical" : "horizontal";
+        const nextPanes =
+          placement === "left" || placement === "top" ? [dragged, other] : [other, dragged];
+        const uniqueNames = Array.from(new Set(nextPanes.map((p) => p.title)));
+        const nextTitle = uniqueNames.join(" + ");
+
+        return {
+          ...t,
+          title: nextTitle,
+          panes: nextPanes,
+          splitDirection: nextDirection,
+          activePaneId: draggedPaneId,
+          colRatio: 50,
+          rowRatio: 50,
+        };
+      }),
+    }));
+  },
+
+  detachPaneToTab: (tabId, paneId, insertIndex) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab || tab.panes.length <= 1) return;
+    const pane = tab.panes.find((p) => p.id === paneId);
+    if (!pane) return;
+
+    const newTabId = uid();
+    const remainingPanes = tab.panes.filter((p) => p.id !== paneId);
+    const remainingNames = Array.from(new Set(remainingPanes.map((p) => p.title)));
+    const remainingTitle =
+      remainingNames.length <= 2
+        ? remainingNames.join(" + ")
+        : `${remainingNames[0]} + ${remainingNames.length - 1} 主机`;
+
+    const newTab: WorkspaceTab = {
+      id: newTabId,
+      title: pane.title,
+      panes: [pane],
+      splitDirection: "vertical",
+      activePaneId: pane.id,
+      broadcastEnabled: false,
+      broadcastPaneIds: [pane.id],
+      colRatio: 50,
+      rowRatio: 50,
+    };
+
+    set((s) => {
+      const idx = s.tabs.findIndex((t) => t.id === tabId);
+      const updatedTabs = s.tabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              title: remainingTitle,
+              panes: remainingPanes,
+              activePaneId:
+                t.activePaneId === paneId ? remainingPanes[0]!.id : t.activePaneId,
+              broadcastPaneIds: t.broadcastPaneIds.filter((id) => id !== paneId),
+            }
+          : t
+      );
+      const targetIdx =
+        insertIndex !== undefined
+          ? Math.min(updatedTabs.length, Math.max(0, insertIndex))
+          : idx + 1;
+      updatedTabs.splice(targetIdx, 0, newTab);
+      return {
+        tabs: updatedTabs,
+        activeTabId: newTabId,
+      };
+    });
+  },
+
+  closePane: async (tabId, paneId) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.panes.length <= 1) {
+      await get().closeTab(tabId);
+      return;
+    }
+    const pane = tab.panes.find((p) => p.id === paneId);
+    if (!pane || pane.closing) return;
+    const exitMs = getAnimExitMs(get().settings);
+    if (exitMs > 0) {
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                panes: t.panes.map((p) => (p.id === paneId ? { ...p, closing: true } : p)),
+              }
+            : t
+        ),
+      }));
+      await new Promise((r) => setTimeout(r, exitMs + 25));
+    }
+    clearTerminalBuffer(pane.connectionId);
+    await api.disconnectConnection(pane.connectionId).catch(() => {});
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId) return t;
+        const nextPanes = t.panes.filter((p) => p.id !== paneId);
+        return {
+          ...t,
+          panes: nextPanes,
+          activePaneId:
+            t.activePaneId === paneId ? nextPanes[nextPanes.length - 1]!.id : t.activePaneId,
+          broadcastPaneIds: t.broadcastPaneIds.filter((id) => id !== paneId),
+        };
+      }),
+    }));
+  },
+
+  setActiveTab: (tabId) => set({ activeTabId: tabId }),
+
+  setActivePane: (tabId, paneId) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, activePaneId: paneId } : t)),
+    })),
+
+  cyclePaneFocus: (delta) => {
+    const tab = get().getActiveTab();
+    if (!tab || tab.panes.length <= 1) return;
+    const idx = tab.panes.findIndex((p) => p.id === tab.activePaneId);
+    const nextIdx = (idx + delta + tab.panes.length) % tab.panes.length;
+    const nextPane = tab.panes[nextIdx];
+    if (nextPane) {
+      get().setActivePane(tab.id, nextPane.id);
+    }
+  },
+
+  togglePaneSearch: (paneId) => {
+    const tab = get().getActiveTab();
+    if (!tab) return;
+    const targetId = paneId ?? tab.activePaneId;
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id !== tab.id
+          ? t
+          : {
+              ...t,
+              panes: t.panes.map((p) =>
+                p.id === targetId ? { ...p, searchOpen: !p.searchOpen } : p
+              ),
+            }
+      ),
+    }));
+  },
+
+  togglePaneThemeMode: (tabId, paneId) => {
+    const globalIsLight = getTerminalScheme(get().settings.terminalScheme).mode === "light";
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id !== tabId
+          ? t
+          : {
+              ...t,
+              panes: t.panes.map((p) => {
+                if (p.id !== paneId) return p;
+                const currentMode = p.themeOverride ?? (globalIsLight ? "light" : "dark");
+                const nextMode = currentMode === "dark" ? "light" : "dark";
+                return { ...p, themeOverride: nextMode };
+              }),
+            }
+      ),
+    }));
+  },
+
+  updatePaneCwd: (connectionId, cwd) => {
+    const cleaned = cwd.trim();
+    if (!cleaned) return;
+    set((s) => ({
+      tabs: s.tabs.map((tab) => ({
+        ...tab,
+        panes: tab.panes.map((pane) =>
+          pane.connectionId === connectionId && pane.currentCwd !== cleaned
+            ? { ...pane, currentCwd: cleaned }
+            : pane
+        ),
+      })),
+    }));
+  },
+
+  setTabSplitRatios: (tabId, ratios) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              colRatio:
+                ratios.colRatio !== undefined
+                  ? Math.min(82, Math.max(18, ratios.colRatio))
+                  : t.colRatio,
+              rowRatio:
+                ratios.rowRatio !== undefined
+                  ? Math.min(82, Math.max(18, ratios.rowRatio))
+                  : t.rowRatio,
+            }
+          : t
+      ),
+    })),
+
+  reconnectPane: async (paneId) => {
+    const tab = get().tabs.find((t) => t.panes.some((p) => p.id === paneId));
+    const pane = tab?.panes.find((p) => p.id === paneId);
+    if (!pane) return;
+    try {
+      await api.reconnectConnection(pane.connectionId);
+    } catch (err) {
+      // If connection was already dropped from registry, reconnect fresh via session
+      if (pane.sessionId) {
+        await api.connectSession(pane.connectionId, pane.sessionId, 100, 32).catch((e) => {
+          get().pushToast("error", `重连失败: ${String(e)}`);
+        });
+      } else {
+        get().pushToast("error", `重连失败: ${String(err)}`);
+      }
+    }
+  },
+
+  disconnectPane: async (paneId) => {
+    const tab = get().tabs.find((t) => t.panes.some((p) => p.id === paneId));
+    const pane = tab?.panes.find((p) => p.id === paneId);
+    if (!pane) return;
+    clearTerminalBuffer(pane.connectionId);
+    await api.disconnectConnection(pane.connectionId).catch(() => {});
+    get().handleConnectionStateEvent({
+      connectionId: pane.connectionId,
+      state: "disconnected",
+      message: "已手动断开",
+    });
+  },
+
+  sendCommandToActiveTarget: async (command, appendNewline = true) => {
+    const tab = get().getActiveTab();
+    if (!tab) {
+      get().pushToast("warning", "没有活动的终端会话");
+      return;
+    }
+    const payload = appendNewline ? `${command}\r` : command;
+    const targets = tab.broadcastEnabled
+      ? tab.panes.filter((p) => tab.broadcastPaneIds.includes(p.id))
+      : tab.panes.filter((p) => p.id === tab.activePaneId);
+
+    for (const pane of targets) {
+      if (pane.state === "connected") {
+        await api.sendTerminalInput(pane.connectionId, payload).catch(() => {});
+        if (appendNewline) {
+          void get().recordCommandHistory(pane.sessionId, pane.title, command);
+        }
+      }
+    }
+  },
+
+  toggleBroadcast: (tabId) => {
+    const targetTabId = tabId ?? get().activeTabId;
+    if (!targetTabId) return;
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== targetTabId) return t;
+        const nextEnabled = !t.broadcastEnabled;
+        const nextPaneIds =
+          t.broadcastPaneIds.length > 0 ? t.broadcastPaneIds : t.panes.map((p) => p.id);
+        return { ...t, broadcastEnabled: nextEnabled, broadcastPaneIds: nextPaneIds };
+      }),
+    }));
+  },
+
+  togglePaneBroadcastMembership: (tabId, paneId) => {
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== tabId) return t;
+        const exists = t.broadcastPaneIds.includes(paneId);
+        return {
+          ...t,
+          broadcastPaneIds: exists
+            ? t.broadcastPaneIds.filter((id) => id !== paneId)
+            : [...t.broadcastPaneIds, paneId],
+        };
+      }),
+    }));
+  },
+
+  handleConnectionStateEvent: (event) => {
+    set((s) => ({
+      tabs: s.tabs.map((tab) => ({
+        ...tab,
+        panes: tab.panes.map((pane) =>
+          pane.connectionId === event.connectionId
+            ? {
+                ...pane,
+                state: event.state,
+                statusMessage: event.message ?? null,
+                reconnectAttempt: event.attempt ?? null,
+                reconnectMax: event.maxAttempts ?? null,
+                connectedAt:
+                  event.state === "connected" ? new Date().toISOString() : pane.connectedAt,
+              }
+            : pane
+        ),
+      })),
+    }));
+  },
+
+  enqueueHostKeyPrompt: (event) =>
+    set((s) => ({ hostKeyQueue: [...s.hostKeyQueue, event] })),
+
+  resolveHostKeyPrompt: async (requestId, accept) => {
+    await api.respondHostKey(requestId, accept).catch(() => {});
+    set((s) => ({
+      hostKeyQueue: s.hostKeyQueue.filter((e) => e.requestId !== requestId),
+    }));
+  },
+
+  setPortForwards: (connectionId, forwards) =>
+    set((s) => ({
+      portForwardsByConn: { ...s.portForwardsByConn, [connectionId]: forwards },
+    })),
+
+  upsertTransfer: (task) =>
+    set((s) => {
+      const idx = s.transfers.findIndex((t) => t.id === task.id);
+      if (idx >= 0) {
+        const copy = [...s.transfers];
+        copy[idx] = task;
+        return { transfers: copy };
+      }
+      return { transfers: [task, ...s.transfers] };
+    }),
+
+  refreshTransfers: async () => {
+    if (!isTauriRuntime()) return;
+    const transfers = await api.sftpListTransfers();
+    set({ transfers });
+  },
+
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+
+  setSidebarWidth: (width) =>
+    set({ sidebarWidth: Math.min(520, Math.max(180, Math.round(width))) }),
+
+  setRightPanel: (open, tab) =>
+    set((s) => ({
+      rightPanelOpen: open,
+      rightPanelTab: tab ?? s.rightPanelTab,
+    })),
+
+  setRightPanelWidth: (width) =>
+    set({ rightPanelWidth: Math.min(680, Math.max(240, Math.round(width))) }),
+
+  setBottomPanel: (open, tab) =>
+    set((s) => ({
+      bottomPanelOpen: open,
+      bottomPanelTab: tab ?? s.bottomPanelTab,
+    })),
+
+  setBottomPanelHeight: (height) =>
+    set({ bottomPanelHeight: Math.min(540, Math.max(120, Math.round(height))) }),
+
+  setSftpFollowTerminal: (follow) => set({ sftpFollowTerminal: follow }),
+
+  openSessionModal: (session = null, defaultGroupId = null) =>
+    set({
+      sessionModalOpen: true,
+      editingSession: session,
+      defaultGroupIdForNewSession: defaultGroupId,
+    }),
+
+  closeSessionModal: () =>
+    set({
+      sessionModalOpen: false,
+      editingSession: null,
+      defaultGroupIdForNewSession: null,
+    }),
+
+  openSnippetModal: (snippet = null) =>
+    set({ snippetModalOpen: true, editingSnippet: snippet }),
+
+  closeSnippetModal: () =>
+    set({ snippetModalOpen: false, editingSnippet: null }),
+
+  setSnippetParamModal: (snippet) => set({ snippetParamModal: snippet }),
+  setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+  setSshConfigImportOpen: (open) => set({ sshConfigImportOpen: open }),
+  setRemoteEditor: (state) => set({ remoteEditor: state }),
+  setChmodModal: (state) => set({ chmodModal: state }),
+
+  getActiveTab: () => {
+    const { tabs, activeTabId } = get();
+    return tabs.find((t) => t.id === activeTabId) ?? null;
+  },
+
+  getActivePane: () => {
+    const tab = get().getActiveTab();
+    if (!tab) return null;
+    return tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0] ?? null;
+  },
+}));

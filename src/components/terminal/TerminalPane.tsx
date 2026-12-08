@@ -1,0 +1,725 @@
+import React, { useCallback, useEffect, useRef } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebglAddon } from "@xterm/addon-webgl";
+import {
+  ArrowLeftRight,
+  ArrowUpRight,
+  GripVertical,
+  History,
+  Loader2,
+  Moon,
+  Radio,
+  RefreshCw,
+  Search,
+  Sun,
+  Unplug,
+  X,
+} from "lucide-react";
+import { api } from "../../lib/tauri";
+import { subscribeTerminalOutput } from "../../lib/terminalBuffer";
+import { resolvePaneTerminalScheme } from "../../lib/themes";
+import { useAppStore } from "../../store/useAppStore";
+import type { TerminalPaneModel } from "../../types";
+import { AnimatedPopover } from "../modals/AnimatedModal";
+import { TerminalSearchBar } from "./TerminalSearchBar";
+
+interface TerminalPaneProps {
+  tabId: string;
+  pane: TerminalPaneModel;
+  isActive: boolean;
+  isBroadcastParticipant: boolean;
+  isTabVisible: boolean;
+  canClosePane: boolean;
+  isDraggingSelf?: boolean;
+  isSwapTarget?: boolean;
+  onHeaderPointerDown?: (e: React.PointerEvent<HTMLDivElement>, pane: TerminalPaneModel) => void;
+}
+
+export const TerminalPane: React.FC<TerminalPaneProps> = ({
+  tabId,
+  pane,
+  isActive,
+  isBroadcastParticipant,
+  isTabVisible,
+  canClosePane,
+  isDraggingSelf = false,
+  isSwapTarget = false,
+  onHeaderPointerDown,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
+  const cmdLineBufRef = useRef<string>("");
+  const prevCwdRef = useRef<string>("~");
+  const promptScanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const settings = useAppStore((s) => s.settings);
+  const setActivePane = useAppStore((s) => s.setActivePane);
+  const closePane = useAppStore((s) => s.closePane);
+  const detachPaneToTab = useAppStore((s) => s.detachPaneToTab);
+  const togglePaneSearch = useAppStore((s) => s.togglePaneSearch);
+  const togglePaneThemeMode = useAppStore((s) => s.togglePaneThemeMode);
+  const updatePaneCwd = useAppStore((s) => s.updatePaneCwd);
+  const setBottomPanel = useAppStore((s) => s.setBottomPanel);
+  const reconnectPane = useAppStore((s) => s.reconnectPane);
+  const disconnectPane = useAppStore((s) => s.disconnectPane);
+  const recordCommandHistory = useAppStore((s) => s.recordCommandHistory);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  // Initialize xterm instance once per pane (persists buffer across reconnects!)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
+    const term = new Terminal({
+      allowProposedApi: true,
+      fontFamily: settings.fontFamily,
+      fontSize: settings.fontSize,
+      lineHeight: settings.lineHeight,
+      cursorStyle: settings.cursorStyle,
+      cursorBlink: settings.cursorBlink,
+      scrollback: settings.scrollback,
+      theme: scheme.theme,
+      convertEol: false,
+      allowTransparency: settings.opacity < 1,
+    });
+
+    const fit = new FitAddon();
+    const search = new SearchAddon();
+    const unicode11 = new Unicode11Addon();
+
+    term.loadAddon(fit);
+    term.loadAddon(search);
+    term.loadAddon(unicode11);
+    term.unicode.activeVersion = "11";
+
+    term.open(el);
+    fit.fit();
+
+    if (settings.webglEnabled) {
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+          webglRef.current = null;
+        });
+        term.loadAddon(webgl);
+        webglRef.current = webgl;
+      } catch {
+        // Fallback to canvas/DOM renderer cleanly
+      }
+    }
+
+    termRef.current = term;
+    fitRef.current = fit;
+    searchRef.current = search;
+
+    // 1) Track remote CWD via OSC 7 (file://host/path)
+    const osc7Disp = term.parser.registerOscHandler(7, (data) => {
+      const parsed = parseOsc7Path(data);
+      if (parsed) {
+        const prev = getCurrentPaneCwd(tabId, pane.id);
+        if (prev && prev !== parsed) prevCwdRef.current = prev;
+        updatePaneCwd(pane.connectionId, parsed);
+      }
+      return true;
+    });
+
+    // 2) Track remote CWD via OSC 0/2 window title (e.g. "root@host: /var/log")
+    const titleDisp = term.onTitleChange((title) => {
+      const extracted = extractPathFromTitleOrPrompt(title);
+      if (extracted) {
+        const prev = getCurrentPaneCwd(tabId, pane.id);
+        if (prev && prev !== extracted) prevCwdRef.current = prev;
+        updatePaneCwd(pane.connectionId, extracted);
+      }
+    });
+
+    // Send initial terminal dimensions
+    void api.resizeTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+
+    // Handle keyboard input & broadcast fan-out (always read fresh pane state from store!)
+    const onDataDisp = term.onData((data) => {
+      const state = useAppStore.getState();
+      const currentTab = state.tabs.find((t) => t.id === tabId);
+      const livePane = currentTab?.panes.find((p) => p.id === pane.id);
+      if (!livePane) return;
+
+      const targets =
+        currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
+          ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
+          : [livePane];
+
+      for (const target of targets) {
+        if (target.state === "connected") {
+          void api.sendTerminalInput(target.connectionId, data).catch(() => {});
+        }
+      }
+
+      // Lightweight command line tracker for SQLite command history & cd CWD fallback
+      if (data === "\r" || data === "\n") {
+        const cmd = cmdLineBufRef.current.trim();
+        cmdLineBufRef.current = "";
+        if (cmd.length > 0 && !cmd.startsWith("\x1b")) {
+          void recordCommandHistory(livePane.sessionId, livePane.title, cmd);
+          const nextCwd = resolveCdCommand(
+            cmd,
+            livePane.currentCwd ?? "~",
+            prevCwdRef.current
+          );
+          if (nextCwd) {
+            if (livePane.currentCwd && livePane.currentCwd !== nextCwd) {
+              prevCwdRef.current = livePane.currentCwd;
+            }
+            updatePaneCwd(livePane.connectionId, nextCwd);
+          }
+        }
+      } else if (data === "\x7f" || data === "\b") {
+        cmdLineBufRef.current = cmdLineBufRef.current.slice(0, -1);
+      } else if (data === "\x03" || data === "\x15") {
+        cmdLineBufRef.current = "";
+      } else if (data.length === 1 && data.charCodeAt(0) >= 32) {
+        cmdLineBufRef.current += data;
+      } else if (data.length > 1 && !data.includes("\x1b")) {
+        cmdLineBufRef.current += data.replace(/[\r\n]+/g, " ");
+      }
+    });
+
+    // Copy on select
+    const onSelDisp = term.onSelectionChange(() => {
+      if (!useAppStore.getState().settings.copyOnSelect) return;
+      const sel = term.getSelection();
+      if (sel && sel.length > 0 && navigator.clipboard) {
+        void navigator.clipboard.writeText(sel).catch(() => {});
+      }
+    });
+
+    // Forward PTY SIGWINCH on resize
+    const onResizeDisp = term.onResize(({ cols, rows }) => {
+      void api.resizeTerminal(pane.connectionId, cols, rows).catch(() => {});
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+        try {
+          fit.fit();
+        } catch {
+          // ignore fit race during teardown
+        }
+      }
+    });
+    resizeObserver.observe(el);
+
+    // Subscribe to buffered SSH stdout stream for this connectionId (replays history cleanly on split/detach)
+    const unsubscribeOutput = subscribeTerminalOutput(pane.connectionId, (bytes) => {
+      term.write(bytes);
+      // 3) Scan active shell prompt line (and previous line for 2-line prompts like Kali zsh)
+      if (promptScanTimerRef.current) clearTimeout(promptScanTimerRef.current);
+      promptScanTimerRef.current = setTimeout(() => {
+        try {
+          const buf = term.buffer.active;
+          const absY = buf.baseY + buf.cursorY;
+          const currLine = buf.getLine(absY)?.translateToString(true) ?? "";
+          const prevLine = absY > 0 ? buf.getLine(absY - 1)?.translateToString(true) ?? "" : "";
+          const detected =
+            extractPathFromPromptLine(currLine) ?? extractPathFromPromptLine(prevLine);
+          if (detected) {
+            const prev = getCurrentPaneCwd(tabId, pane.id);
+            if (prev && prev !== detected) prevCwdRef.current = prev;
+            updatePaneCwd(pane.connectionId, detected);
+          }
+        } catch {
+          // ignore buffer race
+        }
+      }, 160);
+    });
+
+    return () => {
+      unsubscribeOutput();
+      if (promptScanTimerRef.current) clearTimeout(promptScanTimerRef.current);
+      resizeObserver.disconnect();
+      osc7Disp.dispose();
+      titleDisp.dispose();
+      onDataDisp.dispose();
+      onSelDisp.dispose();
+      onResizeDisp.dispose();
+      webglRef.current?.dispose();
+      webglRef.current = null;
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+      searchRef.current = null;
+    };
+    // Intentionally mounted once per pane.connectionId to preserve buffer across reconnects
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pane.connectionId]);
+
+  // Apply live appearance, per-pane dark/light override & WebGL updates without wiping terminal buffer
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
+    term.options.theme = scheme.theme;
+    term.options.fontFamily = settings.fontFamily;
+    term.options.fontSize = settings.fontSize;
+    term.options.lineHeight = settings.lineHeight;
+    term.options.cursorStyle = settings.cursorStyle;
+    term.options.cursorBlink = settings.cursorBlink;
+    term.options.scrollback = settings.scrollback;
+    term.options.allowTransparency = settings.opacity < 1;
+
+    if (settings.webglEnabled && !webglRef.current) {
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          webgl.dispose();
+          webglRef.current = null;
+        });
+        term.loadAddon(webgl);
+        webglRef.current = webgl;
+      } catch {
+        // ignore if unsupported
+      }
+    } else if (!settings.webglEnabled && webglRef.current) {
+      webglRef.current.dispose();
+      webglRef.current = null;
+    }
+
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // ignore
+    }
+  }, [settings, pane.themeOverride]);
+
+  // Re-fit & focus when pane becomes active, connected, or tab becomes visible
+  useEffect(() => {
+    if (isTabVisible && fitRef.current) {
+      const id = requestAnimationFrame(() => {
+        try {
+          fitRef.current?.fit();
+          if (isActive) {
+            termRef.current?.focus();
+          }
+        } catch {
+          // ignore
+        }
+      });
+      return () => cancelAnimationFrame(id);
+    }
+  }, [isActive, isTabVisible, pane.state]);
+
+  // Right-click paste (always read fresh pane state from store!)
+  const handleContextMenu = async (e: React.MouseEvent) => {
+    e.preventDefault();
+    setActivePane(tabId, pane.id);
+    termRef.current?.focus();
+    if (!navigator.clipboard) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        const state = useAppStore.getState();
+        const currentTab = state.tabs.find((t) => t.id === tabId);
+        const livePane = currentTab?.panes.find((p) => p.id === pane.id);
+        if (!livePane) return;
+        const targets =
+          currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
+            ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
+            : [livePane];
+        for (const target of targets) {
+          if (target.state === "connected") {
+            void api.sendTerminalInput(target.connectionId, text).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      pushToast("warning", "无法读取剪贴板内容");
+    }
+  };
+
+  const handleFindNext = useCallback(
+    (term: string, opts: { regex: boolean; caseSensitive: boolean }) => {
+      return (
+        searchRef.current?.findNext(term, {
+          regex: opts.regex,
+          caseSensitive: opts.caseSensitive,
+          decorations: {
+            matchBackground: "#e0af6844",
+            matchBorder: "#e0af68",
+            matchOverviewRuler: "#e0af68",
+            activeMatchBackground: "#7aa2f788",
+            activeMatchBorder: "#7aa2f7",
+            activeMatchColorOverviewRuler: "#7aa2f7",
+          },
+        }) ?? false
+      );
+    },
+    []
+  );
+
+  const handleFindPrevious = useCallback(
+    (term: string, opts: { regex: boolean; caseSensitive: boolean }) => {
+      return (
+        searchRef.current?.findPrevious(term, {
+          regex: opts.regex,
+          caseSensitive: opts.caseSensitive,
+          decorations: {
+            matchBackground: "#e0af6844",
+            matchBorder: "#e0af68",
+            matchOverviewRuler: "#e0af68",
+            activeMatchBackground: "#7aa2f788",
+            activeMatchBorder: "#7aa2f7",
+            activeMatchColorOverviewRuler: "#7aa2f7",
+          },
+        }) ?? false
+      );
+    },
+    []
+  );
+
+  const handleClearSearch = useCallback(() => {
+    searchRef.current?.clearDecorations();
+  }, []);
+
+  const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
+  const isTerminalLight = scheme.mode === "light";
+
+  return (
+    <div
+      onMouseDown={() => setActivePane(tabId, pane.id)}
+      className={`relative flex h-full w-full flex-col overflow-hidden bg-terminal ${
+        isBroadcastParticipant ? "pane-broadcast-active" : ""
+      } ${isDraggingSelf ? "opacity-55" : ""}`}
+    >
+      {/* Split pane header bar (subtle highlight on focused pane; draggable in split mode) */}
+      <div
+        onPointerDown={(e) => {
+          if (!canClosePane) return;
+          const targetEl = e.target as HTMLElement;
+          if (targetEl.closest("button")) return;
+          onHeaderPointerDown?.(e, pane);
+        }}
+        title={canClosePane ? "按住拖拽可与其他分屏交换位置，或拖回顶部标签栏恢复独立标签" : undefined}
+        className={`flex h-7 shrink-0 select-none items-center justify-between border-b border-border px-2.5 text-xs ${
+          canClosePane ? "cursor-grab active:cursor-grabbing" : ""
+        } ${isActive ? "bg-hover/80 text-text-primary" : "bg-sidebar text-text-secondary"}`}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          {canClosePane && <GripVertical className="h-3 w-3 shrink-0 text-text-muted/70" />}
+          <ConnectionDot state={pane.state} hasError={!!pane.statusMessage && pane.state === "disconnected"} />
+          <span className="truncate font-medium">{pane.title}</span>
+          <span className="truncate text-[11px] text-text-muted">
+            {pane.username}@{pane.host}:{pane.port}
+          </span>
+          {isBroadcastParticipant && (
+            <span className="inline-flex items-center gap-1 rounded-sm bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+              <Radio className="h-2.5 w-2.5" />
+              广播
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            title={isTerminalLight ? "切换此终端为暗色主题" : "切换此终端为亮色主题"}
+            onClick={(e) => {
+              e.stopPropagation();
+              togglePaneThemeMode(tabId, pane.id);
+            }}
+            className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
+          >
+            {isTerminalLight ? <Moon className="h-3 w-3" /> : <Sun className="h-3 w-3" />}
+          </button>
+          <button
+            type="button"
+            title="打开历史命令记录"
+            onClick={(e) => {
+              e.stopPropagation();
+              setActivePane(tabId, pane.id);
+              setBottomPanel(true, "history");
+            }}
+            className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
+          >
+            <History className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            title="终端搜索 (Ctrl/Cmd+F)"
+            onClick={(e) => {
+              e.stopPropagation();
+              togglePaneSearch(pane.id);
+            }}
+            className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
+          >
+            <Search className="h-3 w-3" />
+          </button>
+          {pane.state === "connected" ? (
+            <button
+              type="button"
+              title="断开连接"
+              onClick={(e) => {
+                e.stopPropagation();
+                void disconnectPane(pane.id);
+              }}
+              className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-error"
+            >
+              <Unplug className="h-3 w-3" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              title="重新连接"
+              onClick={(e) => {
+                e.stopPropagation();
+                void reconnectPane(pane.id);
+              }}
+              className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-accent"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+          )}
+          {canClosePane && (
+            <>
+              <button
+                type="button"
+                title="拆分为独立标签页"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  detachPaneToTab(tabId, pane.id);
+                }}
+                className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-accent"
+              >
+                <ArrowUpRight className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                title="关闭分屏"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void closePane(tabId, pane.id);
+                }}
+                className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-error"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Terminal viewport */}
+      <div
+        className="relative min-h-0 flex-1 overflow-hidden"
+        onMouseDown={() => {
+          setActivePane(tabId, pane.id);
+          requestAnimationFrame(() => termRef.current?.focus());
+        }}
+        onContextMenu={handleContextMenu}
+        style={{
+          backgroundColor: scheme.theme.background,
+          opacity: settings.opacity,
+          backdropFilter: settings.blur > 0 ? `blur(${settings.blur}px)` : undefined,
+        }}
+      >
+        <div ref={containerRef} className="h-full w-full" />
+
+        <AnimatedPopover open={pane.searchOpen} className="absolute right-3 top-2 z-20">
+          <TerminalSearchBar
+            onFindNext={handleFindNext}
+            onFindPrevious={handleFindPrevious}
+            onClear={handleClearSearch}
+            onClose={() => togglePaneSearch(pane.id)}
+          />
+        </AnimatedPopover>
+
+        {/* Non-destructive overlay banner for connecting / reconnecting / disconnected */}
+        {pane.state !== "connected" && (
+          <div className="pointer-events-auto absolute bottom-3 left-3 right-3 z-10 flex items-center justify-between rounded-md border border-border bg-panel/95 px-3 py-2 text-xs shadow-md backdrop-blur-sm">
+            <div className="flex min-w-0 items-center gap-2">
+              {pane.state === "connecting" ||
+              pane.state === "authenticating" ||
+              pane.state === "reconnecting" ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              ) : (
+                <Unplug className="h-3.5 w-3.5 shrink-0 text-error" />
+              )}
+              <span className="truncate text-text-primary">
+                {pane.state === "connecting" && `正在连接到 ${pane.host}:${pane.port}...`}
+                {pane.state === "authenticating" && `正在验证身份 (${pane.username})...`}
+                {pane.state === "reconnecting" &&
+                  `连接中断，正在自动重连 (${pane.reconnectAttempt ?? 1}/${pane.reconnectMax ?? 3})...`}
+                {pane.state === "disconnected" &&
+                  (pane.statusMessage ? `已断开：${pane.statusMessage}` : "会话已断开连接")}
+              </span>
+            </div>
+            {pane.state === "disconnected" && (
+              <button
+                type="button"
+                onClick={() => void reconnectPane(pane.id)}
+                className="ml-3 inline-flex shrink-0 items-center gap-1 rounded-sm bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover"
+              >
+                <RefreshCw className="h-3 w-3" />
+                重新连接
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Swap target overlay when another split pane is dragged over this pane */}
+        {isSwapTarget && (
+          <div className="anim-popover-enter pointer-events-none absolute inset-1.5 z-30 flex items-center justify-center rounded-md border-2 border-dashed border-accent bg-accent/15 backdrop-blur-[1px]">
+            <div className="flex items-center gap-2 rounded-md border border-border bg-panel/95 px-3 py-1.5 text-xs font-medium text-text-primary shadow-xl">
+              <ArrowLeftRight className="h-3.5 w-3.5 text-accent" />
+              <span>松手与「{pane.title}」交换位置</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const ConnectionDot: React.FC<{
+  state: TerminalPaneModel["state"];
+  hasError?: boolean;
+}> = ({ state, hasError }) => {
+  if (state === "connected") {
+    return <span className="h-2 w-2 shrink-0 rounded-full bg-success" title="已连接" />;
+  }
+  if (state === "connecting" || state === "authenticating" || state === "reconnecting") {
+    return (
+      <Loader2
+        className="h-3 w-3 shrink-0 animate-spin text-warning"
+        aria-label="连接中"
+      />
+    );
+  }
+  if (hasError) {
+    return <span className="h-2 w-2 shrink-0 rounded-full bg-error" title="连接错误" />;
+  }
+  return <span className="h-2 w-2 shrink-0 rounded-full bg-text-muted" title="已断开" />;
+};
+
+function getCurrentPaneCwd(tabId: string, paneId: string): string | null {
+  const tab = useAppStore.getState().tabs.find((t) => t.id === tabId);
+  return tab?.panes.find((p) => p.id === paneId)?.currentCwd ?? null;
+}
+
+function parseOsc7Path(data: string): string | null {
+  try {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("file://")) {
+      const url = new URL(trimmed);
+      return decodeURIComponent(url.pathname) || "/";
+    }
+    if (trimmed.startsWith("/") || trimmed.startsWith("~")) {
+      return trimmed;
+    }
+  } catch {
+    // ignore malformed OSC 7
+  }
+  return null;
+}
+
+function extractPathFromTitleOrPrompt(text: string): string | null {
+  const trimmed = text.trim();
+  // Matches "user@host: /path/to/dir" or "user@host:~/dir"
+  const colonMatch = trimmed.match(/:\s*(~(?:\/[^\s#$%>]*)?|\/[^\s#$%>]*)\s*$/);
+  if (colonMatch?.[1]) {
+    return colonMatch[1];
+  }
+  if (/^(~(\/[^\s]*)?|\/[^\s]*)$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function extractPathFromPromptLine(line: string): string | null {
+  const trimmed = line.trimEnd();
+  if (!trimmed) return null;
+  // 1) Kali Linux 2-line prompt: "┌──(kali㉿kali)-[/var/log]" or "┌──(root💀kali)-[~]"
+  const kaliMatch = trimmed.match(/-\[(~(?:\/[^\]\s]*)?|\/[^\]\s]*)\]\s*$/);
+  if (kaliMatch?.[1]) {
+    return kaliMatch[1];
+  }
+  // 2) Ubuntu / Debian prompt: "root@ubuntu:/var/log#" or "user@host:~/projects$"
+  const ubuntuMatch = trimmed.match(
+    /@[^:\s]+:\s*(~(?:\/[^\s#$%>\]\)]*)?|\/[^\s#$%>\]\)]*)\s*[#$%>]\s*$/
+  );
+  if (ubuntuMatch?.[1]) {
+    return ubuntuMatch[1];
+  }
+  // 3) CentOS / Rocky / Tencent Cloud bracket prompt: "[root@VM-0-1 /var/log]#" or "[root@host ~]$"
+  const centosMatch = trimmed.match(
+    /\[[^\]]*@[^\s\]]+\s+(~(?:\/[^\]\s]*)?|\/[^\]\s]*)\]\s*[#$%>]\s*$/
+  );
+  if (centosMatch?.[1]) {
+    return centosMatch[1];
+  }
+  return null;
+}
+
+function resolveCdCommand(cmd: string, currentCwd: string, prevCwd: string): string | null {
+  // Handle chained commands by inspecting the last `cd` segment if present
+  const segments = cmd.split(/&&|;/).map((s) => s.trim());
+  let cwd = currentCwd || "~";
+  let prev = prevCwd || "~";
+  let changed = false;
+
+  for (const seg of segments) {
+    const match = seg.match(/^cd(?:\s+(.*))?$/);
+    if (!match) continue;
+    changed = true;
+    const rawArg = (match[1] ?? "").trim().replace(/^["']|["']$/g, "");
+    if (!rawArg || rawArg === "~") {
+      prev = cwd;
+      cwd = "~";
+    } else if (rawArg === "-") {
+      const tmp = cwd;
+      cwd = prev;
+      prev = tmp;
+    } else if (rawArg.startsWith("/") || rawArg.startsWith("~/")) {
+      prev = cwd;
+      cwd = normalizePosixPath(rawArg);
+    } else {
+      prev = cwd;
+      const base = cwd.endsWith("/") ? cwd : `${cwd}/`;
+      cwd = normalizePosixPath(`${base}${rawArg}`);
+    }
+  }
+
+  return changed ? cwd : null;
+}
+
+function normalizePosixPath(path: string): string {
+  const isTilde = path === "~" || path.startsWith("~/");
+  const isAbs = path.startsWith("/");
+  const stripped = isTilde ? path.slice(1) : path;
+  const parts = stripped.split("/").filter((p) => p.length > 0 && p !== ".");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push("..");
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  if (isTilde) {
+    return stack.length === 0 ? "~" : `~/${stack.join("/")}`;
+  }
+  if (isAbs) {
+    return `/${stack.join("/")}`;
+  }
+  return stack.join("/") || ".";
+}

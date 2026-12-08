@@ -1,0 +1,428 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthMethod {
+    Password,
+    PublicKey,
+    Agent,
+}
+
+impl Default for AuthMethod {
+    fn default() -> Self {
+        Self::Password
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyJumpHop {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub has_passphrase: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PortForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardRule {
+    pub id: String,
+    pub name: String,
+    pub kind: PortForwardKind,
+    #[serde(default = "default_bind_host")]
+    pub bind_host: String,
+    pub bind_port: u16,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub target_port: u16,
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+fn default_bind_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PortForwardRuntimeStatus {
+    Stopped,
+    Listening,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardState {
+    pub rule: PortForwardRule,
+    pub status: PortForwardRuntimeStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub name: String,
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: AuthMethod,
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub has_passphrase: bool,
+    #[serde(default)]
+    pub proxy_jumps: Vec<ProxyJumpHop>,
+    #[serde(default)]
+    pub port_forwards: Vec<PortForwardRule>,
+    #[serde(default = "default_reconnect_attempts")]
+    pub reconnect_attempts: u32,
+    #[serde(default = "default_reconnect_interval_ms")]
+    pub reconnect_interval_ms: u64,
+    #[serde(default = "default_keepalive_sec")]
+    pub keepalive_interval_sec: u64,
+    pub notes: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+fn default_reconnect_attempts() -> u32 {
+    3
+}
+fn default_reconnect_interval_ms() -> u64 {
+    2000
+}
+fn default_keepalive_sec() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HopSecretInput {
+    pub hop_id: String,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_passphrase: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSecretInput {
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_passphrase: bool,
+    #[serde(default)]
+    pub hop_secrets: Vec<HopSecretInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGroup {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionExportBundle {
+    pub version: u32,
+    pub exported_at: String,
+    pub groups: Vec<SessionGroup>,
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SnippetScope {
+    Global,
+    Session,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snippet {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub description: Option<String>,
+    pub scope: SnippetScope,
+    pub session_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub session_id: Option<String>,
+    pub session_name: String,
+    pub command: String,
+    pub executed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CursorStyle {
+    Block,
+    Underline,
+    Bar,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default = "default_ui_theme")]
+    pub theme: String,
+    pub terminal_scheme: String,
+    #[serde(default = "default_ui_font_family")]
+    pub ui_font_family: String,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: u16,
+    pub font_family: String,
+    pub font_size: u16,
+    pub line_height: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
+    pub scrollback: u32,
+    pub copy_on_select: bool,
+    pub webgl_enabled: bool,
+    pub opacity: f32,
+    pub blur: u32,
+    #[serde(default = "default_animations_enabled")]
+    pub animations_enabled: bool,
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
+    pub default_reconnect_attempts: u32,
+    pub default_reconnect_interval_ms: u64,
+}
+
+fn default_ui_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_ui_font_family() -> String {
+    "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif"
+        .to_string()
+}
+
+fn default_ui_font_size() -> u16 {
+    13
+}
+
+fn default_animations_enabled() -> bool {
+    true
+}
+
+fn default_animation_speed() -> f32 {
+    1.0
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: default_ui_theme(),
+            terminal_scheme: "tokyo-night".to_string(),
+            ui_font_family: default_ui_font_family(),
+            ui_font_size: default_ui_font_size(),
+            font_family: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Consolas, monospace"
+                .to_string(),
+            font_size: 14,
+            line_height: 1.35,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: true,
+            scrollback: 10000,
+            copy_on_select: true,
+            webgl_enabled: false,
+            opacity: 1.0,
+            blur: 0,
+            animations_enabled: default_animations_enabled(),
+            animation_speed: default_animation_speed(),
+            default_reconnect_attempts: 3,
+            default_reconnect_interval_ms: 2000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Authenticating,
+    Connected,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionStateEvent {
+    pub connection_id: String,
+    pub state: ConnectionState,
+    pub message: Option<String>,
+    pub attempt: Option<u32>,
+    pub max_attempts: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputEvent {
+    pub connection_id: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub host_port: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub public_key_base64: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyPromptEvent {
+    pub request_id: String,
+    pub connection_id: String,
+    pub host: String,
+    pub port: u16,
+    pub hop_label: Option<String>,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub previous_fingerprint: Option<String>,
+    pub is_mismatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionInfo {
+    pub connection_id: String,
+    pub session_id: Option<String>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: AuthMethod,
+    pub state: ConnectionState,
+    pub connected_at: Option<String>,
+    pub proxy_jumps: Vec<String>,
+    pub server_banner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub permissions: u32,
+    pub permissions_str: String,
+    pub modified_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferStatus {
+    Queued,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferTask {
+    pub id: String,
+    pub connection_id: String,
+    pub direction: TransferDirection,
+    pub local_path: String,
+    pub remote_path: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub status: TransferStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedSshConfigHost {
+    pub alias: String,
+    pub host_name: String,
+    pub port: u16,
+    pub user: String,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickConnectRequest {
+    pub connection_id: String,
+    pub target: String,
+    pub auth_method: Option<AuthMethod>,
+    pub password: Option<String>,
+    pub private_key_path: Option<String>,
+    pub passphrase: Option<String>,
+    pub cols: u32,
+    pub rows: u32,
+}

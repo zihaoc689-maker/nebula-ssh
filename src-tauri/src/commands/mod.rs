@@ -1,0 +1,748 @@
+use std::fs;
+use std::sync::Arc;
+
+use base64::Engine;
+use chrono::Utc;
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AppSettings, ConnectionInfo, HistoryEntry, KnownHostEntry, ParsedSshConfigHost,
+    PortForwardRule, PortForwardState, QuickConnectRequest, Session, SessionExportBundle,
+    SessionGroup, SessionSecretInput, SftpEntry, Snippet, TestConnectionResult, TransferTask,
+};
+use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
+use crate::ssh::host_key::HostKeyVerifier;
+use crate::ssh::manager::ConnectionManager;
+use crate::ssh::sftp::{
+    chmod_remote, list_local_dir, list_remote_dir, read_remote_text, write_remote_text,
+    TransferManager,
+};
+use crate::storage::history_db::HistoryDb;
+use crate::storage::json_store::JsonStore;
+use crate::storage::keychain::KeychainStore;
+
+pub struct AppState {
+    pub store: Arc<JsonStore>,
+    pub history: Arc<HistoryDb>,
+    pub verifier: Arc<HostKeyVerifier>,
+    pub connections: Arc<ConnectionManager>,
+    pub transfers: Arc<TransferManager>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsAndGroupsResponse {
+    pub groups: Vec<SessionGroup>,
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirListingResponse {
+    pub path: String,
+    pub entries: Vec<SftpEntry>,
+}
+
+// ==================== Sessions & Groups ====================
+
+#[tauri::command]
+pub fn list_sessions_and_groups(state: State<'_, AppState>) -> AppResult<SessionsAndGroupsResponse> {
+    let (groups, sessions) = state.store.load_sessions_and_groups()?;
+    Ok(SessionsAndGroupsResponse { groups, sessions })
+}
+
+#[tauri::command]
+pub fn save_session(
+    state: State<'_, AppState>,
+    mut session: Session,
+    secrets: Option<SessionSecretInput>,
+) -> AppResult<Session> {
+    let now = Utc::now().to_rfc3339();
+    if session.id.trim().is_empty() {
+        session.id = Uuid::new_v4().to_string();
+        session.created_at = now.clone();
+    }
+    session.updated_at = now;
+
+    // Ensure every proxy jump hop has an ID
+    for hop in &mut session.proxy_jumps {
+        if hop.id.trim().is_empty() {
+            hop.id = Uuid::new_v4().to_string();
+        }
+    }
+
+    // Store write-only credentials directly in system Keychain (never stored in JSON or sent back)
+    if let Some(sec) = secrets {
+        if sec.clear_password {
+            KeychainStore::delete_secret(&KeychainStore::session_password_key(&session.id))?;
+            session.has_password = false;
+        } else if let Some(pw) = sec.password.filter(|p| !p.is_empty()) {
+            KeychainStore::set_secret(&KeychainStore::session_password_key(&session.id), &pw)?;
+            session.has_password = true;
+        }
+
+        if sec.clear_passphrase {
+            KeychainStore::delete_secret(&KeychainStore::session_passphrase_key(&session.id))?;
+            session.has_passphrase = false;
+        } else if let Some(pp) = sec.passphrase.filter(|p| !p.is_empty()) {
+            KeychainStore::set_secret(&KeychainStore::session_passphrase_key(&session.id), &pp)?;
+            session.has_passphrase = true;
+        }
+
+        for hop_sec in sec.hop_secrets {
+            if let Some(hop) = session
+                .proxy_jumps
+                .iter_mut()
+                .find(|h| h.id == hop_sec.hop_id)
+            {
+                if hop_sec.clear_password {
+                    KeychainStore::delete_secret(&KeychainStore::hop_password_key(
+                        &session.id,
+                        &hop.id,
+                    ))?;
+                    hop.has_password = false;
+                } else if let Some(pw) = hop_sec.password.filter(|p| !p.is_empty()) {
+                    KeychainStore::set_secret(
+                        &KeychainStore::hop_password_key(&session.id, &hop.id),
+                        &pw,
+                    )?;
+                    hop.has_password = true;
+                }
+
+                if hop_sec.clear_passphrase {
+                    KeychainStore::delete_secret(&KeychainStore::hop_passphrase_key(
+                        &session.id,
+                        &hop.id,
+                    ))?;
+                    hop.has_passphrase = false;
+                } else if let Some(pp) = hop_sec.passphrase.filter(|p| !p.is_empty()) {
+                    KeychainStore::set_secret(
+                        &KeychainStore::hop_passphrase_key(&session.id, &hop.id),
+                        &pp,
+                    )?;
+                    hop.has_passphrase = true;
+                }
+            }
+        }
+    }
+
+    let (groups, mut sessions) = state.store.load_sessions_and_groups()?;
+    if let Some(existing) = sessions.iter_mut().find(|s| s.id == session.id) {
+        *existing = session.clone();
+    } else {
+        sessions.push(session.clone());
+    }
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
+    let (groups, mut sessions) = state.store.load_sessions_and_groups()?;
+    if let Some(found) = sessions.iter().find(|s| s.id == session_id) {
+        let hop_ids: Vec<String> = found.proxy_jumps.iter().map(|h| h.id.clone()).collect();
+        KeychainStore::delete_session_secrets(&session_id, &hop_ids);
+    }
+    sessions.retain(|s| s.id != session_id);
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_group(state: State<'_, AppState>, mut group: SessionGroup) -> AppResult<SessionGroup> {
+    if group.id.trim().is_empty() {
+        group.id = Uuid::new_v4().to_string();
+    }
+    let (mut groups, sessions) = state.store.load_sessions_and_groups()?;
+    if let Some(existing) = groups.iter_mut().find(|g| g.id == group.id) {
+        *existing = group.clone();
+    } else {
+        groups.push(group.clone());
+    }
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(group)
+}
+
+#[tauri::command]
+pub fn delete_group(state: State<'_, AppState>, group_id: String) -> AppResult<()> {
+    let (mut groups, mut sessions) = state.store.load_sessions_and_groups()?;
+    let parent_id = groups
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.parent_id.clone());
+
+    for g in &mut groups {
+        if g.parent_id.as_deref() == Some(group_id.as_str()) {
+            g.parent_id = parent_id.clone();
+        }
+    }
+    for s in &mut sessions {
+        if s.group_id.as_deref() == Some(group_id.as_str()) {
+            s.group_id = parent_id.clone();
+        }
+    }
+    groups.retain(|g| g.id != group_id);
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_tree(
+    state: State<'_, AppState>,
+    groups: Vec<SessionGroup>,
+    sessions: Vec<Session>,
+) -> AppResult<()> {
+    state.store.save_sessions_and_groups(&groups, &sessions)
+}
+
+#[tauri::command]
+pub fn export_sessions_json(state: State<'_, AppState>) -> AppResult<String> {
+    let (groups, sessions) = state.store.load_sessions_and_groups()?;
+    // Credentials are never stored in Session structs, so exported JSON is always secret-free.
+    let bundle = SessionExportBundle {
+        version: 1,
+        exported_at: Utc::now().to_rfc3339(),
+        groups,
+        sessions,
+    };
+    Ok(serde_json::to_string_pretty(&bundle)?)
+}
+
+#[tauri::command]
+pub fn export_sessions_to_file(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> AppResult<String> {
+    let json = export_sessions_json(state)?;
+    let target = match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let base = dirs::download_dir()
+                .or_else(dirs::desktop_dir)
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let stamp = Utc::now().format("%Y-%m-%d_%H%M%S");
+            base.join(format!("nebula-ssh-sessions-{}.json", stamp))
+        }
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, json)?;
+    let canonical = fs::canonicalize(&target).unwrap_or(target);
+    let display = canonical
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+    Ok(display)
+}
+
+#[tauri::command]
+pub fn reveal_in_folder(path: String) -> AppResult<()> {
+    let target = std::path::PathBuf::from(&path);
+    #[cfg(target_os = "windows")]
+    {
+        if target.is_file() {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path))
+                .spawn()?;
+        } else {
+            std::process::Command::new("explorer").arg(&path).spawn()?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(target.as_path());
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn test_session_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session: Session,
+    secrets: Option<SessionSecretInput>,
+) -> AppResult<TestConnectionResult> {
+    state
+        .connections
+        .test_connection(app, &session, secrets.as_ref())
+        .await
+}
+
+#[tauri::command]
+pub fn import_sessions_json(
+    state: State<'_, AppState>,
+    json_content: String,
+) -> AppResult<SessionsAndGroupsResponse> {
+    let bundle: SessionExportBundle = serde_json::from_str(&json_content)?;
+    let (mut groups, mut sessions) = state.store.load_sessions_and_groups()?;
+
+    for g in bundle.groups {
+        if let Some(existing) = groups.iter_mut().find(|x| x.id == g.id) {
+            *existing = g;
+        } else {
+            groups.push(g);
+        }
+    }
+    for mut s in bundle.sessions {
+        // Imported sessions do not carry keychain secrets
+        s.has_password = false;
+        s.has_passphrase = false;
+        for hop in &mut s.proxy_jumps {
+            hop.has_password = false;
+            hop.has_passphrase = false;
+        }
+        if let Some(existing) = sessions.iter_mut().find(|x| x.id == s.id) {
+            *existing = s;
+        } else {
+            sessions.push(s);
+        }
+    }
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(SessionsAndGroupsResponse { groups, sessions })
+}
+
+#[tauri::command]
+pub fn preview_ssh_config(path: Option<String>) -> AppResult<Vec<ParsedSshConfigHost>> {
+    parse_ssh_config_file(path.as_deref())
+}
+
+#[tauri::command]
+pub fn import_ssh_config_hosts(
+    state: State<'_, AppState>,
+    selected_hosts: Vec<ParsedSshConfigHost>,
+    all_hosts: Vec<ParsedSshConfigHost>,
+    group_id: Option<String>,
+) -> AppResult<SessionsAndGroupsResponse> {
+    let imported = hosts_to_sessions(&selected_hosts, &all_hosts, group_id);
+    let (groups, mut sessions) = state.store.load_sessions_and_groups()?;
+    let base_order = sessions.len() as i32;
+    for (idx, mut s) in imported.into_iter().enumerate() {
+        s.sort_order = base_order + idx as i32;
+        sessions.push(s);
+    }
+    state.store.save_sessions_and_groups(&groups, &sessions)?;
+    Ok(SessionsAndGroupsResponse { groups, sessions })
+}
+
+// ==================== SSH Connections ====================
+
+#[tauri::command]
+pub async fn connect_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> AppResult<ConnectionInfo> {
+    state
+        .connections
+        .connect_session(app, connection_id, session_id, cols, rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn connect_quick(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: QuickConnectRequest,
+) -> AppResult<ConnectionInfo> {
+    state.connections.connect_quick(app, request).await
+}
+
+#[tauri::command]
+pub async fn disconnect_connection(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<()> {
+    state.connections.disconnect(&connection_id).await
+}
+
+#[tauri::command]
+pub async fn reconnect_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<ConnectionInfo> {
+    state.connections.reconnect(app, &connection_id).await
+}
+
+#[tauri::command]
+pub async fn send_terminal_input(
+    state: State<'_, AppState>,
+    connection_id: String,
+    data_base64: String,
+) -> AppResult<()> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid base64 input: {}", e)))?;
+    state.connections.send_input(&connection_id, bytes).await
+}
+
+#[tauri::command]
+pub async fn resize_terminal(
+    state: State<'_, AppState>,
+    connection_id: String,
+    cols: u32,
+    rows: u32,
+) -> AppResult<()> {
+    state.connections.resize(&connection_id, cols, rows).await
+}
+
+#[tauri::command]
+pub async fn get_connection_info(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<ConnectionInfo> {
+    state.connections.get_info(&connection_id).await
+}
+
+#[tauri::command]
+pub async fn respond_host_key(
+    state: State<'_, AppState>,
+    request_id: String,
+    accept: bool,
+) -> AppResult<()> {
+    state.verifier.respond(&request_id, accept).await
+}
+
+#[tauri::command]
+pub fn list_known_hosts(state: State<'_, AppState>) -> AppResult<Vec<KnownHostEntry>> {
+    state.store.load_known_hosts()
+}
+
+#[tauri::command]
+pub fn delete_known_host(state: State<'_, AppState>, host_port: String) -> AppResult<()> {
+    let mut hosts = state.store.load_known_hosts()?;
+    hosts.retain(|h| h.host_port != host_port);
+    state.store.save_known_hosts(&hosts)
+}
+
+// ==================== Port Forwarding ====================
+
+#[tauri::command]
+pub async fn list_port_forwards(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<Vec<PortForwardState>> {
+    state.connections.list_port_forwards(&connection_id).await
+}
+
+#[tauri::command]
+pub async fn start_port_forward(
+    state: State<'_, AppState>,
+    connection_id: String,
+    mut rule: PortForwardRule,
+) -> AppResult<PortForwardState> {
+    if rule.id.trim().is_empty() {
+        rule.id = Uuid::new_v4().to_string();
+    }
+    state
+        .connections
+        .start_port_forward(&connection_id, rule)
+        .await
+}
+
+#[tauri::command]
+pub async fn stop_port_forward(
+    state: State<'_, AppState>,
+    connection_id: String,
+    rule_id: String,
+) -> AppResult<()> {
+    state
+        .connections
+        .stop_port_forward(&connection_id, &rule_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn remove_port_forward(
+    state: State<'_, AppState>,
+    connection_id: String,
+    rule_id: String,
+) -> AppResult<()> {
+    state
+        .connections
+        .remove_port_forward(&connection_id, &rule_id)
+        .await
+}
+
+// ==================== SFTP & Local Filesystem ====================
+
+#[tauri::command]
+pub fn sftp_list_local(path: Option<String>) -> AppResult<DirListingResponse> {
+    let (resolved, entries) = list_local_dir(path.as_deref())?;
+    Ok(DirListingResponse {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_list_remote(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+) -> AppResult<DirListingResponse> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    let (resolved, entries) = list_remote_dir(&sftp, &path).await?;
+    Ok(DirListingResponse {
+        path: resolved,
+        entries,
+    })
+}
+
+#[tauri::command]
+pub async fn sftp_upload(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    local_path: String,
+    remote_path: String,
+) -> AppResult<TransferTask> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    state
+        .transfers
+        .start_upload(app, connection_id, sftp, local_path, remote_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    remote_path: String,
+    local_path: String,
+) -> AppResult<TransferTask> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    state
+        .transfers
+        .start_download(app, connection_id, sftp, remote_path, local_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_delete_remote(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+    is_dir: bool,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    if is_dir {
+        sftp.remove_dir(&path)
+            .await
+            .map_err(|e| AppError::Sftp(e.to_string()))?;
+    } else {
+        sftp.remove_file(&path)
+            .await
+            .map_err(|e| AppError::Sftp(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_rename_remote(
+    state: State<'_, AppState>,
+    connection_id: String,
+    old_path: String,
+    new_path: String,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    sftp.rename(&old_path, &new_path)
+        .await
+        .map_err(|e| AppError::Sftp(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn sftp_mkdir_remote(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    sftp.create_dir(&path)
+        .await
+        .map_err(|e| AppError::Sftp(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn sftp_chmod_remote(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+    mode: u32,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    chmod_remote(&sftp, &path, mode).await
+}
+
+#[tauri::command]
+pub async fn sftp_read_text(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+) -> AppResult<String> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    read_remote_text(&sftp, &path).await
+}
+
+#[tauri::command]
+pub async fn sftp_write_text(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+    content: String,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    write_remote_text(&sftp, &path, &content).await
+}
+
+#[tauri::command]
+pub fn sftp_delete_local(path: String, is_dir: bool) -> AppResult<()> {
+    if is_dir {
+        fs::remove_dir_all(&path)?;
+    } else {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sftp_rename_local(old_path: String, new_path: String) -> AppResult<()> {
+    fs::rename(&old_path, &new_path)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sftp_list_transfers(state: State<'_, AppState>) -> AppResult<Vec<TransferTask>> {
+    Ok(state.transfers.list().await)
+}
+
+#[tauri::command]
+pub async fn sftp_pause_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> AppResult<()> {
+    state.transfers.pause(&app, &transfer_id).await
+}
+
+#[tauri::command]
+pub async fn sftp_resume_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> AppResult<()> {
+    state.transfers.resume(&app, &transfer_id).await
+}
+
+#[tauri::command]
+pub async fn sftp_cancel_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> AppResult<()> {
+    state.transfers.cancel(&app, &transfer_id).await
+}
+
+#[tauri::command]
+pub async fn sftp_clear_finished_transfers(state: State<'_, AppState>) -> AppResult<()> {
+    state.transfers.clear_finished().await;
+    Ok(())
+}
+
+// ==================== Snippets & Command History ====================
+
+#[tauri::command]
+pub fn list_snippets(state: State<'_, AppState>) -> AppResult<Vec<Snippet>> {
+    state.store.load_snippets()
+}
+
+#[tauri::command]
+pub fn save_snippet(state: State<'_, AppState>, mut snippet: Snippet) -> AppResult<Snippet> {
+    let now = Utc::now().to_rfc3339();
+    if snippet.id.trim().is_empty() {
+        snippet.id = Uuid::new_v4().to_string();
+        snippet.created_at = now.clone();
+    }
+    snippet.updated_at = now;
+
+    let mut snippets = state.store.load_snippets()?;
+    if let Some(existing) = snippets.iter_mut().find(|s| s.id == snippet.id) {
+        *existing = snippet.clone();
+    } else {
+        snippets.push(snippet.clone());
+    }
+    state.store.save_snippets(&snippets)?;
+    Ok(snippet)
+}
+
+#[tauri::command]
+pub fn delete_snippet(state: State<'_, AppState>, snippet_id: String) -> AppResult<()> {
+    let mut snippets = state.store.load_snippets()?;
+    snippets.retain(|s| s.id != snippet_id);
+    state.store.save_snippets(&snippets)
+}
+
+#[tauri::command]
+pub fn add_history_entry(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    session_name: String,
+    command: String,
+) -> AppResult<HistoryEntry> {
+    state
+        .history
+        .add_entry(session_id.as_deref(), &session_name, &command)
+}
+
+#[tauri::command]
+pub fn search_history(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> AppResult<Vec<HistoryEntry>> {
+    state
+        .history
+        .search(session_id.as_deref(), query.as_deref(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
+pub fn delete_history_entry(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.history.delete_entry(id)
+}
+
+#[tauri::command]
+pub fn clear_history(state: State<'_, AppState>, session_id: Option<String>) -> AppResult<()> {
+    state.history.clear(session_id.as_deref())
+}
+
+// ==================== Settings ====================
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    state.store.load_settings()
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> AppResult<AppSettings> {
+    state.store.save_settings(&settings)?;
+    Ok(settings)
+}

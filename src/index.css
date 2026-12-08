@@ -1,0 +1,431 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme="dark"] {
+  --bg-app: #1a1b26;
+  --bg-sidebar: #16161e;
+  --bg-terminal: #1a1b26;
+  --bg-panel: #1f2335;
+  --bg-hover: #292e42;
+  --text-primary: #c0caf5;
+  --text-secondary: #a9b1d6;
+  --text-muted: #565f89;
+  --accent: #7aa2f7;
+  --accent-hover: #8fb3ff;
+  --border: #292e42;
+  --success: #9ece6a;
+  --warning: #e0af68;
+  --error: #f7768e;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+
+  --ui-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+    sans-serif;
+  --ui-font-size: 13px;
+
+  --anim-duration: 260ms;
+  --anim-duration-exit: 210ms;
+  --anim-duration-fast: 185ms;
+  --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme="light"] {
+  --bg-app: #f5f5f7;
+  --bg-sidebar: #ebebf0;
+  --bg-terminal: #ffffff;
+  --bg-panel: #ffffff;
+  --bg-hover: #e2e4ec;
+  --text-primary: #1a1b26;
+  --text-secondary: #4a5068;
+  --text-muted: #78809b;
+  --accent: #3d59a1;
+  --accent-hover: #2d4685;
+  --border: #d4d7e3;
+  --success: #4a8a28;
+  --warning: #b57c16;
+  --error: #cf3454;
+}
+
+[data-theme="nord-dark"] {
+  --bg-app: #2e3440;
+  --bg-sidebar: #272c36;
+  --bg-terminal: #2e3440;
+  --bg-panel: #3b4252;
+  --bg-hover: #434c5e;
+  --text-primary: #eceff4;
+  --text-secondary: #d8dee9;
+  --text-muted: #818da3;
+  --accent: #88c0d0;
+  --accent-hover: #8fbcbb;
+  --border: #434c5e;
+  --success: #a3be8c;
+  --warning: #ebcb8b;
+  --error: #bf616a;
+}
+
+[data-theme="catppuccin-dark"] {
+  --bg-app: #1e1e2e;
+  --bg-sidebar: #181825;
+  --bg-terminal: #1e1e2e;
+  --bg-panel: #262639;
+  --bg-hover: #313244;
+  --text-primary: #cdd6f4;
+  --text-secondary: #bac2de;
+  --text-muted: #7f849c;
+  --accent: #89b4fa;
+  --accent-hover: #a6c8ff;
+  --border: #313244;
+  --success: #a6e3a1;
+  --warning: #f9e2af;
+  --error: #f38ba8;
+}
+
+[data-theme="dracula-dark"] {
+  --bg-app: #282a36;
+  --bg-sidebar: #21222c;
+  --bg-terminal: #282a36;
+  --bg-panel: #313444;
+  --bg-hover: #44475a;
+  --text-primary: #f8f8f2;
+  --text-secondary: #d6d8e5;
+  --text-muted: #7c88b8;
+  --accent: #bd93f9;
+  --accent-hover: #d1b3ff;
+  --border: #44475a;
+  --success: #50fa7b;
+  --warning: #f1fa8c;
+  --error: #ff5555;
+}
+
+[data-theme="github-light"] {
+  --bg-app: #f6f8fa;
+  --bg-sidebar: #eef1f4;
+  --bg-terminal: #ffffff;
+  --bg-panel: #ffffff;
+  --bg-hover: #e5eaf0;
+  --text-primary: #24292f;
+  --text-secondary: #57606a;
+  --text-muted: #6e7781;
+  --accent: #0969da;
+  --accent-hover: #0550ae;
+  --border: #d0d7de;
+  --success: #1a7f37;
+  --warning: #9a6700;
+  --error: #cf222e;
+}
+
+[data-theme="rose-dawn"] {
+  --bg-app: #faf4ed;
+  --bg-sidebar: #f2e9e1;
+  --bg-terminal: #fffaf3;
+  --bg-panel: #fffaf3;
+  --bg-hover: #ebe0d6;
+  --text-primary: #575279;
+  --text-secondary: #6e6a86;
+  --text-muted: #9893a5;
+  --accent: #b4637a;
+  --accent-hover: #9e4f66;
+  --border: #dfdad9;
+  --success: #286983;
+  --warning: #c9801d;
+  --error: #b4637a;
+}
+
+[data-theme="everforest-light"] {
+  --bg-app: #f3ead3;
+  --bg-sidebar: #eae0c6;
+  --bg-terminal: #fdf6e3;
+  --bg-panel: #fdf6e3;
+  --bg-hover: #e2d8bd;
+  --text-primary: #475258;
+  --text-secondary: #5c6a72;
+  --text-muted: #829181;
+  --accent: #6c8c14;
+  --accent-hover: #58750c;
+  --border: #d5ccb4;
+  --success: #5b8200;
+  --warning: #ba8200;
+  --error: #d94643;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--ui-font-family);
+}
+
+body {
+  font-size: var(--ui-font-size);
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+/* Interactive states */
+button,
+input,
+select,
+textarea,
+[role="button"] {
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+button:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* xterm layout overrides */
+.xterm {
+  height: 100%;
+  width: 100%;
+  padding: 6px 8px;
+}
+
+.xterm-viewport {
+  overflow-y: auto !important;
+}
+
+/* Broadcast active border */
+.pane-broadcast-active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* ==================== Motion & Animation System ==================== */
+
+[data-animations="off"] *,
+[data-animations="off"] *::before,
+[data-animations="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+.anim-panel-x {
+  transition: width var(--anim-duration) var(--anim-ease),
+    opacity var(--anim-duration) var(--anim-ease);
+  will-change: width, opacity;
+}
+
+.anim-panel-y {
+  transition: height var(--anim-duration) var(--anim-ease),
+    opacity var(--anim-duration) var(--anim-ease);
+  will-change: height, opacity;
+}
+
+.anim-no-transition {
+  transition: none !important;
+}
+
+@keyframes modalBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modalCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes modalCardOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(14px) scale(0.93);
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateX(48px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes toastOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(56px) scale(0.93);
+  }
+}
+
+@keyframes paneIn {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes paneOut {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+}
+
+@keyframes tabIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes popoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes popoverOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.95);
+  }
+}
+
+.anim-backdrop-enter {
+  animation: modalBackdropIn var(--anim-duration) var(--anim-ease) both;
+}
+
+.anim-backdrop-exit {
+  animation: modalBackdropOut var(--anim-duration-exit) var(--anim-ease) both;
+}
+
+.anim-modal-enter {
+  animation: modalCardIn var(--anim-duration) var(--anim-ease) both;
+}
+
+.anim-modal-exit {
+  animation: modalCardOut var(--anim-duration-exit) var(--anim-ease) both;
+}
+
+.anim-toast-enter {
+  animation: toastIn var(--anim-duration) var(--anim-ease) both;
+}
+
+.anim-toast-exit {
+  animation: toastOut var(--anim-duration-exit) var(--anim-ease) both;
+}
+
+.anim-pane-enter {
+  animation: paneIn var(--anim-duration) var(--anim-ease) both;
+}
+
+.anim-pane-exit {
+  animation: paneOut var(--anim-duration-exit) var(--anim-ease) both;
+}
+
+.anim-tab-enter {
+  animation: tabIn var(--anim-duration-fast) var(--anim-ease) both;
+}
+
+.anim-popover-enter {
+  animation: popoverIn var(--anim-duration-fast) var(--anim-ease) both;
+}
+
+.anim-popover-exit {
+  animation: popoverOut var(--anim-duration-exit) var(--anim-ease) both;
+}

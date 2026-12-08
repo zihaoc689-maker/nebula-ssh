@@ -1,0 +1,868 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use chrono::Utc;
+use russh::ChannelMsg;
+use russh_sftp::client::SftpSession;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AuthMethod, ConnectionInfo, ConnectionState, ConnectionStateEvent, PortForwardRule,
+    PortForwardState, QuickConnectRequest, Session, TerminalOutputEvent,
+};
+use crate::ssh::client::{
+    connect_with_proxy_jumps, AuthCredentials, ConnectedChain, HopSpec, RemoteForwardMap,
+    SharedSshHandle,
+};
+use crate::ssh::config_parser::parse_user_host_port;
+use crate::ssh::host_key::HostKeyVerifier;
+use crate::ssh::port_forward::PortForwardManager;
+use crate::ssh::sftp::open_sftp_session;
+use crate::storage::json_store::JsonStore;
+use crate::storage::keychain::KeychainStore;
+
+pub enum ShellCommand {
+    Input(Vec<u8>),
+    Resize(u32, u32),
+    Close,
+}
+
+#[derive(Clone)]
+pub struct ConnectionProfile {
+    pub session_id: Option<String>,
+    pub name: String,
+    pub target: HopSpec,
+    pub jumps: Vec<HopSpec>,
+    pub port_forwards: Vec<PortForwardRule>,
+    pub reconnect_attempts: u32,
+    pub reconnect_interval_ms: u64,
+    pub keepalive_interval_sec: u64,
+}
+
+struct ActiveConnection {
+    connection_id: String,
+    profile: ConnectionProfile,
+    state: Mutex<ConnectionState>,
+    connected_at: Mutex<Option<String>>,
+    shell_tx: Mutex<Option<mpsc::UnboundedSender<ShellCommand>>>,
+    chain: Mutex<Option<ConnectedChain>>,
+    sftp: Mutex<Option<Arc<SftpSession>>>,
+    port_forwards: Arc<PortForwardManager>,
+    remote_forwards: RemoteForwardMap,
+    manual_disconnect: Arc<AtomicBool>,
+    last_size: Mutex<(u32, u32)>,
+}
+
+pub struct ConnectionManager {
+    store: Arc<JsonStore>,
+    verifier: Arc<HostKeyVerifier>,
+    connections: RwLock<HashMap<String, Arc<ActiveConnection>>>,
+}
+
+impl ConnectionManager {
+    pub fn new(store: Arc<JsonStore>, verifier: Arc<HostKeyVerifier>) -> Self {
+        Self {
+            store,
+            verifier,
+            connections: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn connect_session(
+        self: &Arc<Self>,
+        app: AppHandle,
+        connection_id: String,
+        session_id: String,
+        cols: u32,
+        rows: u32,
+    ) -> AppResult<ConnectionInfo> {
+        let session = self
+            .store
+            .get_session(&session_id)?
+            .ok_or_else(|| AppError::NotFound(format!("Session {} not found", session_id)))?;
+        let profile = self.profile_from_session(&session)?;
+        self.start_connection(app, connection_id, profile, cols, rows)
+            .await
+    }
+
+    pub async fn connect_quick(
+        self: &Arc<Self>,
+        app: AppHandle,
+        req: QuickConnectRequest,
+    ) -> AppResult<ConnectionInfo> {
+        let (username, host, port) = parse_user_host_port(&req.target).ok_or_else(|| {
+            AppError::InvalidInput("Invalid quick connect format. Expected user@host:port".into())
+        })?;
+        let settings = self.store.load_settings().unwrap_or_default();
+        let auth_method = req.auth_method.unwrap_or_else(|| {
+            if req.password.is_some() {
+                AuthMethod::Password
+            } else if req.private_key_path.is_some() {
+                AuthMethod::PublicKey
+            } else {
+                AuthMethod::Agent
+            }
+        });
+        let name = format!("{}@{}:{}", username, host, port);
+        let profile = ConnectionProfile {
+            session_id: None,
+            name,
+            target: HopSpec {
+                host,
+                port,
+                label: None,
+                auth: AuthCredentials {
+                    username,
+                    auth_method,
+                    password: req.password,
+                    private_key_path: req.private_key_path,
+                    passphrase: req.passphrase,
+                },
+            },
+            jumps: Vec::new(),
+            port_forwards: Vec::new(),
+            reconnect_attempts: settings.default_reconnect_attempts,
+            reconnect_interval_ms: settings.default_reconnect_interval_ms,
+            keepalive_interval_sec: 30,
+        };
+        self.start_connection(app, req.connection_id, profile, req.cols, req.rows)
+            .await
+    }
+
+    async fn start_connection(
+        self: &Arc<Self>,
+        app: AppHandle,
+        connection_id: String,
+        profile: ConnectionProfile,
+        cols: u32,
+        rows: u32,
+    ) -> AppResult<ConnectionInfo> {
+        // Tear down existing connection with same id if reconnecting manually
+        let _ = self.disconnect(&connection_id).await;
+
+        let remote_forwards: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
+        let pf_manager = Arc::new(PortForwardManager::new(
+            connection_id.clone(),
+            app.clone(),
+            remote_forwards.clone(),
+        ));
+        pf_manager.sync_rules(profile.port_forwards.clone()).await;
+
+        let active = Arc::new(ActiveConnection {
+            connection_id: connection_id.clone(),
+            profile: profile.clone(),
+            state: Mutex::new(ConnectionState::Connecting),
+            connected_at: Mutex::new(None),
+            shell_tx: Mutex::new(None),
+            chain: Mutex::new(None),
+            sftp: Mutex::new(None),
+            port_forwards: pf_manager,
+            remote_forwards,
+            manual_disconnect: Arc::new(AtomicBool::new(false)),
+            last_size: Mutex::new((cols.max(20), rows.max(5))),
+        });
+
+        {
+            let mut map = self.connections.write().await;
+            map.insert(connection_id.clone(), active.clone());
+        }
+
+        let info = self.build_info(&active).await;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.connection_lifecycle(app, active).await;
+        });
+
+        Ok(info)
+    }
+
+    async fn connection_lifecycle(
+        self: Arc<Self>,
+        app: AppHandle,
+        active: Arc<ActiveConnection>,
+    ) {
+        let max_attempts = active.profile.reconnect_attempts;
+        let interval = Duration::from_millis(active.profile.reconnect_interval_ms.max(500));
+        let mut attempt: u32 = 0;
+
+        loop {
+            if active.manual_disconnect.load(Ordering::SeqCst) {
+                self.set_state(&app, &active, ConnectionState::Disconnected, None, None, None)
+                    .await;
+                break;
+            }
+
+            if attempt == 0 {
+                self.set_state(&app, &active, ConnectionState::Connecting, None, None, None)
+                    .await;
+            } else {
+                self.set_state(
+                    &app,
+                    &active,
+                    ConnectionState::Reconnecting,
+                    Some(format!("Reconnecting ({}/{})...", attempt, max_attempts)),
+                    Some(attempt),
+                    Some(max_attempts),
+                )
+                .await;
+                tokio::time::sleep(interval).await;
+                if active.manual_disconnect.load(Ordering::SeqCst) {
+                    self.set_state(
+                        &app,
+                        &active,
+                        ConnectionState::Disconnected,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                    break;
+                }
+            }
+
+            let app_auth = app.clone();
+            let cid = active.connection_id.clone();
+            let connect_res = connect_with_proxy_jumps(
+                &app,
+                &active.connection_id,
+                self.verifier.clone(),
+                active.remote_forwards.clone(),
+                &active.profile.jumps,
+                &active.profile.target,
+                active.profile.keepalive_interval_sec,
+                move || {
+                    let _ = app_auth.emit(
+                        "ssh-connection-state",
+                        ConnectionStateEvent {
+                            connection_id: cid.clone(),
+                            state: ConnectionState::Authenticating,
+                            message: None,
+                            attempt: None,
+                            max_attempts: None,
+                        },
+                    );
+                },
+            )
+            .await;
+
+            match connect_res {
+                Ok(chain) => {
+                    let handle = chain.target_handle.clone();
+                    {
+                        let mut c = active.chain.lock().await;
+                        *c = Some(chain);
+                    }
+                    {
+                        let mut sftp_guard = active.sftp.lock().await;
+                        *sftp_guard = None;
+                    }
+
+                    // Open PTY + shell
+                    let (cols, rows) = *active.last_size.lock().await;
+                    match self.open_shell_channel(&handle, cols, rows).await {
+                        Ok(mut channel) => {
+                            let (tx, mut rx) = mpsc::unbounded_channel::<ShellCommand>();
+                            {
+                                let mut shell_guard = active.shell_tx.lock().await;
+                                *shell_guard = Some(tx);
+                            }
+                            {
+                                let mut ts = active.connected_at.lock().await;
+                                *ts = Some(Utc::now().to_rfc3339());
+                            }
+
+                            self.set_state(
+                                &app,
+                                &active,
+                                ConnectionState::Connected,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+
+                            // Start auto-start port forward rules
+                            for rule in &active.profile.port_forwards {
+                                if rule.auto_start {
+                                    let _ = active
+                                        .port_forwards
+                                        .start_rule(handle.clone(), rule.clone())
+                                        .await;
+                                }
+                            }
+
+                            // Run interactive shell loop
+                            loop {
+                                tokio::select! {
+                                    cmd = rx.recv() => {
+                                        match cmd {
+                                            Some(ShellCommand::Input(bytes)) => {
+                                                if channel.data(&bytes[..]).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Some(ShellCommand::Resize(c, r)) => {
+                                                let _ = channel.window_change(c, r, 0, 0).await;
+                                            }
+                                            Some(ShellCommand::Close) | None => {
+                                                let _ = channel.eof().await;
+                                                let _ = channel.close().await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    msg = channel.wait() => {
+                                        match msg {
+                                            Some(ChannelMsg::Data { data }) => {
+                                                emit_terminal_bytes(&app, &active.connection_id, data.as_ref());
+                                            }
+                                            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                                emit_terminal_bytes(&app, &active.connection_id, data.as_ref());
+                                            }
+                                            Some(ChannelMsg::Eof)
+                                            | Some(ChannelMsg::Close)
+                                            | None => {
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Shell ended: clean up port forwards & channel handle
+                            active.port_forwards.stop_all(Some(handle.clone())).await;
+                            {
+                                let mut shell_guard = active.shell_tx.lock().await;
+                                *shell_guard = None;
+                            }
+                            {
+                                let mut sftp_guard = active.sftp.lock().await;
+                                *sftp_guard = None;
+                            }
+
+                            if active.manual_disconnect.load(Ordering::SeqCst) {
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    Some("Disconnected".into()),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
+
+                            // Unexpected drop — enter reconnect loop
+                            if max_attempts == 0 {
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    Some("Connection closed by remote host".into()),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
+                            emit_terminal_bytes(
+                                &app,
+                                &active.connection_id,
+                                b"\r\n\x1b[33m[Nebula SSH] Connection lost. Attempting to reconnect...\x1b[0m\r\n",
+                            );
+                            attempt = 1;
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            if attempt < max_attempts {
+                                attempt += 1;
+                            } else {
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    Some(err_msg),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    // Do not auto-retry if host key was explicitly rejected or auth failed on initial try
+                    let is_fatal = err_msg.contains("rejected") || err_msg.contains("Host key");
+                    if !is_fatal && attempt < max_attempts {
+                        attempt += 1;
+                    } else {
+                        emit_terminal_bytes(
+                            &app,
+                            &active.connection_id,
+                            format!("\r\n\x1b[31m[Nebula SSH] {}\x1b[0m\r\n", err_msg).as_bytes(),
+                        );
+                        self.set_state(
+                            &app,
+                            &active,
+                            ConnectionState::Disconnected,
+                            Some(err_msg),
+                            None,
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn open_shell_channel(
+        &self,
+        handle: &SharedSshHandle,
+        cols: u32,
+        rows: u32,
+    ) -> AppResult<russh::Channel<russh::client::Msg>> {
+        let channel = {
+            let guard = handle.read().await;
+            guard
+                .channel_open_session()
+                .await
+                .map_err(|e| AppError::Ssh(format!("Failed to open shell channel: {}", e)))?
+        };
+        channel
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+            .await
+            .map_err(|e| AppError::Ssh(format!("PTY request failed: {}", e)))?;
+        channel
+            .request_shell(false)
+            .await
+            .map_err(|e| AppError::Ssh(format!("Shell request failed: {}", e)))?;
+        Ok(channel)
+    }
+
+    pub async fn send_input(&self, connection_id: &str, data: Vec<u8>) -> AppResult<()> {
+        let active = self.get_active(connection_id).await?;
+        let tx = active.shell_tx.lock().await.clone();
+        if let Some(tx) = tx {
+            tx.send(ShellCommand::Input(data))
+                .map_err(|_| AppError::Ssh("Shell channel is closed".into()))?;
+            Ok(())
+        } else {
+            Err(AppError::Ssh("Connection is not active".into()))
+        }
+    }
+
+    pub async fn resize(&self, connection_id: &str, cols: u32, rows: u32) -> AppResult<()> {
+        let active = self.get_active(connection_id).await?;
+        {
+            let mut sz = active.last_size.lock().await;
+            *sz = (cols.max(20), rows.max(5));
+        }
+        let tx = active.shell_tx.lock().await.clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(ShellCommand::Resize(cols.max(20), rows.max(5)));
+        }
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, connection_id: &str) -> AppResult<()> {
+        let active = {
+            let mut map = self.connections.write().await;
+            map.remove(connection_id)
+        };
+        if let Some(active) = active {
+            active.manual_disconnect.store(true, Ordering::SeqCst);
+            if let Some(tx) = active.shell_tx.lock().await.take() {
+                let _ = tx.send(ShellCommand::Close);
+            }
+            let handle = active
+                .chain
+                .lock()
+                .await
+                .as_ref()
+                .map(|c| c.target_handle.clone());
+            active.port_forwards.stop_all(handle.clone()).await;
+            if let Some(h) = handle {
+                let guard = h.read().await;
+                let _ = guard
+                    .disconnect(russh::Disconnect::ByApplication, "User disconnected", "en")
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn reconnect(
+        self: &Arc<Self>,
+        app: AppHandle,
+        connection_id: &str,
+    ) -> AppResult<ConnectionInfo> {
+        let (profile, (cols, rows)) = {
+            let active = self.get_active(connection_id).await?;
+            let sz = *active.last_size.lock().await;
+            (active.profile.clone(), sz)
+        };
+        self.start_connection(app, connection_id.to_string(), profile, cols, rows)
+            .await
+    }
+
+    pub async fn get_info(&self, connection_id: &str) -> AppResult<ConnectionInfo> {
+        let active = self.get_active(connection_id).await?;
+        Ok(self.build_info(&active).await)
+    }
+
+    pub async fn get_or_open_sftp(&self, connection_id: &str) -> AppResult<Arc<SftpSession>> {
+        let active = self.get_active(connection_id).await?;
+        {
+            let guard = active.sftp.lock().await;
+            if let Some(sftp) = guard.as_ref() {
+                return Ok(sftp.clone());
+            }
+        }
+        let handle = {
+            let guard = active.chain.lock().await;
+            guard
+                .as_ref()
+                .map(|c| c.target_handle.clone())
+                .ok_or_else(|| AppError::Sftp("SSH connection is not established".into()))?
+        };
+        let sftp = {
+            let guard = handle.read().await;
+            open_sftp_session(&guard).await?
+        };
+        let mut guard = active.sftp.lock().await;
+        *guard = Some(sftp.clone());
+        Ok(sftp)
+    }
+
+    pub async fn list_port_forwards(&self, connection_id: &str) -> AppResult<Vec<PortForwardState>> {
+        let active = self.get_active(connection_id).await?;
+        Ok(active.port_forwards.list_states().await)
+    }
+
+    pub async fn start_port_forward(
+        &self,
+        connection_id: &str,
+        rule: PortForwardRule,
+    ) -> AppResult<PortForwardState> {
+        let active = self.get_active(connection_id).await?;
+        let handle = {
+            let guard = active.chain.lock().await;
+            guard
+                .as_ref()
+                .map(|c| c.target_handle.clone())
+                .ok_or_else(|| AppError::Ssh("SSH connection is not established".into()))?
+        };
+        active.port_forwards.start_rule(handle, rule).await
+    }
+
+    pub async fn stop_port_forward(&self, connection_id: &str, rule_id: &str) -> AppResult<()> {
+        let active = self.get_active(connection_id).await?;
+        let handle = active
+            .chain
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.target_handle.clone());
+        active.port_forwards.stop_rule(handle, rule_id).await
+    }
+
+    pub async fn remove_port_forward(&self, connection_id: &str, rule_id: &str) -> AppResult<()> {
+        let active = self.get_active(connection_id).await?;
+        let handle = active
+            .chain
+            .lock()
+            .await
+            .as_ref()
+            .map(|c| c.target_handle.clone());
+        active.port_forwards.remove_rule(handle, rule_id).await
+    }
+
+    async fn get_active(&self, connection_id: &str) -> AppResult<Arc<ActiveConnection>> {
+        let map = self.connections.read().await;
+        map.get(connection_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("Connection {} not found", connection_id)))
+    }
+
+    async fn build_info(&self, active: &ActiveConnection) -> ConnectionInfo {
+        ConnectionInfo {
+            connection_id: active.connection_id.clone(),
+            session_id: active.profile.session_id.clone(),
+            name: active.profile.name.clone(),
+            host: active.profile.target.host.clone(),
+            port: active.profile.target.port,
+            username: active.profile.target.auth.username.clone(),
+            auth_method: active.profile.target.auth.auth_method.clone(),
+            state: active.state.lock().await.clone(),
+            connected_at: active.connected_at.lock().await.clone(),
+            proxy_jumps: active
+                .profile
+                .jumps
+                .iter()
+                .map(|j| format!("{}@{}:{}", j.auth.username, j.host, j.port))
+                .collect(),
+            server_banner: None,
+        }
+    }
+
+    async fn set_state(
+        &self,
+        app: &AppHandle,
+        active: &ActiveConnection,
+        state: ConnectionState,
+        message: Option<String>,
+        attempt: Option<u32>,
+        max_attempts: Option<u32>,
+    ) {
+        {
+            let mut s = active.state.lock().await;
+            *s = state.clone();
+        }
+        let _ = app.emit(
+            "ssh-connection-state",
+            ConnectionStateEvent {
+                connection_id: active.connection_id.clone(),
+                state,
+                message,
+                attempt,
+                max_attempts,
+            },
+        );
+    }
+
+    pub async fn test_connection(
+        &self,
+        app: AppHandle,
+        session: &Session,
+        secrets: Option<&crate::models::SessionSecretInput>,
+    ) -> AppResult<crate::models::TestConnectionResult> {
+        let profile = self.profile_from_session_with_override(session, secrets)?;
+        let test_conn_id = format!("test-{}", uuid::Uuid::new_v4());
+        let remote_forwards: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
+        let started = std::time::Instant::now();
+
+        let connect_future = connect_with_proxy_jumps(
+            &app,
+            &test_conn_id,
+            self.verifier.clone(),
+            remote_forwards,
+            &profile.jumps,
+            &profile.target,
+            0,
+            || {},
+        );
+
+        let chain = tokio::time::timeout(Duration::from_secs(15), connect_future)
+            .await
+            .map_err(|_| AppError::Ssh("连接测试超时 (15s)".to_string()))??;
+
+        let latency_ms = started.elapsed().as_millis() as u64;
+        {
+            let guard = chain.target_handle.read().await;
+            let _ = guard
+                .disconnect(russh::Disconnect::ByApplication, "Connection test completed", "en")
+                .await;
+        }
+
+        let hop_info = if profile.jumps.is_empty() {
+            String::new()
+        } else {
+            format!("（经 {} 级跳板机）", profile.jumps.len())
+        };
+        Ok(crate::models::TestConnectionResult {
+            ok: true,
+            latency_ms,
+            message: format!(
+                "连接成功{}，耗时 {} ms",
+                hop_info, latency_ms
+            ),
+        })
+    }
+
+    fn profile_from_session_with_override(
+        &self,
+        session: &Session,
+        secrets: Option<&crate::models::SessionSecretInput>,
+    ) -> AppResult<ConnectionProfile> {
+        let password = if let Some(pw) = secrets
+            .and_then(|s| s.password.as_ref())
+            .filter(|p| !p.is_empty())
+        {
+            Some(pw.clone())
+        } else if secrets.map(|s| s.clear_password).unwrap_or(false) {
+            None
+        } else if !session.id.trim().is_empty() && session.has_password {
+            KeychainStore::get_secret(&KeychainStore::session_password_key(&session.id))?
+        } else {
+            None
+        };
+
+        let passphrase = if let Some(pp) = secrets
+            .and_then(|s| s.passphrase.as_ref())
+            .filter(|p| !p.is_empty())
+        {
+            Some(pp.clone())
+        } else if secrets.map(|s| s.clear_passphrase).unwrap_or(false) {
+            None
+        } else if !session.id.trim().is_empty() && session.has_passphrase {
+            KeychainStore::get_secret(&KeychainStore::session_passphrase_key(&session.id))?
+        } else {
+            None
+        };
+
+        let mut jumps = Vec::with_capacity(session.proxy_jumps.len());
+        for hop in &session.proxy_jumps {
+            let hop_sec = secrets.and_then(|s| s.hop_secrets.iter().find(|h| h.hop_id == hop.id));
+            let hop_pw = if let Some(pw) = hop_sec
+                .and_then(|h| h.password.as_ref())
+                .filter(|p| !p.is_empty())
+            {
+                Some(pw.clone())
+            } else if hop_sec.map(|h| h.clear_password).unwrap_or(false) {
+                None
+            } else if !session.id.trim().is_empty() && hop.has_password {
+                KeychainStore::get_secret(&KeychainStore::hop_password_key(&session.id, &hop.id))?
+            } else {
+                None
+            };
+
+            let hop_pp = if let Some(pp) = hop_sec
+                .and_then(|h| h.passphrase.as_ref())
+                .filter(|p| !p.is_empty())
+            {
+                Some(pp.clone())
+            } else if hop_sec.map(|h| h.clear_passphrase).unwrap_or(false) {
+                None
+            } else if !session.id.trim().is_empty() && hop.has_passphrase {
+                KeychainStore::get_secret(&KeychainStore::hop_passphrase_key(
+                    &session.id,
+                    &hop.id,
+                ))?
+            } else {
+                None
+            };
+
+            jumps.push(HopSpec {
+                host: hop.host.clone(),
+                port: hop.port,
+                label: None,
+                auth: AuthCredentials {
+                    username: hop.username.clone(),
+                    auth_method: hop.auth_method.clone(),
+                    password: hop_pw,
+                    private_key_path: hop.private_key_path.clone(),
+                    passphrase: hop_pp,
+                },
+            });
+        }
+
+        Ok(ConnectionProfile {
+            session_id: if session.id.trim().is_empty() {
+                None
+            } else {
+                Some(session.id.clone())
+            },
+            name: session.name.clone(),
+            target: HopSpec {
+                host: session.host.clone(),
+                port: session.port,
+                label: None,
+                auth: AuthCredentials {
+                    username: session.username.clone(),
+                    auth_method: session.auth_method.clone(),
+                    password,
+                    private_key_path: session.private_key_path.clone(),
+                    passphrase,
+                },
+            },
+            jumps,
+            port_forwards: session.port_forwards.clone(),
+            reconnect_attempts: session.reconnect_attempts,
+            reconnect_interval_ms: session.reconnect_interval_ms,
+            keepalive_interval_sec: session.keepalive_interval_sec,
+        })
+    }
+
+    fn profile_from_session(&self, session: &Session) -> AppResult<ConnectionProfile> {
+        let password = if session.has_password {
+            KeychainStore::get_secret(&KeychainStore::session_password_key(&session.id))?
+        } else {
+            None
+        };
+        let passphrase = if session.has_passphrase {
+            KeychainStore::get_secret(&KeychainStore::session_passphrase_key(&session.id))?
+        } else {
+            None
+        };
+
+        let mut jumps = Vec::with_capacity(session.proxy_jumps.len());
+        for hop in &session.proxy_jumps {
+            let hop_pw = if hop.has_password {
+                KeychainStore::get_secret(&KeychainStore::hop_password_key(&session.id, &hop.id))?
+            } else {
+                None
+            };
+            let hop_pp = if hop.has_passphrase {
+                KeychainStore::get_secret(&KeychainStore::hop_passphrase_key(&session.id, &hop.id))?
+            } else {
+                None
+            };
+            jumps.push(HopSpec {
+                host: hop.host.clone(),
+                port: hop.port,
+                label: None,
+                auth: AuthCredentials {
+                    username: hop.username.clone(),
+                    auth_method: hop.auth_method.clone(),
+                    password: hop_pw,
+                    private_key_path: hop.private_key_path.clone(),
+                    passphrase: hop_pp,
+                },
+            });
+        }
+
+        Ok(ConnectionProfile {
+            session_id: Some(session.id.clone()),
+            name: session.name.clone(),
+            target: HopSpec {
+                host: session.host.clone(),
+                port: session.port,
+                label: None,
+                auth: AuthCredentials {
+                    username: session.username.clone(),
+                    auth_method: session.auth_method.clone(),
+                    password,
+                    private_key_path: session.private_key_path.clone(),
+                    passphrase,
+                },
+            },
+            jumps,
+            port_forwards: session.port_forwards.clone(),
+            reconnect_attempts: session.reconnect_attempts,
+            reconnect_interval_ms: session.reconnect_interval_ms,
+            keepalive_interval_sec: session.keepalive_interval_sec,
+        })
+    }
+}
+
+fn emit_terminal_bytes(app: &AppHandle, connection_id: &str, bytes: &[u8]) {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let _ = app.emit(
+        "ssh-terminal-output",
+        TerminalOutputEvent {
+            connection_id: connection_id.to_string(),
+            data_base64: encoded,
+        },
+    );
+}
