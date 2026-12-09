@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/favicon.svg" width="84" height="84" alt="Nebula SSH Logo" />
+  <img src="docs/logo.svg" width="84" height="84" alt="Nebula SSH Logo" />
 </p>
 
 # Nebula SSH
