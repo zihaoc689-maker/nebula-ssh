@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="public/favicon.svg" width="84" height="84" alt="Nebula SSH Logo" />
+</p>
+
 # Nebula SSH
 
 Modern, lightweight, pure-Rust desktop SSH client built with **Tauri 2**, **Rust (`russh` / `russh-keys` / `russh-sftp`)**, and **React 19 + TypeScript + xterm.js**.
@@ -22,8 +26,9 @@ Modern, lightweight, pure-Rust desktop SSH client built with **Tauri 2**, **Rust
   - Local & remote file browsing with editable path jump bars and **Follow Focused Terminal CWD** sync (OSC 7 / title / Ubuntu, Kali, CentOS prompts / `cd`).
   - Upload, download, delete, rename, `chmod`, built-in line-numbered text editor, and chunked transfer queue with speed, progress, pause/resume, and cancel.
 - **Snippets, History & Customization**:
-  - Global / per-session command snippets with `{{param}}` template dialogs and SQLite-backed searchable command history.
-  - 8 UI themes (4 Dark + 4 Light), 20 terminal color schemes (11 Dark + 9 Light) with per-terminal dark/light toggle, customizable UI & terminal fonts/sizes, and configurable motion/animation speed.
+  - Global / per-session command snippets with `{{param}}` template dialogs and SQLite-backed searchable command history (captures full Tab-completed & history-recalled commands from terminal buffer).
+  - **Unified Terminal Style** option: consistent cross-distro prompt + standard OSC 7 CWD sync + theme-adaptive ANSI syntax highlighting (`minimumContrastRatio: 4.5`).
+  - **16 UI themes (8 Dark + 8 Light)** paired 1:1 with **16 Terminal color schemes** across 8 iconic theme families (Tokyo Night, Nord, Catppuccin, One, GitHub, Solarized, Gruvbox, Rosé Pine) with in-family dark/light switching, customizable UI & terminal fonts/sizes, and configurable motion speed.
 
 ## Tech Stack
 

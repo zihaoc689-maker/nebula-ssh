@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../../lib/tauri";
 import { subscribeTerminalOutput } from "../../lib/terminalBuffer";
-import { resolvePaneTerminalScheme } from "../../lib/themes";
+import { getTerminalScheme, resolvePaneTerminalScheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
@@ -54,7 +54,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
-  const cmdLineBufRef = useRef<string>("");
+  const promptAnchorRef = useRef<{ row: number; col: number } | null>(null);
   const prevCwdRef = useRef<string>("~");
   const promptScanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -86,6 +86,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       cursorBlink: settings.cursorBlink,
       scrollback: settings.scrollback,
       theme: scheme.theme,
+      minimumContrastRatio: 4.5,
       convertEol: false,
       allowTransparency: settings.opacity < 1,
     });
@@ -151,25 +152,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       const livePane = currentTab?.panes.find((p) => p.id === pane.id);
       if (!livePane) return;
 
-      const targets =
-        currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
-          ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
-          : [livePane];
-
-      for (const target of targets) {
-        if (target.state === "connected") {
-          void api.sendTerminalInput(target.connectionId, data).catch(() => {});
-        }
-      }
-
-      // Lightweight command line tracker for SQLite command history & cd CWD fallback
+      // Capture exact prompt-end cursor anchor on the first keystroke of a new command line,
+      // and extract the FULL rendered command from xterm's buffer on Enter (captures Tab completion,
+      // Up-Arrow history recall, mid-line edits, etc., while skipping zsh autosuggestion ghost text)
       if (data === "\r" || data === "\n") {
-        const cmd = cmdLineBufRef.current.trim();
-        cmdLineBufRef.current = "";
-        if (cmd.length > 0 && !cmd.startsWith("\x1b")) {
-          void recordCommandHistory(livePane.sessionId, livePane.title, cmd);
+        const executedCmd = extractExecutedCommandFromBuffer(term, promptAnchorRef.current);
+        promptAnchorRef.current = null;
+        if (executedCmd) {
+          void recordCommandHistory(livePane.sessionId, livePane.title, executedCmd);
           const nextCwd = resolveCdCommand(
-            cmd,
+            executedCmd,
             livePane.currentCwd ?? "~",
             prevCwdRef.current
           );
@@ -180,14 +172,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             updatePaneCwd(livePane.connectionId, nextCwd);
           }
         }
-      } else if (data === "\x7f" || data === "\b") {
-        cmdLineBufRef.current = cmdLineBufRef.current.slice(0, -1);
-      } else if (data === "\x03" || data === "\x15") {
-        cmdLineBufRef.current = "";
-      } else if (data.length === 1 && data.charCodeAt(0) >= 32) {
-        cmdLineBufRef.current += data;
-      } else if (data.length > 1 && !data.includes("\x1b")) {
-        cmdLineBufRef.current += data.replace(/[\r\n]+/g, " ");
+      } else if (data === "\x03" || data === "\x15" || data === "\x0c") {
+        // Ctrl+C / Ctrl+U / Ctrl+L resets current line anchor
+        promptAnchorRef.current = null;
+      } else if (promptAnchorRef.current === null && term.buffer.active.type === "normal") {
+        const buf = term.buffer.active;
+        promptAnchorRef.current = {
+          row: buf.baseY + buf.cursorY,
+          col: buf.cursorX,
+        };
+      }
+
+      const targets =
+        currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
+          ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
+          : [livePane];
+
+      for (const target of targets) {
+        if (target.state === "connected") {
+          void api.sendTerminalInput(target.connectionId, data).catch(() => {});
+        }
       }
     });
 
@@ -219,9 +223,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     // Subscribe to buffered SSH stdout stream for this connectionId (replays history cleanly on split/detach)
     const unsubscribeOutput = subscribeTerminalOutput(pane.connectionId, (bytes) => {
       term.write(bytes);
-      // 3) Scan active shell prompt line (and previous line for 2-line prompts like Kali zsh)
+      // 3) Distro-specific prompt line scan (automatically disabled when Unified Terminal Style is enabled)
+      if (useAppStore.getState().settings.unifiedTerminalStyle) return;
       if (promptScanTimerRef.current) clearTimeout(promptScanTimerRef.current);
       promptScanTimerRef.current = setTimeout(() => {
+        if (useAppStore.getState().settings.unifiedTerminalStyle) return;
         try {
           const buf = term.buffer.active;
           const absY = buf.baseY + buf.cursorY;
@@ -272,6 +278,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.options.cursorStyle = settings.cursorStyle;
     term.options.cursorBlink = settings.cursorBlink;
     term.options.scrollback = settings.scrollback;
+    term.options.minimumContrastRatio = 4.5;
     term.options.allowTransparency = settings.opacity < 1;
 
     if (settings.webglEnabled && !webglRef.current) {
@@ -324,6 +331,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
+        if (promptAnchorRef.current === null && termRef.current?.buffer.active.type === "normal") {
+          const buf = termRef.current.buffer.active;
+          promptAnchorRef.current = { row: buf.baseY + buf.cursorY, col: buf.cursorX };
+        }
         const state = useAppStore.getState();
         const currentTab = state.tabs.find((t) => t.id === tabId);
         const livePane = currentTab?.panes.find((p) => p.id === pane.id);
@@ -389,6 +400,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
   const isTerminalLight = scheme.mode === "light";
+  const counterpartTerminal = getTerminalScheme(scheme.counterpartId);
 
   return (
     <div
@@ -428,7 +440,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            title={isTerminalLight ? "切换此终端为暗色主题" : "切换此终端为亮色主题"}
+            title={`切换此终端为对应${isTerminalLight ? "暗色" : "亮色"}主题 (${counterpartTerminal.name})`}
             onClick={(e) => {
               e.stopPropagation();
               togglePaneThemeMode(tabId, pane.id);
@@ -610,6 +622,117 @@ export const ConnectionDot: React.FC<{
 function getCurrentPaneCwd(tabId: string, paneId: string): string | null {
   const tab = useAppStore.getState().tabs.find((t) => t.id === tabId);
   return tab?.panes.find((p) => p.id === paneId)?.currentCwd ?? null;
+}
+
+/**
+ * Extracts the exact executed shell command from xterm's rendered buffer right before Enter,
+ * properly capturing Tab-completed paths, Up-Arrow recalled commands, wrapped multi-line commands,
+ * while stripping prompt prefixes and ignoring dim/gray zsh-autosuggestions ghost text after the cursor.
+ */
+function extractExecutedCommandFromBuffer(
+  term: Terminal,
+  anchor: { row: number; col: number } | null
+): string | null {
+  try {
+    const buf = term.buffer.active;
+    // Skip fullscreen / alternate-screen TUI apps (vim, nano, htop, less, tmux)
+    if (buf.type !== "normal") return null;
+
+    const cursorAbsY = buf.baseY + buf.cursorY;
+    const cursorX = buf.cursorX;
+
+    let startY = cursorAbsY;
+    while (startY > 0 && buf.getLine(startY)?.isWrapped) {
+      startY -= 1;
+    }
+    let endY = cursorAbsY;
+    while (endY + 1 < buf.length && buf.getLine(endY + 1)?.isWrapped) {
+      endY += 1;
+    }
+
+    // Reconstruct logical line, stripping trailing zsh-autosuggestions ghost text (fg palette 8 / dim) past cursor
+    const parts: string[] = [];
+    for (let y = startY; y <= endY; y++) {
+      const line = buf.getLine(y);
+      if (!line) continue;
+      if (y === cursorAbsY) {
+        parts.push(readLineWithoutAutosuggestion(line, cursorX));
+      } else if (y > cursorAbsY) {
+        // Check if entire continuation row is ghost suggestion (fg=8 or dim)
+        const firstCell = line.getCell(0);
+        const isGhost =
+          firstCell &&
+          ((firstCell.isFgPalette() && firstCell.getFgColor() === 8) || Boolean(firstCell.isDim()));
+        if (isGhost) break;
+        parts.push(line.translateToString(true));
+      } else {
+        parts.push(line.translateToString(false));
+      }
+    }
+
+    const fullLine = parts.join("").trimEnd();
+    if (!fullLine) return null;
+
+    // Never record password / passphrase prompts
+    if (/(?:password|passphrase|enter pin|verification code)\b.*:\s*$/i.test(fullLine)) {
+      return null;
+    }
+
+    let cmd: string;
+    if (anchor && anchor.row === startY && anchor.col >= 0 && anchor.col <= fullLine.length) {
+      cmd = fullLine.slice(anchor.col).trim();
+    } else {
+      cmd = stripPromptPrefix(fullLine);
+    }
+
+    // Ignore internal unified init script or empty strings
+    if (!cmd || cmd.includes("__nebula_prompt") || cmd.includes("__nebula_precmd")) {
+      return null;
+    }
+    return cmd;
+  } catch {
+    return null;
+  }
+}
+
+function readLineWithoutAutosuggestion(
+  line: NonNullable<ReturnType<Terminal["buffer"]["active"]["getLine"]>>,
+  cursorX: number
+): string {
+  const len = line.length;
+  let endCol = len;
+  // Walk from cursorX to end: if remaining non-space cells are gray ghost text (palette 8 or dim), cut there
+  for (let col = cursorX; col < len; col++) {
+    const cell = line.getCell(col);
+    if (!cell) continue;
+    const ch = cell.getChars();
+    if (!ch || ch === " ") continue;
+    const isGhost =
+      (cell.isFgPalette() && cell.getFgColor() === 8) || Boolean(cell.isDim());
+    if (isGhost) {
+      endCol = col;
+    }
+    break;
+  }
+  return line.translateToString(true, 0, endCol);
+}
+
+function stripPromptPrefix(line: string): string {
+  const trimmed = line.trim();
+  // Match unified prompt ("user@host /dir ❯ cmd"), Kali ("└─$ cmd" / "└─# cmd"),
+  // Ubuntu ("user@host:/dir$ cmd"), CentOS ("[user@host dir]# cmd"), or generic ("$ cmd", "# cmd", "% cmd", "> cmd")
+  const patterns = [
+    /^.*?❯\s+(.+)$/,
+    /^.*?└─[#$%]\s+(.+)$/,
+    /^[^@\s]+@[^:\s]+:[^\s]*\s*[#$%>]\s+(.+)$/,
+    /^\[[^\]]+\]\s*[#$%>]\s+(.+)$/,
+    /^[#$%>]\s+(.+)$/,
+  ];
+  for (const re of patterns) {
+    const m = trimmed.match(re);
+    if (m?.[1]) return m[1].trim();
+  }
+  return "";
 }
 
 function parseOsc7Path(data: string): string | null {

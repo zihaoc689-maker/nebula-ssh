@@ -267,6 +267,20 @@ impl ConnectionManager {
                     match self.open_shell_channel(&handle, cols, rows).await {
                         Ok(mut channel) => {
                             let (tx, mut rx) = mpsc::unbounded_channel::<ShellCommand>();
+                            let unified_style = self
+                                .store
+                                .load_settings()
+                                .map(|s| s.unified_terminal_style)
+                                .unwrap_or(false);
+                            if unified_style {
+                                let tx_init = tx.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(380)).await;
+                                    let _ = tx_init.send(ShellCommand::Input(
+                                        UNIFIED_SHELL_INIT_SCRIPT.as_bytes().to_vec(),
+                                    ));
+                                });
+                            }
                             {
                                 let mut shell_guard = active.shell_tx.lock().await;
                                 *shell_guard = Some(tx);
@@ -855,6 +869,42 @@ impl ConnectionManager {
         })
     }
 }
+
+const UNIFIED_SHELL_INIT_SCRIPT: &str = concat!(
+    " if [ -n \"$BASH_VERSION\" ]; then ",
+    "export HISTCONTROL=ignorespace:ignoredups; ",
+    "__nebula_prompt(){ local ec=$?; printf '\\033]7;file://%s%s\\007' \"${HOSTNAME:-$(hostname 2>/dev/null)}\" \"$PWD\"; ",
+    "if [ $ec -eq 0 ]; then PS1='\\[\\033[1;36m\\]\\u@\\h\\[\\033[0m\\] \\[\\033[1;34m\\]\\w\\[\\033[0m\\] \\[\\033[1;32m\\]❯\\[\\033[0m\\] '; ",
+    "else PS1='\\[\\033[1;36m\\]\\u@\\h\\[\\033[0m\\] \\[\\033[1;34m\\]\\w\\[\\033[0m\\] \\[\\033[1;31m\\]❯\\[\\033[0m\\] '; fi; }; ",
+    "PROMPT_COMMAND=__nebula_prompt; ",
+    "elif [ -n \"$ZSH_VERSION\" ]; then ",
+    "setopt HIST_IGNORE_SPACE PROMPT_SUBST 2>/dev/null; ",
+    "unfunction precmd 2>/dev/null; ",
+    "__nebula_precmd(){ printf '\\033]7;file://%s%s\\007' \"${HOST:-$(hostname 2>/dev/null)}\" \"$PWD\"; }; ",
+    "precmd_functions=(__nebula_precmd); ",
+    "PROMPT='%F{cyan}%B%n@%m%b%f %F{blue}%B%~%b%f %(?.%F{green}.%F{red})%B❯%b%f '; RPROMPT=''; ",
+    "ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'; ",
+    "if (( ${+ZSH_HIGHLIGHT_STYLES} )); then ",
+    "ZSH_HIGHLIGHT_STYLES[default]='none'; ",
+    "ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=red,bold'; ",
+    "ZSH_HIGHLIGHT_STYLES[reserved-word]='fg=magenta,bold'; ",
+    "ZSH_HIGHLIGHT_STYLES[alias]='fg=cyan'; ",
+    "ZSH_HIGHLIGHT_STYLES[builtin]='fg=green'; ",
+    "ZSH_HIGHLIGHT_STYLES[function]='fg=cyan'; ",
+    "ZSH_HIGHLIGHT_STYLES[command]='fg=green,bold'; ",
+    "ZSH_HIGHLIGHT_STYLES[precommand]='fg=green,underline'; ",
+    "ZSH_HIGHLIGHT_STYLES[path]='fg=blue,underline'; ",
+    "ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=yellow'; ",
+    "ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=yellow'; ",
+    "ZSH_HIGHLIGHT_STYLES[comment]='fg=8'; ",
+    "ZSH_HIGHLIGHT_STYLES[redirection]='fg=magenta'; fi; ",
+    "else ",
+    "PS1=\"$(printf '\\033[1;36m')$(whoami)@$(hostname 2>/dev/null)$(printf '\\033[0m \\033[1;34m')\\$PWD$(printf '\\033[0m \\033[1;32m❯\\033[0m ')\"; ",
+    "fi; ",
+    "export CLICOLOR=1 GREP_COLORS='mt=1;31:fn=35:ln=32:se=36' GCC_COLORS='error=01;31:warning=01;35:note=01;36:caret=01;32:locus=01;32:quote=01' ",
+    "LS_COLORS='di=1;34:ln=36:ex=1;32:so=35:pi=33:bd=1;33:cd=1;33:or=1;31:mi=1;31:*.tar=31:*.tgz=31:*.zip=31:*.gz=31:*.sh=32:*.py=33:*.rs=33:*.js=33:*.ts=36:*.json=36:*.yml=36:*.yaml=36:*.md=35:*.log=33'; ",
+    "alias ls='ls --color=auto' grep='grep --color=auto' 2>/dev/null; clear\n"
+);
 
 fn emit_terminal_bytes(app: &AppHandle, connection_id: &str, bytes: &[u8]) {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);

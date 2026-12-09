@@ -3,7 +3,8 @@
 @tailwind utilities;
 
 :root,
-[data-theme="dark"] {
+[data-theme="dark"],
+[data-theme="tokyo-night-dark"] {
   --bg-app: #1a1b26;
   --bg-sidebar: #16161e;
   --bg-terminal: #1a1b26;
@@ -38,22 +39,7 @@
   --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-[data-theme="light"] {
-  --bg-app: #f5f5f7;
-  --bg-sidebar: #ebebf0;
-  --bg-terminal: #ffffff;
-  --bg-panel: #ffffff;
-  --bg-hover: #e2e4ec;
-  --text-primary: #1a1b26;
-  --text-secondary: #4a5068;
-  --text-muted: #78809b;
-  --accent: #3d59a1;
-  --accent-hover: #2d4685;
-  --border: #d4d7e3;
-  --success: #4a8a28;
-  --warning: #b57c16;
-  --error: #cf3454;
-}
+/* ---- 8 Dark UI Themes ---- */
 
 [data-theme="nord-dark"] {
   --bg-app: #2e3440;
@@ -89,27 +75,166 @@
   --error: #f38ba8;
 }
 
-[data-theme="dracula-dark"] {
-  --bg-app: #282a36;
-  --bg-sidebar: #21222c;
-  --bg-terminal: #282a36;
-  --bg-panel: #313444;
-  --bg-hover: #44475a;
-  --text-primary: #f8f8f2;
-  --text-secondary: #d6d8e5;
-  --text-muted: #7c88b8;
-  --accent: #bd93f9;
-  --accent-hover: #d1b3ff;
-  --border: #44475a;
-  --success: #50fa7b;
-  --warning: #f1fa8c;
-  --error: #ff5555;
+[data-theme="one-dark"] {
+  --bg-app: #282c34;
+  --bg-sidebar: #21252b;
+  --bg-terminal: #282c34;
+  --bg-panel: #2f343f;
+  --bg-hover: #3a404d;
+  --text-primary: #dcdfe4;
+  --text-secondary: #abb2bf;
+  --text-muted: #6c7382;
+  --accent: #61afef;
+  --accent-hover: #7ec0f7;
+  --border: #3a404d;
+  --success: #98c379;
+  --warning: #e5c07b;
+  --error: #e06c75;
+}
+
+[data-theme="github-dark"] {
+  --bg-app: #0d1117;
+  --bg-sidebar: #090c10;
+  --bg-terminal: #0d1117;
+  --bg-panel: #161b22;
+  --bg-hover: #21262d;
+  --text-primary: #e6edf3;
+  --text-secondary: #c9d1d9;
+  --text-muted: #7d8590;
+  --accent: #58a6ff;
+  --accent-hover: #79c0ff;
+  --border: #30363d;
+  --success: #3fb950;
+  --warning: #d29922;
+  --error: #f85149;
+}
+
+[data-theme="solarized-dark"] {
+  --bg-app: #002b36;
+  --bg-sidebar: #00212b;
+  --bg-terminal: #002b36;
+  --bg-panel: #073642;
+  --bg-hover: #0d4654;
+  --text-primary: #eee8d5;
+  --text-secondary: #93a1a1;
+  --text-muted: #657b83;
+  --accent: #268bd2;
+  --accent-hover: #3ca0e6;
+  --border: #0e4a59;
+  --success: #859900;
+  --warning: #b58900;
+  --error: #dc322f;
+}
+
+[data-theme="gruvbox-dark"] {
+  --bg-app: #282828;
+  --bg-sidebar: #1d2021;
+  --bg-terminal: #282828;
+  --bg-panel: #32302f;
+  --bg-hover: #3c3836;
+  --text-primary: #ebdbb2;
+  --text-secondary: #d5c4a1;
+  --text-muted: #928374;
+  --accent: #d79921;
+  --accent-hover: #fabd2f;
+  --border: #504945;
+  --success: #b8bb26;
+  --warning: #fabd2f;
+  --error: #fb4934;
+}
+
+[data-theme="rose-pine-dark"] {
+  --bg-app: #191724;
+  --bg-sidebar: #14121d;
+  --bg-terminal: #191724;
+  --bg-panel: #1f1d2e;
+  --bg-hover: #26233a;
+  --text-primary: #e0def4;
+  --text-secondary: #b9b5d6;
+  --text-muted: #6e6a86;
+  --accent: #c4a7e7;
+  --accent-hover: #d6bff2;
+  --border: #2e2a45;
+  --success: #9ccfd8;
+  --warning: #f6c177;
+  --error: #eb6f92;
+}
+
+/* ---- 8 Light UI Themes (1:1 paired with Dark) ---- */
+
+[data-theme="light"],
+[data-theme="tokyo-night-light"] {
+  --bg-app: #f5f6fa;
+  --bg-sidebar: #ebedf5;
+  --bg-terminal: #f5f6fa;
+  --bg-panel: #ffffff;
+  --bg-hover: #e1e4f0;
+  --text-primary: #1a1b26;
+  --text-secondary: #4a5068;
+  --text-muted: #78809b;
+  --accent: #3d59a1;
+  --accent-hover: #2d4685;
+  --border: #d4d7e3;
+  --success: #485e30;
+  --warning: #8f5e15;
+  --error: #c64343;
+}
+
+[data-theme="nord-light"] {
+  --bg-app: #eceff4;
+  --bg-sidebar: #e5e9f0;
+  --bg-terminal: #eceff4;
+  --bg-panel: #f7f9fc;
+  --bg-hover: #d8dee9;
+  --text-primary: #2e3440;
+  --text-secondary: #4c566a;
+  --text-muted: #7b88a1;
+  --accent: #5e81ac;
+  --accent-hover: #4c709e;
+  --border: #cfd6e3;
+  --success: #5d7e46;
+  --warning: #a67628;
+  --error: #bf616a;
+}
+
+[data-theme="catppuccin-light"] {
+  --bg-app: #eff1f5;
+  --bg-sidebar: #e6e9ef;
+  --bg-terminal: #eff1f5;
+  --bg-panel: #f8f9fc;
+  --bg-hover: #dce0e8;
+  --text-primary: #4c4f69;
+  --text-secondary: #5c5f77;
+  --text-muted: #7c7f93;
+  --accent: #1e66f5;
+  --accent-hover: #1554d4;
+  --border: #ccd0da;
+  --success: #40a02b;
+  --warning: #df8e1d;
+  --error: #d20f39;
+}
+
+[data-theme="one-light"] {
+  --bg-app: #fafafa;
+  --bg-sidebar: #f0f0f2;
+  --bg-terminal: #fafafa;
+  --bg-panel: #ffffff;
+  --bg-hover: #e5e5e8;
+  --text-primary: #383a42;
+  --text-secondary: #565966;
+  --text-muted: #848896;
+  --accent: #4078f2;
+  --accent-hover: #2b65e3;
+  --border: #dcdde2;
+  --success: #50a14f;
+  --warning: #a87300;
+  --error: #e45649;
 }
 
 [data-theme="github-light"] {
   --bg-app: #f6f8fa;
   --bg-sidebar: #eef1f4;
-  --bg-terminal: #ffffff;
+  --bg-terminal: #f6f8fa;
   --bg-panel: #ffffff;
   --bg-hover: #e5eaf0;
   --text-primary: #24292f;
@@ -123,38 +248,55 @@
   --error: #cf222e;
 }
 
-[data-theme="rose-dawn"] {
+[data-theme="solarized-light"] {
+  --bg-app: #fdf6e3;
+  --bg-sidebar: #eee8d5;
+  --bg-terminal: #fdf6e3;
+  --bg-panel: #fffbf0;
+  --bg-hover: #e5dec9;
+  --text-primary: #073642;
+  --text-secondary: #586e75;
+  --text-muted: #839496;
+  --accent: #268bd2;
+  --accent-hover: #1d6fa5;
+  --border: #dbd4bf;
+  --success: #6f8500;
+  --warning: #a57900;
+  --error: #dc322f;
+}
+
+[data-theme="gruvbox-light"] {
+  --bg-app: #fbf1c7;
+  --bg-sidebar: #f2e5bc;
+  --bg-terminal: #fbf1c7;
+  --bg-panel: #f9f5d7;
+  --bg-hover: #ebdbb2;
+  --text-primary: #3c3836;
+  --text-secondary: #504945;
+  --text-muted: #7c6f64;
+  --accent: #b57614;
+  --accent-hover: #9c640c;
+  --border: #d5c4a1;
+  --success: #79740e;
+  --warning: #b57614;
+  --error: #cc241d;
+}
+
+[data-theme="rose-pine-light"] {
   --bg-app: #faf4ed;
   --bg-sidebar: #f2e9e1;
-  --bg-terminal: #fffaf3;
+  --bg-terminal: #faf4ed;
   --bg-panel: #fffaf3;
   --bg-hover: #ebe0d6;
   --text-primary: #575279;
   --text-secondary: #6e6a86;
   --text-muted: #9893a5;
   --accent: #b4637a;
-  --accent-hover: #9e4f66;
+  --accent-hover: #9b4f64;
   --border: #dfdad9;
   --success: #286983;
-  --warning: #c9801d;
+  --warning: #c47d1c;
   --error: #b4637a;
-}
-
-[data-theme="everforest-light"] {
-  --bg-app: #f3ead3;
-  --bg-sidebar: #eae0c6;
-  --bg-terminal: #fdf6e3;
-  --bg-panel: #fdf6e3;
-  --bg-hover: #e2d8bd;
-  --text-primary: #475258;
-  --text-secondary: #5c6a72;
-  --text-muted: #829181;
-  --accent: #6c8c14;
-  --accent-hover: #58750c;
-  --border: #d5ccb4;
-  --success: #5b8200;
-  --warning: #ba8200;
-  --error: #d94643;
 }
 
 * {
@@ -206,6 +348,18 @@ textarea:focus-visible,
 
 button:active:not(:disabled) {
   transform: translateY(0.5px);
+}
+
+/* Remove native number input spin arrows */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
 }
 
 /* Subtle custom scrollbars */

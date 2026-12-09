@@ -15,7 +15,7 @@ import {
   Sun,
 } from "lucide-react";
 import { extractTemplateParams } from "../../lib/shortcuts";
-import { isLightUiTheme } from "../../lib/themes";
+import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
 import { AnimatedModal } from "./AnimatedModal";
 
@@ -45,7 +45,7 @@ export const CommandPaletteModal: React.FC = () => {
   const setSshConfigImportOpen = useAppStore((s) => s.setSshConfigImportOpen);
   const setSnippetParamModal = useAppStore((s) => s.setSnippetParamModal);
   const sendCommandToActiveTarget = useAppStore((s) => s.sendCommandToActiveTarget);
-  const updateSettings = useAppStore((s) => s.updateSettings);
+  const toggleThemeMode = useAppStore((s) => s.toggleThemeMode);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -130,15 +130,16 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: "act:theme",
-        label: isLightUiTheme(settings.theme) ? "切换到暗色界面主题" : "切换到亮色界面主题",
+        label: `切换到对应${isLightUiTheme(settings.theme) ? "暗色" : "亮色"}主题 (${
+          getUiTheme(getCounterpartThemeId(settings.theme)).name
+        })`,
         category: "外观",
         icon: isLightUiTheme(settings.theme) ? (
           <Moon className="h-3.5 w-3.5 text-accent" />
         ) : (
           <Sun className="h-3.5 w-3.5 text-warning" />
         ),
-        run: () =>
-          void updateSettings({ theme: isLightUiTheme(settings.theme) ? "dark" : "light" }),
+        run: () => void toggleThemeMode(),
       },
       {
         id: "act:settings",
@@ -198,7 +199,7 @@ export const CommandPaletteModal: React.FC = () => {
     setSshConfigImportOpen,
     setSnippetParamModal,
     sendCommandToActiveTarget,
-    updateSettings,
+    toggleThemeMode,
   ]);
 
   const executeItem = (item: PaletteItem) => {

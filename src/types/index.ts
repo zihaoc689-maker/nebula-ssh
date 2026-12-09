@@ -100,14 +100,22 @@ export interface HistoryEntry {
 }
 
 export type AppTheme =
-  | "dark"
+  | "tokyo-night-dark"
   | "nord-dark"
   | "catppuccin-dark"
-  | "dracula-dark"
-  | "light"
+  | "one-dark"
+  | "github-dark"
+  | "solarized-dark"
+  | "gruvbox-dark"
+  | "rose-pine-dark"
+  | "tokyo-night-light"
+  | "nord-light"
+  | "catppuccin-light"
+  | "one-light"
   | "github-light"
-  | "rose-dawn"
-  | "everforest-light";
+  | "solarized-light"
+  | "gruvbox-light"
+  | "rose-pine-light";
 export type CursorStyle = "block" | "underline" | "bar";
 
 export interface AppSettings {
@@ -127,6 +135,7 @@ export interface AppSettings {
   blur: number;
   animationsEnabled: boolean;
   animationSpeed: number;
+  unifiedTerminalStyle: boolean;
   defaultReconnectAttempts: number;
   defaultReconnectIntervalMs: number;
 }

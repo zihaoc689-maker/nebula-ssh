@@ -230,12 +230,14 @@ pub struct AppSettings {
     pub animations_enabled: bool,
     #[serde(default = "default_animation_speed")]
     pub animation_speed: f32,
+    #[serde(default)]
+    pub unified_terminal_style: bool,
     pub default_reconnect_attempts: u32,
     pub default_reconnect_interval_ms: u64,
 }
 
 fn default_ui_theme() -> String {
-    "dark".to_string()
+    "tokyo-night-dark".to_string()
 }
 
 fn default_ui_font_family() -> String {
@@ -259,7 +261,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: default_ui_theme(),
-            terminal_scheme: "tokyo-night".to_string(),
+            terminal_scheme: "tokyo-night-dark".to_string(),
             ui_font_family: default_ui_font_family(),
             ui_font_size: default_ui_font_size(),
             font_family: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Consolas, monospace"
@@ -275,6 +277,7 @@ impl Default for AppSettings {
             blur: 0,
             animations_enabled: default_animations_enabled(),
             animation_speed: default_animation_speed(),
+            unified_terminal_style: false,
             default_reconnect_attempts: 3,
             default_reconnect_interval_ms: 2000,
         }

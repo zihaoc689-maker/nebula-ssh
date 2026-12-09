@@ -7,9 +7,9 @@ import {
   Radio,
   Rows2,
   Server,
-  Terminal as TerminalIcon,
   X,
 } from "lucide-react";
+import { NebulaLogo } from "../common/NebulaLogo";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel, WorkspaceTab } from "../../types";
 import { ConnectionDot, TerminalPane } from "../terminal/TerminalPane";
@@ -504,9 +504,7 @@ export const Workspace: React.FC = () => {
       <div ref={workspaceBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {tabs.length === 0 ? (
           <div className="anim-pane-enter flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-border bg-panel">
-              <TerminalIcon className="h-7 w-7 text-accent" />
-            </div>
+            <NebulaLogo className="h-16 w-16 drop-shadow-lg" />
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-text-primary">欢迎使用 Nebula SSH</h2>
               <p className="max-w-sm text-xs text-text-secondary">

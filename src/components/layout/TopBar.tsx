@@ -16,12 +16,12 @@ import {
   Settings,
   Square,
   Sun,
-  Terminal,
   X,
   Zap,
 } from "lucide-react";
+import { NebulaLogo } from "../common/NebulaLogo";
 import { isTauriRuntime } from "../../lib/tauri";
-import { isLightUiTheme } from "../../lib/themes";
+import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
 import type { AuthMethod } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
@@ -46,7 +46,7 @@ export const TopBar: React.FC = () => {
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
-  const updateSettings = useAppStore((s) => s.updateSettings);
+  const toggleThemeMode = useAppStore((s) => s.toggleThemeMode);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -116,9 +116,7 @@ export const TopBar: React.FC = () => {
           data-tauri-drag-region
           className="flex items-center gap-2 pr-1"
         >
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-accent/15 text-accent ring-1 ring-accent/25">
-            <Terminal className="h-3.5 w-3.5" />
-          </div>
+          <NebulaLogo className="h-6 w-6 shrink-0 drop-shadow-sm" />
           <span className="text-xs font-semibold tracking-wide text-text-primary">
             Nebula SSH
           </span>
@@ -278,10 +276,10 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title={isLightUiTheme(settings.theme) ? "切换到暗色主题" : "切换到亮色主题"}
-            onClick={() =>
-              void updateSettings({ theme: isLightUiTheme(settings.theme) ? "dark" : "light" })
-            }
+            title={`切换到对应${isLightUiTheme(settings.theme) ? "暗色" : "亮色"}主题 (${
+              getUiTheme(getCounterpartThemeId(settings.theme)).name
+            })`}
+            onClick={() => void toggleThemeMode()}
             className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
           >
             {isLightUiTheme(settings.theme) ? (

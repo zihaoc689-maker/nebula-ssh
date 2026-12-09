@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, isTauriRuntime } from "../lib/tauri";
 import { clearTerminalBuffer } from "../lib/terminalBuffer";
-import { getTerminalScheme } from "../lib/themes";
+import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
 import type {
   AppSettings,
   AuthMethod,
@@ -24,8 +24,8 @@ import type {
 } from "../types";
 
 const DEFAULT_SETTINGS: AppSettings = {
-  theme: "dark",
-  terminalScheme: "tokyo-night",
+  theme: "tokyo-night-dark",
+  terminalScheme: "tokyo-night-dark",
   uiFontFamily:
     '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
   uiFontSize: 13,
@@ -41,6 +41,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   blur: 0,
   animationsEnabled: true,
   animationSpeed: 1.0,
+  unifiedTerminalStyle: false,
   defaultReconnectAttempts: 3,
   defaultReconnectIntervalMs: 2000,
 };
@@ -135,6 +136,7 @@ interface AppStoreState {
 
   // Settings
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  toggleThemeMode: () => Promise<void>;
 
   // Connections & Tabs/Splits
   openSessionInTab: (session: Session) => Promise<void>;
@@ -234,7 +236,7 @@ function getAnimExitMs(settings: AppSettings): number {
 
 function applyThemeToDom(settings: AppSettings) {
   const root = document.documentElement;
-  root.setAttribute("data-theme", settings.theme);
+  root.setAttribute("data-theme", normalizeThemeId(settings.theme));
   root.setAttribute("data-animations", settings.animationsEnabled ? "on" : "off");
   const uiSize = Math.min(20, Math.max(11, settings.uiFontSize || 13));
   root.style.setProperty("--ui-font-family", settings.uiFontFamily || DEFAULT_SETTINGS.uiFontFamily);
@@ -298,7 +300,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         api.searchHistory(null, "", 200),
         api.sftpListTransfers(),
       ]);
-      const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...settings };
+      const mergedSettings: AppSettings = {
+        ...DEFAULT_SETTINGS,
+        ...settings,
+        theme: normalizeThemeId(settings.theme),
+        terminalScheme: normalizeThemeId(settings.terminalScheme),
+      };
       applyThemeToDom(mergedSettings);
       set({
         groups: sg.groups,
@@ -454,12 +461,30 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   updateSettings: async (partial) => {
-    const merged = { ...get().settings, ...partial };
+    const merged: AppSettings = {
+      ...get().settings,
+      ...partial,
+      theme: normalizeThemeId(partial.theme ?? get().settings.theme),
+      terminalScheme: normalizeThemeId(partial.terminalScheme ?? get().settings.terminalScheme),
+    };
     applyThemeToDom(merged);
     set({ settings: merged });
     if (isTauriRuntime()) {
       await api.saveSettings(merged);
     }
+  },
+
+  toggleThemeMode: async () => {
+    const current = get().settings;
+    const nextUi = getCounterpartThemeId(current.theme);
+    const nextTerm = getCounterpartThemeId(current.terminalScheme);
+    set((s) => ({
+      tabs: s.tabs.map((t) => ({
+        ...t,
+        panes: t.panes.map((p) => (p.themeOverride ? { ...p, themeOverride: null } : p)),
+      })),
+    }));
+    await get().updateSettings({ theme: nextUi, terminalScheme: nextTerm });
   },
 
   openSessionInTab: async (session) => {

@@ -33,7 +33,9 @@ const SettingsModalInner: React.FC<{
   onClose: () => void;
 }> = ({ initialSettings, onApply, onClose }) => {
   const [tab, setTab] = useState<"appearance" | "terminal" | "knownHosts">("appearance");
+  const [uiThemeFilter, setUiThemeFilter] = useState<"all" | "dark" | "light">("all");
   const [schemeFilter, setSchemeFilter] = useState<"all" | "dark" | "light">("all");
+  const [linkTerminalToUi, setLinkTerminalToUi] = useState(true);
   const [draft, setDraft] = useState<AppSettings>(() => ({ ...initialSettings }));
   const [appliedSnapshot, setAppliedSnapshot] = useState<AppSettings>(() => ({
     ...initialSettings,
@@ -120,23 +122,67 @@ const SettingsModalInner: React.FC<{
           ))}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
+        <div
+          style={{ scrollbarGutter: "stable" }}
+          className="min-h-0 flex-1 overflow-y-auto p-4 text-xs"
+        >
           {tab === "appearance" && (
             <div className="space-y-4">
-              {/* UI Themes (8 Dark + Light) */}
+              {/* UI Themes */}
               <div className="space-y-1.5">
-                <div className="font-medium text-text-primary">
-                  界面主题（共 {UI_THEMES.length} 套暗色 / 亮色，与终端配色解耦）
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-text-primary">界面主题</span>
+                  <div className="flex items-center gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-text-secondary">
+                      <input
+                        type="checkbox"
+                        checked={linkTerminalToUi}
+                        onChange={(e) => setLinkTerminalToUi(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      <span>联动终端主题</span>
+                    </label>
+                    <div className="flex items-center gap-0.5 rounded-sm border border-border bg-app p-0.5 text-[11px]">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["dark", "暗色"],
+                          ["light", "亮色"],
+                        ] as const
+                      ).map(([f, label]) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setUiThemeFilter(f)}
+                          className={`rounded-sm px-2 py-0.5 ${
+                            uiThemeFilter === f
+                              ? "bg-hover font-medium text-text-primary"
+                              : "text-text-muted hover:text-text-primary"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
-                <div className="grid grid-cols-4 gap-2">
-                  {UI_THEMES.map((t) => {
+                <div className="grid grid-cols-4 gap-2 p-0.5">
+                  {UI_THEMES.filter(
+                    (t) => uiThemeFilter === "all" || t.mode === uiThemeFilter
+                  ).map((t) => {
                     const selected = draft.theme === t.id;
                     return (
                       <button
                         key={t.id}
                         type="button"
-                        onClick={() => patchDraft({ theme: t.id })}
-                        className={`overflow-hidden rounded-md border p-2 text-left ${
+                        onClick={() =>
+                          patchDraft(
+                            linkTerminalToUi
+                              ? { theme: t.id, terminalScheme: t.id }
+                              : { theme: t.id }
+                          )
+                        }
+                        className={`overflow-hidden rounded-md border p-2 text-left active:!transform-none ${
                           selected
                             ? "border-accent ring-1 ring-accent"
                             : "border-border hover:border-text-muted"
@@ -176,12 +222,10 @@ const SettingsModalInner: React.FC<{
                 </div>
               </div>
 
-              {/* Terminal Color Schemes (20 Dark + Light) */}
+              {/* Terminal Color Schemes */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-text-primary">
-                    默认终端配色方案（共 {TERMINAL_SCHEMES.length} 套，终端内也可单独切换）
-                  </span>
+                  <span className="font-medium text-text-primary">终端配色方案</span>
                   <div className="flex items-center gap-1 rounded-sm border border-border bg-app p-0.5 text-[11px]">
                     {(
                       [
@@ -205,7 +249,7 @@ const SettingsModalInner: React.FC<{
                     ))}
                   </div>
                 </div>
-                <div className="grid max-h-52 grid-cols-4 gap-2 overflow-y-auto pr-1">
+                <div className="grid grid-cols-4 gap-2 p-0.5">
                   {TERMINAL_SCHEMES.filter(
                     (s) => schemeFilter === "all" || s.mode === schemeFilter
                   ).map((scheme) => {
@@ -215,7 +259,7 @@ const SettingsModalInner: React.FC<{
                         key={scheme.id}
                         type="button"
                         onClick={() => patchDraft({ terminalScheme: scheme.id })}
-                        className={`rounded-md border p-2 text-left ${
+                        className={`rounded-md border p-2 text-left active:!transform-none ${
                           selected
                             ? "border-accent ring-1 ring-accent"
                             : "border-border hover:border-text-muted"
@@ -517,6 +561,21 @@ const SettingsModalInner: React.FC<{
                     checked={draft.webglEnabled}
                     onChange={(e) => patchDraft({ webglEnabled: e.target.checked })}
                     className="h-4 w-4 accent-accent"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between border-t border-border pt-2">
+                  <div className="pr-3">
+                    <div className="font-medium text-text-primary">统一所有主机的终端风格</div>
+                    <div className="text-[11px] text-text-muted">
+                      自动统一各发行版（Ubuntu/Kali/CentOS 等）提示符与 ls/grep/zsh 语法高亮为当前暗/亮主题自适应 ANSI 配色，取消发行版提示符识别（改用标准 OSC 7 同步路径），新连接或重连后生效
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.unifiedTerminalStyle}
+                    onChange={(e) => patchDraft({ unifiedTerminalStyle: e.target.checked })}
+                    className="h-4 w-4 shrink-0 accent-accent"
                   />
                 </label>
               </div>
