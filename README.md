@@ -6,6 +6,10 @@
 
 Modern, lightweight, pure-Rust desktop SSH client built with **Tauri 2**, **Rust (`russh` / `russh-keys` / `russh-sftp`)**, and **React 19 + TypeScript + xterm.js**.
 
+<p align="center">
+  <img src="docs/screenshot-main.png" alt="Nebula SSH Screenshot" width="100%" />
+</p>
+
 ## Highlights
 
 - **Pure Rust SSH Core (Zero C Dependencies)**: Powered by `russh`, `russh-keys`, and `russh-sftp` on `tokio`.
@@ -28,14 +32,17 @@ Modern, lightweight, pure-Rust desktop SSH client built with **Tauri 2**, **Rust
 - **Snippets, History & Customization**:
   - Global / per-session command snippets with `{{param}}` template dialogs and SQLite-backed searchable command history (captures full Tab-completed & history-recalled commands from terminal buffer).
   - **Unified Terminal Style** option: consistent cross-distro prompt + standard OSC 7 CWD sync + theme-adaptive ANSI syntax highlighting (`minimumContrastRatio: 4.5`).
-  - **16 UI themes (8 Dark + 8 Light)** paired 1:1 with **16 Terminal color schemes** across 8 iconic theme families (Tokyo Night, Nord, Catppuccin, One, GitHub, Solarized, Gruvbox, Rosé Pine) with in-family dark/light switching, customizable UI & terminal fonts/sizes, and configurable motion speed.
+  - **16 UI themes (8 Dark + 8 Light)** paired 1:1 with **16 Terminal color schemes** across 8 iconic theme families (Tokyo Night, Nord, Catppuccin, One, GitHub, Solarized, Gruvbox, Rosé Pine) with in-family dark/light switching, customizable UI & terminal fonts/sizes, configurable motion speed, and a **theme-adaptive Logo & taskbar icon** whose background lightness and accent border automatically match the active theme.
+- **Multi-Language UI & Built-in Updater**:
+  - Instant switching between **简体中文**, **繁體中文**, and **English** in Settings.
+  - Built-in **Software Update Center** that checks GitHub Releases automatically on startup or on demand, displays release notes, streams installer downloads with live speed & progress, and launches the installer directly.
 
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
 | Desktop Shell | Tauri 2 |
-| SSH / SFTP | `russh`, `russh-keys`, `russh-sftp`, `tokio` |
+| SSH / SFTP / Updater | `russh`, `russh-keys`, `russh-sftp`, `reqwest` (`rustls-tls`), `tokio` |
 | Secrets & Storage | `keyring`, JSON store (`app_data_dir`), `rusqlite` (bundled SQLite) |
 | Frontend | React 19, TypeScript 5 (strict), Vite 6, Zustand, Tailwind CSS 3, `lucide-react` |
 | Terminal | `@xterm/xterm`, `addon-fit`, `addon-search`, `addon-unicode11`, `addon-webgl` |

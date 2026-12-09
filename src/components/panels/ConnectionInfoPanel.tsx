@@ -1,16 +1,18 @@
 import React from "react";
 import { KeyRound, RefreshCw, Route, Server, ShieldCheck, Unplug } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import { ConnectionDot } from "../terminal/TerminalPane";
 
 export const ConnectionInfoPanel: React.FC = () => {
+  const { t } = useI18n();
   const activePane = useAppStore((s) => s.getActivePane());
   const reconnectPane = useAppStore((s) => s.reconnectPane);
   const disconnectPane = useAppStore((s) => s.disconnectPane);
 
   if (!activePane) {
     return (
-      <div className="p-4 text-center text-xs text-text-muted">当前无活动终端会话</div>
+      <div className="p-4 text-center text-xs text-text-muted">{t("connInfo.noConnection")}</div>
     );
   }
 
@@ -36,24 +38,24 @@ export const ConnectionInfoPanel: React.FC = () => {
         </div>
 
         <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[11px]">
-          <dt className="text-text-muted">主机地址</dt>
+          <dt className="text-text-muted">{t("connInfo.host")}</dt>
           <dd className="col-span-2 font-mono text-text-primary">
             {activePane.host}:{activePane.port}
           </dd>
-          <dt className="text-text-muted">用户名</dt>
+          <dt className="text-text-muted">{t("connInfo.username")}</dt>
           <dd className="col-span-2 font-mono text-text-primary">{activePane.username}</dd>
-          <dt className="text-text-muted">认证方式</dt>
+          <dt className="text-text-muted">{t("connInfo.authMethod")}</dt>
           <dd className="col-span-2 flex items-center gap-1 text-text-primary">
             <KeyRound className="h-3 w-3 text-accent" />
             {activePane.authMethod === "password"
-              ? "密码 (Keychain)"
+              ? t("auth.password")
               : activePane.authMethod === "publicKey"
-                ? "私钥认证"
-                : "SSH Agent"}
+                ? t("auth.publicKey")
+                : t("auth.agent")}
           </dd>
           {activePane.connectedAt && (
             <>
-              <dt className="text-text-muted">连接时间</dt>
+              <dt className="text-text-muted">{t("connInfo.connectedAt")}</dt>
               <dd className="col-span-2 text-text-secondary">
                 {new Date(activePane.connectedAt).toLocaleString()}
               </dd>
@@ -72,10 +74,10 @@ export const ConnectionInfoPanel: React.FC = () => {
       <div className="rounded-md border border-border bg-app p-3 space-y-2">
         <div className="flex items-center gap-1.5 font-semibold text-text-primary">
           <Route className="h-3.5 w-3.5 text-accent" />
-          <span>跳板链 (ProxyJump)</span>
+          <span>{t("connInfo.proxyJumps")}</span>
         </div>
         {activePane.proxyJumps.length === 0 ? (
-          <div className="text-[11px] text-text-muted">直连模式（无跳板机）</div>
+          <div className="text-[11px] text-text-muted">{t("connInfo.direct")}</div>
         ) : (
           <ol className="space-y-1.5 text-[11px]">
             {activePane.proxyJumps.map((hop, idx) => (
@@ -92,7 +94,7 @@ export const ConnectionInfoPanel: React.FC = () => {
             ))}
             <li className="flex items-center gap-2 rounded-sm border border-accent/40 bg-panel px-2 py-1 font-mono text-text-primary">
               <span className="rounded-sm bg-success/20 px-1 text-[10px] text-success">
-                目标
+                →
               </span>
               <span className="truncate">
                 {activePane.username}@{activePane.host}:{activePane.port}
@@ -110,7 +112,7 @@ export const ConnectionInfoPanel: React.FC = () => {
           className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-sm bg-accent py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          重新连接
+          {t("common.reconnect")}
         </button>
         <button
           type="button"
@@ -119,7 +121,7 @@ export const ConnectionInfoPanel: React.FC = () => {
           className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-sm border border-border bg-app py-1.5 text-xs font-medium text-error hover:bg-hover disabled:opacity-40"
         >
           <Unplug className="h-3.5 w-3.5" />
-          断开连接
+          {t("common.disconnect")}
         </button>
       </div>
     </div>

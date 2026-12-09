@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { CaseSensitive, ChevronDown, ChevronUp, Regex, Search, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 
 interface TerminalSearchBarProps {
   onFindNext: (term: string, opts: { regex: boolean; caseSensitive: boolean }) => boolean;
@@ -14,6 +15,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
   onClear,
   onClose,
 }) => {
+  const { t } = useI18n();
   const inputRef = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
   const [regex, setRegex] = useState(false);
@@ -62,14 +64,14 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
         value={term}
         onChange={(e) => setTerm(e.target.value)}
         onKeyDown={handleKeyDown}
-        placeholder="搜索终端内容..."
+        placeholder={t("terminal.searchPlaceholder")}
         className={`w-48 rounded-sm border bg-app px-2 py-0.5 text-xs text-text-primary placeholder:text-text-muted ${
           matched === false ? "border-error" : "border-border"
         }`}
       />
       <button
         type="button"
-        title="区分大小写"
+        title={t("terminal.caseSensitive")}
         onClick={() => setCaseSensitive((v) => !v)}
         className={`rounded-sm p-1 ${
           caseSensitive
@@ -81,7 +83,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
       <button
         type="button"
-        title="正则表达式"
+        title={t("terminal.regex")}
         onClick={() => setRegex((v) => !v)}
         className={`rounded-sm p-1 ${
           regex
@@ -94,7 +96,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       <div className="mx-0.5 h-3.5 w-px bg-border" />
       <button
         type="button"
-        title="上一个 (Shift+Enter)"
+        title={t("terminal.prevMatch")}
         onClick={() => term && setMatched(onFindPrevious(term, { regex, caseSensitive }))}
         className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
       >
@@ -102,7 +104,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
       <button
         type="button"
-        title="下一个 (Enter)"
+        title={t("terminal.nextMatch")}
         onClick={() => term && setMatched(onFindNext(term, { regex, caseSensitive }))}
         className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
       >
@@ -110,7 +112,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
       <button
         type="button"
-        title="关闭搜索 (Esc)"
+        title={t("terminal.closeSearch")}
         onClick={() => {
           onClear();
           onClose();

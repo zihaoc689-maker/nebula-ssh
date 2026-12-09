@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { Copy, Play, RefreshCw, Search, Trash2 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 
 export const CommandHistoryPanel: React.FC = () => {
+  const { t } = useI18n();
   const history = useAppStore((s) => s.history);
   const activePane = useAppStore((s) => s.getActivePane());
   const refreshHistory = useAppStore((s) => s.refreshHistory);
@@ -25,9 +27,9 @@ export const CommandHistoryPanel: React.FC = () => {
   const handleCopy = async (cmd: string) => {
     try {
       await navigator.clipboard.writeText(cmd);
-      pushToast("info", "已复制命令到剪贴板");
+      pushToast("info", t("history.copied"));
     } catch {
-      pushToast("warning", "无法访问剪贴板");
+      pushToast("warning", t("history.copied"));
     }
   };
 
@@ -40,13 +42,13 @@ export const CommandHistoryPanel: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索历史命令记录..."
+            placeholder={t("history.searchPlaceholder")}
             className="h-6 w-full bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none"
           />
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="text-[11px] text-text-muted">共 {history.length} 条</span>
+          <span className="text-[11px] text-text-muted">{history.length}</span>
           <div className="flex rounded-sm border border-border bg-panel p-0.5 text-[11px]">
             <button
               type="button"
@@ -57,7 +59,7 @@ export const CommandHistoryPanel: React.FC = () => {
                   : "text-text-muted hover:text-text-primary"
               }`}
             >
-              全局历史
+              {t("history.scopeAll")}
             </button>
             <button
               type="button"
@@ -68,12 +70,12 @@ export const CommandHistoryPanel: React.FC = () => {
                   : "text-text-muted hover:text-text-primary"
               }`}
             >
-              当前会话
+              {t("history.scopeCurrent")}
             </button>
           </div>
           <button
             type="button"
-            title="刷新历史记录"
+            title={t("common.refresh")}
             onClick={() =>
               void refreshHistory(
                 scope === "session" ? activePane?.sessionId ?? null : null,
@@ -92,7 +94,7 @@ export const CommandHistoryPanel: React.FC = () => {
             className="inline-flex items-center gap-1 rounded-sm border border-border bg-panel px-2 py-1 text-[11px] text-text-secondary hover:bg-hover hover:text-error"
           >
             <Trash2 className="h-3 w-3" />
-            清空
+            {t("common.clear")}
           </button>
         </div>
       </div>
@@ -116,7 +118,7 @@ export const CommandHistoryPanel: React.FC = () => {
             <div className="flex shrink-0 items-center gap-0.5 opacity-75 group-hover:opacity-100">
               <button
                 type="button"
-                title="复制命令"
+                title={t("history.copyCommand")}
                 onClick={() => void handleCopy(item.command)}
                 className="rounded-sm p-1 text-text-secondary hover:bg-panel hover:text-accent"
               >
@@ -124,7 +126,7 @@ export const CommandHistoryPanel: React.FC = () => {
               </button>
               <button
                 type="button"
-                title="重新执行"
+                title={t("history.runInTerminal")}
                 onClick={() => void sendCommandToActiveTarget(item.command, true)}
                 className="rounded-sm p-1 text-success hover:bg-panel"
               >
@@ -132,7 +134,7 @@ export const CommandHistoryPanel: React.FC = () => {
               </button>
               <button
                 type="button"
-                title="删除记录"
+                title={t("common.delete")}
                 onClick={() => void deleteHistoryEntry(item.id)}
                 className="rounded-sm p-1 text-text-muted hover:bg-panel hover:text-error"
               >
@@ -143,7 +145,7 @@ export const CommandHistoryPanel: React.FC = () => {
         ))}
         {history.length === 0 && (
           <div className="py-8 text-center text-text-muted">
-            暂无历史命令记录 — 在终端中执行命令后将自动保存到本地 SQLite
+            {t("history.empty")}
           </div>
         )}
       </div>

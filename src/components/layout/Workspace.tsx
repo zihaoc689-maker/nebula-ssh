@@ -9,6 +9,7 @@ import {
   Server,
   X,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { NebulaLogo } from "../common/NebulaLogo";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel, WorkspaceTab } from "../../types";
@@ -35,6 +36,7 @@ interface PaneDragState {
 }
 
 export const Workspace: React.FC = () => {
+  const { t } = useI18n();
   const tabs = useAppStore((s) => s.tabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
@@ -455,7 +457,7 @@ export const Workspace: React.FC = () => {
               )}
               <button
                 type="button"
-                title="关闭标签页 (Ctrl/Cmd+W)"
+                title={t("workspace.closeTab")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void closeTab(tab.id);
@@ -470,7 +472,7 @@ export const Workspace: React.FC = () => {
 
         <button
           type="button"
-          title="新建会话 (Ctrl/Cmd+N)"
+          title={t("workspace.newSessionTab")}
           onClick={() => openSessionModal(null)}
           className="ml-1 rounded-sm p-1.5 text-text-muted hover:bg-hover hover:text-text-primary"
         >
@@ -487,7 +489,10 @@ export const Workspace: React.FC = () => {
           <div className="flex items-center gap-2">
             <Radio className="h-3.5 w-3.5" />
             <span>
-              广播输入已开启 — 当前输入将同步发送到 {activeTab.broadcastPaneIds.length} 个参与分屏
+              {t("workspace.broadcastBanner", {
+                count: activeTab.broadcastPaneIds.length,
+                total: activeTab.panes.length,
+              })}
             </span>
           </div>
           <button
@@ -495,7 +500,7 @@ export const Workspace: React.FC = () => {
             onClick={() => toggleBroadcast(activeTab.id)}
             className="rounded-sm bg-black/15 px-2 py-0.5 text-[11px] font-semibold hover:bg-black/25"
           >
-            关闭广播
+            {t("workspace.turnOffBroadcast")}
           </button>
         </div>
       )}
@@ -506,12 +511,9 @@ export const Workspace: React.FC = () => {
           <div className="anim-pane-enter flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
             <NebulaLogo className="h-16 w-16 drop-shadow-lg" />
             <div className="space-y-1">
-              <h2 className="text-base font-semibold text-text-primary">欢迎使用 Nebula SSH</h2>
-              <p className="max-w-sm text-xs text-text-secondary">
-                在左侧双击会话发起连接，或在顶部快速连接栏输入{" "}
-                <code className="rounded-sm bg-panel px-1.5 py-0.5 font-mono text-accent">
-                  user@host:port
-                </code>
+              <h2 className="text-base font-semibold text-text-primary">Nebula SSH</h2>
+              <p className="max-w-md text-xs text-text-secondary">
+                {t("workspace.welcomeSubtitle")}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -521,7 +523,7 @@ export const Workspace: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
-                新建会话
+                {t("workspace.newSession")}
               </button>
               <button
                 type="button"
@@ -529,16 +531,14 @@ export const Workspace: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-text-primary hover:bg-hover"
               >
                 <Server className="h-3.5 w-3.5 text-accent" />
-                导入 ~/.ssh/config
+                {t("workspace.importSshConfig")}
               </button>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] text-text-muted">
-              <span>Ctrl/Cmd + N : 新建会话</span>
-              <span>Ctrl/Cmd + K : 命令面板</span>
-              <span>Ctrl/Cmd + D : 垂直分屏</span>
-              <span>Ctrl/Cmd + Shift + D : 水平分屏</span>
-              <span>Ctrl/Cmd + B : 折叠侧栏</span>
-              <span>Ctrl/Cmd + F : 终端搜索</span>
+              <span>{t("workspace.shortcutNew")}</span>
+              <span>{t("workspace.shortcutPalette")}</span>
+              <span>{t("workspace.shortcutSplit")}</span>
+              <span>{t("workspace.shortcutSidebar")}</span>
             </div>
           </div>
         ) : (
@@ -578,18 +578,12 @@ export const Workspace: React.FC = () => {
                 )}
                 <span>
                   {splitPreview.exceedsLimit
-                    ? "单屏最多支持 4 个分屏窗口"
-                    : splitPreview.mode === "merge"
-                      ? splitPreview.placement === "right"
-                        ? `松手将「${draggingTab.title}」并入右侧分屏`
-                        : splitPreview.placement === "left"
-                          ? `松手将「${draggingTab.title}」并入左侧分屏`
-                          : `松手将「${draggingTab.title}」并入下侧分屏`
-                      : splitPreview.placement === "right"
-                        ? `松手放置「${draggingTab.title}」到右侧，并在左侧指定另一终端`
-                        : splitPreview.placement === "left"
-                          ? `松手放置「${draggingTab.title}」到左侧，并在右侧指定另一终端`
-                          : `松手放置「${draggingTab.title}」到下侧，并在上侧指定另一终端`}
+                    ? t("toast.maxSplitsScreen")
+                    : splitPreview.placement === "right"
+                      ? t("workspace.dropSplitRight")
+                      : splitPreview.placement === "left"
+                        ? t("workspace.dropSplitLeft")
+                        : t("workspace.dropSplitBottom")}
                 </span>
               </div>
             </div>
@@ -619,12 +613,12 @@ export const Workspace: React.FC = () => {
                 )}
                 <span>
                   {paneDrag.rearrangePlacement === "left"
-                    ? `松手转为左右分屏（「${paneDrag.title}」居左）`
+                    ? t("workspace.dropMoveToLeft")
                     : paneDrag.rearrangePlacement === "right"
-                      ? `松手转为左右分屏（「${paneDrag.title}」居右）`
+                      ? t("workspace.dropMoveToRight")
                       : paneDrag.rearrangePlacement === "top"
-                        ? `松手转为上下分屏（「${paneDrag.title}」居上）`
-                        : `松手转为上下分屏（「${paneDrag.title}」居下）`}
+                        ? t("workspace.dropMoveToTop")
+                        : t("workspace.dropMoveToBottom")}
                 </span>
               </div>
             </div>
@@ -655,7 +649,7 @@ export const Workspace: React.FC = () => {
           {paneDrag.detachToTabIndex !== null ? (
             <>
               <ArrowUpRight className="h-3.5 w-3.5 text-accent" />
-              <span>松手恢复「{paneDrag.title}」为独立标签页</span>
+              <span>{t("workspace.dropDetachToTab")}: {paneDrag.title}</span>
             </>
           ) : paneDrag.rearrangePlacement ? (
             <>
@@ -666,21 +660,24 @@ export const Workspace: React.FC = () => {
                 <Rows2 className="h-3.5 w-3.5 text-accent" />
               )}
               <span>
-                {paneDrag.rearrangePlacement === "left" ||
-                paneDrag.rearrangePlacement === "right"
-                  ? "松手切换为左右分屏"
-                  : "松手切换为上下分屏"}
+                {paneDrag.rearrangePlacement === "left"
+                  ? t("workspace.dragToLeft")
+                  : paneDrag.rearrangePlacement === "right"
+                    ? t("workspace.dragToRight")
+                    : paneDrag.rearrangePlacement === "top"
+                      ? t("workspace.dragToTop")
+                      : t("workspace.dragToBottom")}
               </span>
             </>
           ) : paneDrag.swapTargetPaneId ? (
             <>
               <ArrowLeftRight className="h-3.5 w-3.5 text-accent" />
-              <span>松手交换分屏位置：{paneDrag.title}</span>
+              <span>{t("workspace.dropSwapPane")}: {paneDrag.title}</span>
             </>
           ) : (
             <>
               <Columns2 className="h-3.5 w-3.5 text-accent" />
-              <span>拖至其他分屏交换位置，或拖回标签栏恢复独立标签</span>
+              <span>{t("workspace.dragSwap")} / {t("workspace.dragDetach")}</span>
             </>
           )}
         </div>

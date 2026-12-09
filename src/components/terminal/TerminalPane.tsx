@@ -18,6 +18,7 @@ import {
   Unplug,
   X,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { subscribeTerminalOutput } from "../../lib/terminalBuffer";
 import { getTerminalScheme, resolvePaneTerminalScheme } from "../../lib/themes";
@@ -49,6 +50,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   isSwapTarget = false,
   onHeaderPointerDown,
 }) => {
+  const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -417,7 +419,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           if (targetEl.closest("button")) return;
           onHeaderPointerDown?.(e, pane);
         }}
-        title={canClosePane ? "按住拖拽可与其他分屏交换位置，或拖回顶部标签栏恢复独立标签" : undefined}
+        title={canClosePane ? t("terminal.dragTip") : undefined}
         className={`flex h-7 shrink-0 select-none items-center justify-between border-b border-border px-2.5 text-xs ${
           canClosePane ? "cursor-grab active:cursor-grabbing" : ""
         } ${isActive ? "bg-hover/80 text-text-primary" : "bg-sidebar text-text-secondary"}`}
@@ -432,7 +434,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           {isBroadcastParticipant && (
             <span className="inline-flex items-center gap-1 rounded-sm bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
               <Radio className="h-2.5 w-2.5" />
-              广播
+              {t("status.broadcastBtn")}
             </span>
           )}
         </div>
@@ -440,7 +442,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
-            title={`切换此终端为对应${isTerminalLight ? "暗色" : "亮色"}主题 (${counterpartTerminal.name})`}
+            title={`${
+              isTerminalLight
+                ? t("terminal.toggleThemeToDark")
+                : t("terminal.toggleThemeToLight")
+            } (${counterpartTerminal.name})`}
             onClick={(e) => {
               e.stopPropagation();
               togglePaneThemeMode(tabId, pane.id);
@@ -451,7 +457,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            title="打开历史命令记录"
+            title={t("bottom.history")}
             onClick={(e) => {
               e.stopPropagation();
               setActivePane(tabId, pane.id);
@@ -463,7 +469,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            title="终端搜索 (Ctrl/Cmd+F)"
+            title={t("terminal.searchTip")}
             onClick={(e) => {
               e.stopPropagation();
               togglePaneSearch(pane.id);
@@ -475,7 +481,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           {pane.state === "connected" ? (
             <button
               type="button"
-              title="断开连接"
+              title={t("terminal.disconnectTip")}
               onClick={(e) => {
                 e.stopPropagation();
                 void disconnectPane(pane.id);
@@ -487,7 +493,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           ) : (
             <button
               type="button"
-              title="重新连接"
+              title={t("terminal.reconnectTip")}
               onClick={(e) => {
                 e.stopPropagation();
                 void reconnectPane(pane.id);
@@ -501,7 +507,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             <>
               <button
                 type="button"
-                title="拆分为独立标签页"
+                title={t("workspace.dragDetach")}
                 onClick={(e) => {
                   e.stopPropagation();
                   detachPaneToTab(tabId, pane.id);
@@ -512,7 +518,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
               <button
                 type="button"
-                title="关闭分屏"
+                title={t("terminal.closePaneTip")}
                 onClick={(e) => {
                   e.stopPropagation();
                   void closePane(tabId, pane.id);
@@ -563,12 +569,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 <Unplug className="h-3.5 w-3.5 shrink-0 text-error" />
               )}
               <span className="truncate text-text-primary">
-                {pane.state === "connecting" && `正在连接到 ${pane.host}:${pane.port}...`}
-                {pane.state === "authenticating" && `正在验证身份 (${pane.username})...`}
+                {pane.state === "connecting" && `${t("conn.connecting")} ${pane.host}:${pane.port}...`}
+                {pane.state === "authenticating" && `${t("conn.authenticating")} (${pane.username})...`}
                 {pane.state === "reconnecting" &&
-                  `连接中断，正在自动重连 (${pane.reconnectAttempt ?? 1}/${pane.reconnectMax ?? 3})...`}
+                  t("conn.reconnectingProgress", {
+                    attempt: pane.reconnectAttempt ?? 1,
+                    max: pane.reconnectMax ?? 3,
+                  })}
                 {pane.state === "disconnected" &&
-                  (pane.statusMessage ? `已断开：${pane.statusMessage}` : "会话已断开连接")}
+                  (pane.statusMessage
+                    ? `${t("conn.disconnected")}: ${pane.statusMessage}`
+                    : t("conn.disconnected"))}
               </span>
             </div>
             {pane.state === "disconnected" && (
@@ -578,7 +589,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 className="ml-3 inline-flex shrink-0 items-center gap-1 rounded-sm bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover"
               >
                 <RefreshCw className="h-3 w-3" />
-                重新连接
+                {t("common.reconnect")}
               </button>
             )}
           </div>
@@ -589,7 +600,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           <div className="anim-popover-enter pointer-events-none absolute inset-1.5 z-30 flex items-center justify-center rounded-md border-2 border-dashed border-accent bg-accent/15 backdrop-blur-[1px]">
             <div className="flex items-center gap-2 rounded-md border border-border bg-panel/95 px-3 py-1.5 text-xs font-medium text-text-primary shadow-xl">
               <ArrowLeftRight className="h-3.5 w-3.5 text-accent" />
-              <span>松手与「{pane.title}」交换位置</span>
+              <span>{t("workspace.dropSwapPane")}: {pane.title}</span>
             </div>
           </div>
         )}

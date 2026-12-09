@@ -1,11 +1,13 @@
 import React, { useRef, useState } from "react";
 import { X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { extractTemplateParams } from "../../lib/shortcuts";
 import { useAppStore } from "../../store/useAppStore";
 import type { Snippet, SnippetScope } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const SnippetModal: React.FC = () => {
+  const { t } = useI18n();
   const open = useAppStore((s) => s.snippetModalOpen);
   const editing = useAppStore((s) => s.editingSnippet);
   const sessions = useAppStore((s) => s.sessions);
@@ -27,7 +29,7 @@ export const SnippetModal: React.FC = () => {
         sessions={sessions}
         onSave={async (snippet) => {
           await saveSnippet(snippet);
-          pushToast("success", activeEditing ? "快捷命令已更新" : "快捷命令已创建");
+          pushToast("success", t("snippetModal.saved"));
           closeSnippetModal();
         }}
         onClose={closeSnippetModal}
@@ -42,6 +44,7 @@ const SnippetModalInner: React.FC<{
   onSave: (snippet: Snippet) => Promise<void>;
   onClose: () => void;
 }> = ({ editing, sessions, onSave, onClose }) => {
+  const { t } = useI18n();
   const [name, setName] = useState(editing?.name ?? "");
   const [command, setCommand] = useState(editing?.command ?? "");
   const [description, setDescription] = useState(editing?.description ?? "");
@@ -72,7 +75,7 @@ const SnippetModalInner: React.FC<{
     >
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <h3 className="text-sm font-semibold text-text-primary">
-            {editing ? "编辑快捷命令" : "新建快捷命令"}
+            {editing ? t("snippetModal.editTitle") : t("snippetModal.createTitle")}
           </h3>
           <button
             type="button"
@@ -85,34 +88,31 @@ const SnippetModalInner: React.FC<{
 
         <div className="space-y-3 p-4 text-xs">
           <label className="block space-y-1">
-            <span className="text-text-secondary">命令名称 *</span>
+            <span className="text-text-secondary">{t("snippetModal.name")} *</span>
             <input
               required
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：查看容器日志"
+              placeholder={t("snippetModal.namePlaceholder")}
               className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
             />
           </label>
 
           <label className="block space-y-1">
-            <span className="text-text-secondary">
-              命令内容 *（支持 <code className="font-mono text-accent">{"{{param}}"}</code> 参数占位符）
-            </span>
+            <span className="text-text-secondary">{t("snippetModal.command")} *</span>
             <textarea
               required
               rows={3}
               value={command}
               onChange={(e) => setCommand(e.target.value)}
-              placeholder="docker logs -f --tail {{lines}} {{container}}"
+              placeholder={t("snippetModal.commandPlaceholder")}
               className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
             />
           </label>
 
           {params.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-text-muted">检测到参数:</span>
               {params.map((p) => (
                 <span
                   key={p}
@@ -126,19 +126,19 @@ const SnippetModalInner: React.FC<{
 
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1">
-              <span className="text-text-secondary">作用域</span>
+              <span className="text-text-secondary">{t("snippetModal.scope")}</span>
               <select
                 value={scope}
                 onChange={(e) => setScope(e.target.value as SnippetScope)}
                 className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
               >
-                <option value="global">全局可用</option>
-                <option value="session">仅指定会话</option>
+                <option value="global">{t("snippetModal.scopeGlobal")}</option>
+                <option value="session">{t("snippetModal.scopeSession")}</option>
               </select>
             </label>
             {scope === "session" && (
               <label className="space-y-1">
-                <span className="text-text-secondary">关联会话</span>
+                <span className="text-text-secondary">{t("snippetModal.targetSession")}</span>
                 <select
                   value={sessionId}
                   onChange={(e) => setSessionId(e.target.value)}
@@ -155,12 +155,12 @@ const SnippetModalInner: React.FC<{
           </div>
 
           <label className="block space-y-1">
-            <span className="text-text-secondary">说明</span>
+            <span className="text-text-secondary">{t("snippetModal.description")}</span>
             <input
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="可选描述"
+              placeholder={t("snippetModal.description")}
               className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
             />
           </label>
@@ -172,13 +172,13 @@ const SnippetModalInner: React.FC<{
             onClick={onClose}
             className="rounded-md border border-border bg-app px-3 py-1.5 text-xs text-text-secondary hover:bg-hover"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
             className="rounded-md bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
           >
-            保存
+            {t("common.save")}
           </button>
         </div>
       </form>

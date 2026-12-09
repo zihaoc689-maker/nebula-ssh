@@ -12,6 +12,7 @@ use crate::models::{
     AppSettings, ConnectionInfo, HistoryEntry, KnownHostEntry, ParsedSshConfigHost,
     PortForwardRule, PortForwardState, QuickConnectRequest, Session, SessionExportBundle,
     SessionGroup, SessionSecretInput, SftpEntry, Snippet, TestConnectionResult, TransferTask,
+    UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
@@ -745,4 +746,36 @@ pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
 pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> AppResult<AppSettings> {
     state.store.save_settings(&settings)?;
     Ok(settings)
+}
+
+// ==================== App Updates ====================
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    crate::updater::current_app_version()
+}
+
+#[tauri::command]
+pub async fn check_for_update() -> AppResult<UpdateCheckResult> {
+    crate::updater::check_github_update().await
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    launch_after: bool,
+) -> AppResult<String> {
+    crate::updater::download_update_asset(&app, &download_url, &asset_name, launch_after).await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> AppResult<()> {
+    crate::updater::open_external_url(&url)
+}
+
+#[tauri::command]
+pub fn launch_downloaded_installer(path: String) -> AppResult<()> {
+    crate::updater::launch_installer_or_open(&std::path::PathBuf::from(path))
 }

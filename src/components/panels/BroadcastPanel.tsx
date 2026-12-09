@@ -1,9 +1,11 @@
 import React, { useState } from "react";
 import { Radio, Send } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import { ConnectionDot } from "../terminal/TerminalPane";
 
 export const BroadcastPanel: React.FC = () => {
+  const { t } = useI18n();
   const activeTab = useAppStore((s) => s.getActiveTab());
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
   const togglePaneBroadcastMembership = useAppStore((s) => s.togglePaneBroadcastMembership);
@@ -14,7 +16,7 @@ export const BroadcastPanel: React.FC = () => {
   if (!activeTab) {
     return (
       <div className="p-6 text-center text-xs text-text-muted">
-        打开至少一个终端标签页后可配置广播输入
+        {t("broadcast.noTab")}
       </div>
     );
   }
@@ -45,11 +47,14 @@ export const BroadcastPanel: React.FC = () => {
               activeTab.broadcastEnabled ? "text-warning" : "text-text-muted"
             }`}
           />
-          <span>开启当前标签页广播输入（同步输入到已勾选的分屏）</span>
+          <span>{t("broadcast.header")}</span>
         </label>
 
         <span className="text-[11px] text-text-muted">
-          已参与分屏: {activeTab.broadcastPaneIds.length} / {activeTab.panes.length}
+          {t("broadcast.selectPanes", {
+            selected: activeTab.broadcastPaneIds.length,
+            total: activeTab.panes.length,
+          })}
         </span>
       </div>
 
@@ -88,7 +93,7 @@ export const BroadcastPanel: React.FC = () => {
           type="text"
           value={cmdInput}
           onChange={(e) => setCmdInput(e.target.value)}
-          placeholder="输入命令并回车，立即广播执行到已勾选的分屏会话..."
+          placeholder={t("broadcast.sendPlaceholder")}
           className="h-8 flex-1 rounded-md border border-border bg-app px-3 font-mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent"
         />
         <button
@@ -96,7 +101,7 @@ export const BroadcastPanel: React.FC = () => {
           className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-medium text-white hover:bg-accent-hover"
         >
           <Send className="h-3.5 w-3.5" />
-          广播执行
+          {t("broadcast.sendBtn")}
         </button>
       </form>
     </div>

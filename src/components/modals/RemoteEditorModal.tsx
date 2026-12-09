@@ -1,11 +1,13 @@
 import React, { useMemo, useRef, useState } from "react";
 import { Save, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { RemoteEditorState } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const RemoteEditorModal: React.FC = () => {
+  const { t } = useI18n();
   const editor = useAppStore((s) => s.remoteEditor);
   const setRemoteEditor = useAppStore((s) => s.setRemoteEditor);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -23,7 +25,7 @@ export const RemoteEditorModal: React.FC = () => {
           fileName={active.fileName}
           initialContent={active.content}
           onSaved={() => {
-            pushToast("success", `已保存远程文件 ${active.fileName}`);
+            pushToast("success", t("editor.saved"));
           }}
           onError={(msg) => pushToast("error", msg)}
           onClose={() => setRemoteEditor(null)}
@@ -42,6 +44,7 @@ const RemoteEditorInner: React.FC<{
   onError: (msg: string) => void;
   onClose: () => void;
 }> = ({ connectionId, remotePath, fileName, initialContent, onSaved, onError, onClose }) => {
+  const { t } = useI18n();
   const [content, setContent] = useState(initialContent);
   const [saving, setSaving] = useState(false);
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -55,7 +58,7 @@ const RemoteEditorInner: React.FC<{
       await api.sftpWriteText(connectionId, remotePath, content);
       onSaved();
     } catch (err) {
-      onError(`保存失败: ${String(err)}`);
+      onError(t("editor.saveFailed", { err: String(err) }));
     } finally {
       setSaving(false);
     }
@@ -79,7 +82,7 @@ const RemoteEditorInner: React.FC<{
               className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" />
-              {saving ? "保存中..." : "保存回写 (Ctrl/Cmd+S)"}
+              {saving ? t("editor.saving") : `${t("common.save")} (Ctrl/Cmd+S)`}
             </button>
             <button
               type="button"

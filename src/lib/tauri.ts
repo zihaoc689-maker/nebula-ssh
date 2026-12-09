@@ -20,6 +20,8 @@ import type {
   TerminalOutputEvent,
   TestConnectionResult,
   TransferTask,
+  UpdateCheckResult,
+  UpdateDownloadProgressEvent,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -180,6 +182,15 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
 
+  // App Updates
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkForUpdate: () => invoke<UpdateCheckResult>("check_for_update"),
+  downloadUpdate: (downloadUrl: string, assetName: string, launchAfter: boolean) =>
+    invoke<string>("download_update", { downloadUrl, assetName, launchAfter }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  launchDownloadedInstaller: (path: string) =>
+    invoke<void>("launch_downloaded_installer", { path }),
+
   // Native File Dialogs
   pickFile: async (title: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
@@ -208,4 +219,6 @@ export const api = {
     ),
   onTransferUpdate: (cb: (e: TransferTask) => void) =>
     listenEvent<TransferTask>("sftp-transfer-update", cb),
+  onUpdateDownloadProgress: (cb: (e: UpdateDownloadProgressEvent) => void) =>
+    listenEvent<UpdateDownloadProgressEvent>("update-download-progress", cb),
 };

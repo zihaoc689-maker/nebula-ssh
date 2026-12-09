@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { Globe, Pencil, Play, Plus, Search, Server, Trash2 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { extractTemplateParams } from "../../lib/shortcuts";
 import { useAppStore } from "../../store/useAppStore";
 import type { Snippet } from "../../types";
 
 export const SnippetList: React.FC = () => {
+  const { t } = useI18n();
   const snippets = useAppStore((s) => s.snippets);
   const activePane = useAppStore((s) => s.getActivePane());
   const openSnippetModal = useAppStore((s) => s.openSnippetModal);
@@ -49,11 +51,11 @@ export const SnippetList: React.FC = () => {
     <div className="flex h-full flex-col">
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-          快捷命令
+          {t("snippet.title")}
         </span>
         <button
           type="button"
-          title="新建快捷命令"
+          title={t("snippet.new")}
           onClick={() => openSnippetModal(null)}
           className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
         >
@@ -68,16 +70,16 @@ export const SnippetList: React.FC = () => {
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="搜索快捷命令..."
+            placeholder={t("snippet.searchPlaceholder")}
             className="h-6 w-full bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none"
           />
         </div>
         <div className="grid grid-cols-3 gap-1 rounded-sm bg-app p-0.5 text-[11px]">
           {(
             [
-              ["all", "全部"],
-              ["global", "全局"],
-              ["session", "当前会话"],
+              ["all", t("common.all")],
+              ["global", t("snippet.global")],
+              ["session", t("snippet.sessionScope")],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -126,7 +128,7 @@ export const SnippetList: React.FC = () => {
               <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
                 <button
                   type="button"
-                  title="执行命令"
+                  title={t("snippet.runTip")}
                   onClick={() => handleRunSnippet(sn)}
                   className="rounded-sm p-1 text-success hover:bg-panel"
                 >
@@ -134,7 +136,7 @@ export const SnippetList: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  title="编辑"
+                  title={t("common.edit")}
                   onClick={() => openSnippetModal(sn)}
                   className="hidden rounded-sm p-1 text-text-muted hover:bg-panel hover:text-text-primary group-hover:inline-flex"
                 >
@@ -142,7 +144,7 @@ export const SnippetList: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  title="删除"
+                  title={t("common.delete")}
                   onClick={() => void deleteSnippet(sn.id)}
                   className="hidden rounded-sm p-1 text-text-muted hover:bg-panel hover:text-error group-hover:inline-flex"
                 >
@@ -155,7 +157,7 @@ export const SnippetList: React.FC = () => {
 
         {visibleSnippets.length === 0 && (
           <div className="px-2 py-5 text-center text-xs text-text-muted">
-            暂无快捷命令，支持 <code className="font-mono text-accent">{"{{param}}"}</code> 占位符
+            {t("snippet.empty")}
           </div>
         )}
       </div>

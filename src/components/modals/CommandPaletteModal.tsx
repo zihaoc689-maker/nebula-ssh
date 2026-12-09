@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpCircle,
   Columns2,
   FileCode2,
   FolderSync,
@@ -14,6 +15,7 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { extractTemplateParams } from "../../lib/shortcuts";
 import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
@@ -29,6 +31,7 @@ interface PaletteItem {
 }
 
 export const CommandPaletteModal: React.FC = () => {
+  const { t } = useI18n();
   const open = useAppStore((s) => s.commandPaletteOpen);
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const sessions = useAppStore((s) => s.sessions);
@@ -42,6 +45,7 @@ export const CommandPaletteModal: React.FC = () => {
   const setRightPanel = useAppStore((s) => s.setRightPanel);
   const setBottomPanel = useAppStore((s) => s.setBottomPanel);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setSshConfigImportOpen = useAppStore((s) => s.setSshConfigImportOpen);
   const setSnippetParamModal = useAppStore((s) => s.setSnippetParamModal);
   const sendCommandToActiveTarget = useAppStore((s) => s.sendCommandToActiveTarget);
@@ -63,77 +67,77 @@ export const CommandPaletteModal: React.FC = () => {
     const actions: PaletteItem[] = [
       {
         id: "act:new-session",
-        label: "新建 SSH 会话",
+        label: t("palette.actNewSession"),
         sublabel: "Ctrl/Cmd+N",
-        category: "操作",
+        category: t("palette.catAction"),
         icon: <Plus className="h-3.5 w-3.5 text-accent" />,
         run: () => openSessionModal(null),
       },
       {
         id: "act:split-v",
-        label: "垂直分屏",
+        label: t("palette.actSplitV"),
         sublabel: "Ctrl/Cmd+D",
-        category: "布局",
+        category: t("palette.catAction"),
         icon: <Columns2 className="h-3.5 w-3.5 text-accent" />,
         run: () => void splitActiveTab("vertical"),
       },
       {
         id: "act:split-h",
-        label: "水平分屏",
+        label: t("palette.actSplitH"),
         sublabel: "Ctrl/Cmd+Shift+D",
-        category: "布局",
+        category: t("palette.catAction"),
         icon: <Rows2 className="h-3.5 w-3.5 text-accent" />,
         run: () => void splitActiveTab("horizontal"),
       },
       {
         id: "act:broadcast",
-        label: "切换当前标签页广播输入",
-        category: "布局",
+        label: t("palette.actToggleBroadcast"),
+        category: t("palette.catAction"),
         icon: <Radio className="h-3.5 w-3.5 text-warning" />,
         run: () => toggleBroadcast(),
       },
       {
         id: "act:sidebar",
-        label: "折叠 / 展开左侧栏",
+        label: t("palette.actToggleSidebar"),
         sublabel: "Ctrl/Cmd+B",
-        category: "布局",
+        category: t("palette.catAction"),
         icon: <Columns2 className="h-3.5 w-3.5 text-text-secondary" />,
         run: () => toggleSidebar(),
       },
       {
         id: "act:sftp",
-        label: "打开 SFTP 双栏文件面板",
-        category: "面板",
+        label: t("palette.actToggleSftp"),
+        category: t("palette.catAction"),
         icon: <FolderSync className="h-3.5 w-3.5 text-accent" />,
         run: () => setRightPanel(true, "sftp"),
       },
       {
         id: "act:pf",
-        label: "打开端口转发面板",
-        category: "面板",
+        label: t("palette.actTogglePf"),
+        category: t("palette.catAction"),
         icon: <Network className="h-3.5 w-3.5 text-accent" />,
         run: () => setRightPanel(true, "portForward"),
       },
       {
         id: "act:history",
-        label: "打开命令历史面板",
-        category: "面板",
+        label: t("palette.actToggleHistory"),
+        category: t("palette.catAction"),
         icon: <Search className="h-3.5 w-3.5 text-accent" />,
         run: () => setBottomPanel(true, "history"),
       },
       {
         id: "act:import-ssh",
-        label: "从 ~/.ssh/config 导入会话",
-        category: "会话",
+        label: t("palette.actImportSsh"),
+        category: t("palette.catSession"),
         icon: <FileCode2 className="h-3.5 w-3.5 text-accent" />,
         run: () => setSshConfigImportOpen(true),
       },
       {
         id: "act:theme",
-        label: `切换到对应${isLightUiTheme(settings.theme) ? "暗色" : "亮色"}主题 (${
+        label: `${t("palette.actToggleTheme")} (${
           getUiTheme(getCounterpartThemeId(settings.theme)).name
         })`,
-        category: "外观",
+        category: t("palette.catAction"),
         icon: isLightUiTheme(settings.theme) ? (
           <Moon className="h-3.5 w-3.5 text-accent" />
         ) : (
@@ -142,9 +146,16 @@ export const CommandPaletteModal: React.FC = () => {
         run: () => void toggleThemeMode(),
       },
       {
+        id: "act:check-update",
+        label: t("palette.actCheckUpdate"),
+        category: t("palette.catAction"),
+        icon: <ArrowUpCircle className="h-3.5 w-3.5 text-accent" />,
+        run: () => setUpdateModalOpen(true),
+      },
+      {
         id: "act:settings",
-        label: "打开外观与终端设置",
-        category: "外观",
+        label: t("palette.actSettings"),
+        category: t("palette.catAction"),
         icon: <Settings className="h-3.5 w-3.5 text-text-secondary" />,
         run: () => setSettingsModalOpen(true),
       },
@@ -152,18 +163,18 @@ export const CommandPaletteModal: React.FC = () => {
 
     const sessionItems: PaletteItem[] = sessions.map((s) => ({
       id: `sess:${s.id}`,
-      label: `连接: ${s.name}`,
+      label: `${t("common.connect")}: ${s.name}`,
       sublabel: `${s.username}@${s.host}:${s.port}`,
-      category: "会话",
+      category: t("palette.catSession"),
       icon: <Server className="h-3.5 w-3.5 text-success" />,
       run: () => void openSessionInTab(s),
     }));
 
     const snippetItems: PaletteItem[] = snippets.map((sn) => ({
       id: `snip:${sn.id}`,
-      label: `执行: ${sn.name}`,
+      label: sn.name,
       sublabel: sn.command,
-      category: "快捷命令",
+      category: t("palette.catSnippet"),
       icon: <Play className="h-3.5 w-3.5 text-accent" />,
       run: () => {
         if (extractTemplateParams(sn.command).length > 0) {
@@ -184,6 +195,7 @@ export const CommandPaletteModal: React.FC = () => {
         item.category.toLowerCase().includes(q)
     );
   }, [
+    t,
     query,
     sessions,
     snippets,
@@ -196,6 +208,7 @@ export const CommandPaletteModal: React.FC = () => {
     setRightPanel,
     setBottomPanel,
     setSettingsModalOpen,
+    setUpdateModalOpen,
     setSshConfigImportOpen,
     setSnippetParamModal,
     sendCommandToActiveTarget,
@@ -234,7 +247,7 @@ export const CommandPaletteModal: React.FC = () => {
                 executeItem(items[selectedIdx]!);
               }
             }}
-            placeholder="搜索会话、快捷命令或操作..."
+            placeholder={t("palette.placeholder")}
             className="w-full bg-transparent text-sm text-text-primary placeholder:text-text-muted focus:outline-none"
           />
         </div>
@@ -270,7 +283,7 @@ export const CommandPaletteModal: React.FC = () => {
           ))}
 
           {items.length === 0 && (
-            <div className="py-8 text-center text-xs text-text-muted">无匹配项</div>
+            <div className="py-8 text-center text-xs text-text-muted">{t("palette.empty")}</div>
           )}
         </div>
       </div>

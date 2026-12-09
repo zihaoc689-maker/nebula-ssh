@@ -12,6 +12,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type {
@@ -38,6 +39,7 @@ function newId(): string {
 }
 
 export const SessionModal: React.FC = () => {
+  const { t } = useI18n();
   const open = useAppStore((s) => s.sessionModalOpen);
   const editing = useAppStore((s) => s.editingSession);
   const defaultGroupId = useAppStore((s) => s.defaultGroupIdForNewSession);
@@ -69,7 +71,7 @@ export const SessionModal: React.FC = () => {
         defaultReconnectIntervalMs={settings.defaultReconnectIntervalMs}
         onSave={async (session, secrets) => {
           await saveSession(session, secrets);
-          pushToast("success", activeEditing ? "会话已更新" : "会话已创建");
+          pushToast("success", t("sessionModal.saved"));
           closeSessionModal();
         }}
         onClose={closeSessionModal}
@@ -106,6 +108,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
   onSave,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [tab, setTab] = useState<"basic" | "proxy" | "forwards">("basic");
   const [name, setName] = useState(editing?.name ?? "");
   const [groupId, setGroupId] = useState<string>(editing?.groupId ?? defaultGroupId ?? "");
@@ -144,7 +147,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const pickKeyFile = async (onPicked: (path: string) => void) => {
-    const selected = await api.pickFile("选择 SSH 私钥文件");
+    const selected = await api.pickFile(t("sessionModal.privateKeyPath"));
     if (selected) onPicked(selected);
   };
 
@@ -243,7 +246,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
   const handleTestConnection = async () => {
     if (!host.trim() || !username.trim()) {
-      setTestResult({ ok: false, message: "请先填写主机地址与用户名" });
+      setTestResult({ ok: false, message: t("sessionModal.validationHost") });
       return;
     }
     setTesting(true);
@@ -279,7 +282,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <h3 className="text-sm font-semibold text-text-primary">
-            {editing ? "编辑 SSH 会话" : "新建 SSH 会话"}
+            {editing ? t("sessionModal.editTitle") : t("sessionModal.createTitle")}
           </h3>
           <button
             type="button"
@@ -294,11 +297,15 @@ const SessionModalInner: React.FC<InnerProps> = ({
         <div className="flex items-center gap-1 border-b border-border bg-sidebar px-4 py-1.5 text-xs">
           {(
             [
-              ["basic", "基础与认证", <Shield key="i1" className="h-3.5 w-3.5" />],
-              ["proxy", `跳板链 (${hops.length})`, <Route key="i2" className="h-3.5 w-3.5" />],
+              ["basic", t("sessionModal.tabBasic"), <Shield key="i1" className="h-3.5 w-3.5" />],
+              [
+                "proxy",
+                t("sessionModal.tabProxy", { count: hops.length }),
+                <Route key="i2" className="h-3.5 w-3.5" />,
+              ],
               [
                 "forwards",
-                `端口转发 (${forwards.length})`,
+                t("sessionModal.tabForward", { count: forwards.length }),
                 <Network key="i3" className="h-3.5 w-3.5" />,
               ],
             ] as const
@@ -325,23 +332,23 @@ const SessionModalInner: React.FC<InnerProps> = ({
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
                 <label className="space-y-1">
-                  <span className="text-text-secondary">会话名称</span>
+                  <span className="text-text-secondary">{t("sessionModal.name")}</span>
                   <input
                     type="text"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="例如：生产 API 节点"
+                    placeholder={t("sessionModal.namePlaceholder")}
                     className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-text-secondary">所属分组</span>
+                  <span className="text-text-secondary">{t("sessionModal.group")}</span>
                   <select
                     value={groupId}
                     onChange={(e) => setGroupId(e.target.value)}
                     className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
                   >
-                    <option value="">根目录（无分组）</option>
+                    <option value="">{t("sessionModal.groupRoot")}</option>
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -353,18 +360,18 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
               <div className="grid grid-cols-4 gap-3">
                 <label className="col-span-2 space-y-1">
-                  <span className="text-text-secondary">主机地址 *</span>
+                  <span className="text-text-secondary">{t("sessionModal.host")} *</span>
                   <input
                     required
                     type="text"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
-                    placeholder="192.168.1.100 或 example.com"
+                    placeholder="192.168.1.100 / example.com"
                     className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-text-secondary">端口</span>
+                  <span className="text-text-secondary">{t("sessionModal.port")}</span>
                   <input
                     type="number"
                     value={port}
@@ -373,7 +380,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-text-secondary">用户名 *</span>
+                  <span className="text-text-secondary">{t("sessionModal.username")} *</span>
                   <input
                     required
                     type="text"
@@ -386,17 +393,14 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
               <div className="space-y-2 rounded-md border border-border bg-app p-3">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-text-primary">认证方式</span>
-                  <span className="text-[11px] text-text-muted">
-                    凭据加密存入系统 Keychain，前端永不持有明文
-                  </span>
+                  <span className="font-medium text-text-primary">{t("sessionModal.authMethod")}</span>
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   {(
                     [
-                      ["password", "密码认证"],
-                      ["publicKey", "私钥 (RSA/ECDSA/ED25519)"],
-                      ["agent", "SSH Agent"],
+                      ["password", t("auth.password")],
+                      ["publicKey", t("auth.publicKey")],
+                      ["agent", t("auth.agent")],
                     ] as const
                   ).map(([m, label]) => (
                     <button
@@ -425,8 +429,8 @@ const SessionModalInner: React.FC<InnerProps> = ({
                       }}
                       placeholder={
                         editing?.hasPassword
-                          ? "已存储在 Keychain（留空保持不变，输入新值覆盖）"
-                          : "输入登录密码（将存入系统 Keychain）"
+                          ? t("sessionModal.passwordSavedHint")
+                          : t("sessionModal.passwordPlaceholder")
                       }
                       className="w-full rounded-sm border border-border bg-panel px-2.5 py-1.5 text-text-primary"
                     />
@@ -437,7 +441,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           checked={clearPassword}
                           onChange={(e) => setClearPassword(e.target.checked)}
                         />
-                        清除 Keychain 中已保存的密码
+                        {t("sessionModal.clearSavedPassword")}
                       </label>
                     )}
                   </div>
@@ -459,7 +463,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                         className="inline-flex items-center gap-1 rounded-sm border border-border bg-panel px-2.5 py-1.5 text-text-secondary hover:bg-hover hover:text-text-primary"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
-                        浏览
+                        {t("common.browse")}
                       </button>
                     </div>
                     <input
@@ -471,8 +475,8 @@ const SessionModalInner: React.FC<InnerProps> = ({
                       }}
                       placeholder={
                         editing?.hasPassphrase
-                          ? "私钥口令已存入 Keychain（留空保持不变）"
-                          : "私钥口令（无口令请留空）"
+                          ? t("sessionModal.passphraseSavedHint")
+                          : t("sessionModal.passphrasePlaceholder")
                       }
                       className="w-full rounded-sm border border-border bg-panel px-2.5 py-1.5 text-text-primary"
                     />
@@ -483,7 +487,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           checked={clearPassphrase}
                           onChange={(e) => setClearPassphrase(e.target.checked)}
                         />
-                        清除 Keychain 中已保存的私钥口令
+                        {t("sessionModal.clearSavedPassphrase")}
                       </label>
                     )}
                   </div>
@@ -491,14 +495,14 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
                 {authMethod === "agent" && (
                   <p className="pt-1 text-[11px] text-text-muted">
-                    将自动连接系统 SSH Agent（Windows OpenSSH Agent 管道或 Unix SSH_AUTH_SOCK）进行公钥认证。
+                    {t("sessionModal.agentHint")}
                   </p>
                 )}
               </div>
 
               <div className="grid grid-cols-3 gap-3">
                 <label className="space-y-1">
-                  <span className="text-text-secondary">断线重连次数</span>
+                  <span className="text-text-secondary">{t("sessionModal.reconnectAttempts")}</span>
                   <input
                     type="number"
                     min={0}
@@ -509,7 +513,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-text-secondary">重连间隔 (ms)</span>
+                  <span className="text-text-secondary">{t("sessionModal.reconnectInterval")}</span>
                   <input
                     type="number"
                     min={500}
@@ -520,7 +524,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-text-secondary">心跳间隔 (秒)</span>
+                  <span className="text-text-secondary">{t("sessionModal.keepalive")}</span>
                   <input
                     type="number"
                     min={0}
@@ -532,11 +536,12 @@ const SessionModalInner: React.FC<InnerProps> = ({
               </div>
 
               <label className="block space-y-1">
-                <span className="text-text-secondary">备注</span>
+                <span className="text-text-secondary">{t("sessionModal.notes")}</span>
                 <textarea
                   rows={2}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
+                  placeholder={t("sessionModal.notesPlaceholder")}
                   className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
                 />
               </label>
@@ -546,16 +551,14 @@ const SessionModalInner: React.FC<InnerProps> = ({
           {tab === "proxy" && (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <p className="text-text-secondary">
-                  按顺序配置多级跳板机，每一跳独立认证并逐跳校验主机密钥。
-                </p>
+                <p className="text-text-secondary">{t("sessionModal.proxyDesc")}</p>
                 <button
                   type="button"
                   onClick={addHop}
                   className="inline-flex items-center gap-1 rounded-sm bg-accent px-2.5 py-1 font-medium text-white hover:bg-accent-hover"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  添加跳板机
+                  {t("sessionModal.addHop")}
                 </button>
               </div>
 
@@ -565,7 +568,9 @@ const SessionModalInner: React.FC<InnerProps> = ({
                   className="space-y-2 rounded-md border border-border bg-app p-3"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-accent">跳板机 #{idx + 1}</span>
+                    <span className="font-semibold text-accent">
+                      {t("sessionModal.hopLabel", { index: idx + 1 })}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setHops((prev) => prev.filter((x) => x.id !== hop.id))}
@@ -584,7 +589,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           prev.map((x) => (x.id === hop.id ? { ...x, host: e.target.value } : x))
                         )
                       }
-                      placeholder="跳板机主机"
+                      placeholder={t("sessionModal.host")}
                       className="col-span-2 rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                     />
                     <input
@@ -597,7 +602,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           )
                         )
                       }
-                      placeholder="端口"
+                      placeholder={t("sessionModal.port")}
                       className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                     />
                     <input
@@ -610,7 +615,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           )
                         )
                       }
-                      placeholder="用户名"
+                      placeholder={t("sessionModal.username")}
                       className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                     />
                   </div>
@@ -629,9 +634,9 @@ const SessionModalInner: React.FC<InnerProps> = ({
                       }
                       className="rounded-sm border border-border bg-panel px-2 py-1 text-text-primary"
                     >
-                      <option value="agent">SSH Agent</option>
-                      <option value="password">密码 (Keychain)</option>
-                      <option value="publicKey">私钥</option>
+                      <option value="agent">{t("auth.agent")}</option>
+                      <option value="password">{t("auth.password")}</option>
+                      <option value="publicKey">{t("auth.publicKey")}</option>
                     </select>
 
                     {hop.authMethod === "password" && (
@@ -645,7 +650,11 @@ const SessionModalInner: React.FC<InnerProps> = ({
                             )
                           )
                         }
-                        placeholder={hop.hasPassword ? "已存 Keychain（留空不变）" : "跳板机密码"}
+                        placeholder={
+                          hop.hasPassword
+                            ? t("sessionModal.passwordSavedHint")
+                            : t("sessionModal.passwordPlaceholder")
+                        }
                         className="col-span-2 rounded-sm border border-border bg-panel px-2 py-1 text-text-primary"
                       />
                     )}
@@ -662,7 +671,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                               )
                             )
                           }
-                          placeholder="私钥路径 ~/.ssh/id_ed25519"
+                          placeholder="~/.ssh/id_ed25519"
                           className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                         />
                         <input
@@ -675,7 +684,11 @@ const SessionModalInner: React.FC<InnerProps> = ({
                               )
                             )
                           }
-                          placeholder={hop.hasPassphrase ? "口令已存 Keychain" : "私钥口令(可选)"}
+                          placeholder={
+                            hop.hasPassphrase
+                              ? t("sessionModal.passphraseSavedHint")
+                              : t("sessionModal.passphrasePlaceholder")
+                          }
                           className="rounded-sm border border-border bg-panel px-2 py-1 text-text-primary"
                         />
                       </>
@@ -686,7 +699,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
               {hops.length === 0 && (
                 <div className="rounded-md border border-dashed border-border py-8 text-center text-text-muted">
-                  当前为直连模式，点击右上角添加 ProxyJump 跳板机
+                  {t("sessionModal.noHops")}
                 </div>
               )}
             </div>
@@ -695,16 +708,14 @@ const SessionModalInner: React.FC<InnerProps> = ({
           {tab === "forwards" && (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <p className="text-text-secondary">
-                  配置随会话自动启停的本地、远程与动态 SOCKS5 端口转发规则。
-                </p>
+                <p className="text-text-secondary">{t("sessionModal.forwardDesc")}</p>
                 <button
                   type="button"
                   onClick={addForward}
                   className="inline-flex items-center gap-1 rounded-sm bg-accent px-2.5 py-1 font-medium text-white hover:bg-accent-hover"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  添加规则
+                  {t("sessionModal.addForward")}
                 </button>
               </div>
 
@@ -727,9 +738,9 @@ const SessionModalInner: React.FC<InnerProps> = ({
                       }
                       className="rounded-sm border border-border bg-panel px-2 py-1 text-text-primary"
                     >
-                      <option value="local">本地 (-L)</option>
-                      <option value="remote">远程 (-R)</option>
-                      <option value="dynamic">SOCKS5 (-D)</option>
+                      <option value="local">{t("pf.kindLocal")}</option>
+                      <option value="remote">{t("pf.kindRemote")}</option>
+                      <option value="dynamic">{t("pf.kindDynamic")}</option>
                     </select>
                     <input
                       type="text"
@@ -739,7 +750,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           prev.map((x) => (x.id === fw.id ? { ...x, name: e.target.value } : x))
                         )
                       }
-                      placeholder="规则名称"
+                      placeholder={t("pf.namePlaceholder")}
                       className="flex-1 rounded-sm border border-border bg-panel px-2 py-1 text-text-primary"
                     />
                     <label className="inline-flex items-center gap-1 text-[11px] text-text-secondary">
@@ -754,7 +765,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           )
                         }
                       />
-                      自动启动
+                      {t("pf.autoStart")}
                     </label>
                     <button
                       type="button"
@@ -776,7 +787,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           )
                         )
                       }
-                      placeholder="监听主机"
+                      placeholder={t("pf.bindHost")}
                       className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                     />
                     <input
@@ -789,7 +800,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                           )
                         )
                       }
-                      placeholder="监听端口"
+                      placeholder={t("pf.bindPort")}
                       className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                     />
                     {fw.kind !== "dynamic" && (
@@ -804,7 +815,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                               )
                             )
                           }
-                          placeholder="目标主机"
+                          placeholder={t("pf.targetHost")}
                           className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                         />
                         <input
@@ -819,7 +830,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
                               )
                             )
                           }
-                          placeholder="目标端口"
+                          placeholder={t("pf.targetPort")}
                           className="rounded-sm border border-border bg-panel px-2 py-1 font-mono text-text-primary"
                         />
                       </>
@@ -830,7 +841,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
 
               {forwards.length === 0 && (
                 <div className="rounded-md border border-dashed border-border py-8 text-center text-text-muted">
-                  暂无预设端口转发规则
+                  {t("sessionModal.noForwards")}
                 </div>
               )}
             </div>
@@ -866,7 +877,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
             ) : (
               <PlugZap className="h-3.5 w-3.5 text-accent" />
             )}
-            <span>{testing ? "正在测试连接..." : "连接测试"}</span>
+            <span>{testing ? t("sessionModal.testing") : t("sessionModal.testBtn")}</span>
           </button>
 
           <div className="flex items-center gap-2">
@@ -875,14 +886,14 @@ const SessionModalInner: React.FC<InnerProps> = ({
               onClick={onClose}
               className="rounded-md border border-border bg-app px-3 py-1.5 text-xs font-medium text-text-secondary hover:bg-hover hover:text-text-primary"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
               disabled={saving}
               className="rounded-md bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
             >
-              {saving ? "保存中..." : "保存会话"}
+              {saving ? t("editor.saving") : t("common.save")}
             </button>
           </div>
         </div>

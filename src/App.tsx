@@ -17,6 +17,7 @@ import { SnippetParamModal } from "./components/modals/SnippetParamModal";
 import { RemoteEditorModal } from "./components/modals/RemoteEditorModal";
 import { ChmodModal } from "./components/modals/ChmodModal";
 import { SettingsModal } from "./components/modals/SettingsModal";
+import { UpdateModal } from "./components/modals/UpdateModal";
 import { CommandPaletteModal } from "./components/modals/CommandPaletteModal";
 import { SshConfigImportModal } from "./components/modals/SshConfigImportModal";
 
@@ -44,6 +45,9 @@ export const App: React.FC = () => {
       .then((fn) => unlisteners.push(fn));
     void api
       .onTransferUpdate((task) => store.upsertTransfer(task))
+      .then((fn) => unlisteners.push(fn));
+    void api
+      .onUpdateDownloadProgress((ev) => store.setUpdateProgress(ev))
       .then((fn) => unlisteners.push(fn));
 
     return () => {
@@ -123,6 +127,7 @@ export const App: React.FC = () => {
       <RemoteEditorModal />
       <ChmodModal />
       <SettingsModal />
+      <UpdateModal />
       <CommandPaletteModal />
       <SshConfigImportModal />
 

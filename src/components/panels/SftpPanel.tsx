@@ -18,6 +18,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { formatBytes, formatOctal } from "../../lib/shortcuts";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
@@ -49,6 +50,7 @@ function parentRemotePath(path: string): string {
 }
 
 export const SftpPanel: React.FC = () => {
+  const { t } = useI18n();
   const activePane = useAppStore((s) => {
     const tab = s.tabs.find((t) => t.id === s.activeTabId);
     if (!tab) return null;
@@ -91,10 +93,10 @@ export const SftpPanel: React.FC = () => {
         setLocalPathInput(res.path);
         setLocalEntries(res.entries);
       } catch (err) {
-        pushToast("error", `本地目录读取失败: ${String(err)}`);
+        pushToast("error", t("sftp.opFailed", { err: String(err) }));
       }
     },
-    [pushToast]
+    [pushToast, t]
   );
 
   const loadRemote = useCallback(
@@ -116,7 +118,7 @@ export const SftpPanel: React.FC = () => {
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         if (!silentError) {
-          pushToast("error", `远程目录读取失败: ${String(err)}`);
+          pushToast("error", t("sftp.opFailed", { err: String(err) }));
         }
       } finally {
         if (seq === reqSeqRef.current) {
@@ -124,7 +126,7 @@ export const SftpPanel: React.FC = () => {
         }
       }
     },
-    [connId, isConnected, pushToast]
+    [connId, isConnected, pushToast, t]
   );
 
   useEffect(() => {
@@ -200,10 +202,10 @@ export const SftpPanel: React.FC = () => {
     const dest = joinRemotePath(remotePath || "/", entry.name);
     try {
       await api.sftpUpload(connId, entry.path, dest);
-      pushToast("info", `开始上传 ${entry.name}`);
+      pushToast("info", t("sftp.uploadStarted", { name: entry.name }));
       setTimeout(() => void loadRemote(remotePath), 800);
     } catch (err) {
-      pushToast("error", `上传失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -212,10 +214,10 @@ export const SftpPanel: React.FC = () => {
     const dest = joinLocalPath(localPath, entry.name);
     try {
       await api.sftpDownload(connId, entry.path, dest);
-      pushToast("info", `开始下载 ${entry.name}`);
+      pushToast("info", t("sftp.downloadStarted", { name: entry.name }));
       setTimeout(() => void loadLocal(localPath), 800);
     } catch (err) {
-      pushToast("error", `下载失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -230,7 +232,7 @@ export const SftpPanel: React.FC = () => {
         content,
       });
     } catch (err) {
-      pushToast("error", `无法打开文件: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -239,9 +241,9 @@ export const SftpPanel: React.FC = () => {
     try {
       await api.sftpDeleteRemote(connId, entry.path, entry.isDir);
       await loadRemote(remotePath);
-      pushToast("success", `已删除远程项 ${entry.name}`);
+      pushToast("success", t("sftp.deleted", { name: entry.name }));
     } catch (err) {
-      pushToast("error", `删除失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -254,7 +256,7 @@ export const SftpPanel: React.FC = () => {
       await api.sftpRenameRemote(connId, entry.path, newPath);
       await loadRemote(remotePath);
     } catch (err) {
-      pushToast("error", `重命名失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -267,7 +269,7 @@ export const SftpPanel: React.FC = () => {
       await api.sftpMkdirRemote(connId, joinRemotePath(remotePath, name));
       await loadRemote(remotePath);
     } catch (err) {
-      pushToast("error", `创建目录失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -276,7 +278,7 @@ export const SftpPanel: React.FC = () => {
       await api.sftpDeleteLocal(entry.path, entry.isDir);
       await loadLocal(localPath);
     } catch (err) {
-      pushToast("error", `本地删除失败: ${String(err)}`);
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
@@ -286,14 +288,10 @@ export const SftpPanel: React.FC = () => {
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex h-7 shrink-0 items-center justify-between gap-1 bg-sidebar px-2">
           <div className="flex items-center gap-1.5">
-            <span className="font-semibold text-accent">远程文件</span>
+            <span className="font-semibold text-accent">{t("sftp.remote")}</span>
             <button
               type="button"
-              title={
-                sftpFollowTerminal
-                  ? "已开启：远程目录自动跟随当前聚焦终端路径（点击关闭）"
-                  : "点击开启：远程目录自动跟随当前聚焦终端路径"
-              }
+              title={t("sftp.followTerminalTip")}
               onClick={() => setSftpFollowTerminal(!sftpFollowTerminal)}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[10px] font-medium ${
                 sftpFollowTerminal
@@ -306,14 +304,14 @@ export const SftpPanel: React.FC = () => {
               ) : (
                 <Link2Off className="h-2.5 w-2.5" />
               )}
-              <span>跟随终端</span>
+              <span>{t("sftp.followTerminal")}</span>
             </button>
           </div>
           <div className="flex items-center gap-0.5">
             <button
               type="button"
               disabled={!isConnected}
-              title="上级目录"
+              title={t("sftp.upDir")}
               onClick={() => void loadRemote(parentRemotePath(remotePath))}
               className="rounded-sm p-1 text-text-secondary hover:bg-hover disabled:opacity-40"
             >
@@ -322,7 +320,7 @@ export const SftpPanel: React.FC = () => {
             <button
               type="button"
               disabled={!isConnected}
-              title="新建远程目录"
+              title={t("sftp.newFolder")}
               onClick={() => setCreatingDir((v) => !v)}
               className="rounded-sm p-1 text-text-secondary hover:bg-hover disabled:opacity-40"
             >
@@ -331,7 +329,7 @@ export const SftpPanel: React.FC = () => {
             <button
               type="button"
               disabled={!isConnected}
-              title="刷新远程目录"
+              title={t("common.refresh")}
               onClick={() => void loadRemote(remotePath)}
               className="rounded-sm p-1 text-text-secondary hover:bg-hover disabled:opacity-40"
             >
@@ -355,13 +353,13 @@ export const SftpPanel: React.FC = () => {
             disabled={!isConnected}
             value={isConnected ? remotePathInput : ""}
             onChange={(e) => setRemotePathInput(e.target.value)}
-            placeholder={isConnected ? "输入远程路径后按回车跳转..." : "未连接 SSH 会话"}
+            placeholder={isConnected ? t("sftp.goPath") : t("sftp.noConnection")}
             className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[11px] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={!isConnected}
-            title="跳转到指定远程路径"
+            title={t("sftp.goPath")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-border bg-panel text-text-secondary hover:bg-hover hover:text-accent disabled:opacity-40"
           >
             <CornerDownLeft className="h-3 w-3" />
@@ -378,7 +376,7 @@ export const SftpPanel: React.FC = () => {
                 if (e.key === "Enter") void handleCreateRemoteDir();
                 if (e.key === "Escape") setCreatingDir(false);
               }}
-              placeholder="新目录名称..."
+              placeholder={t("sftp.newFolder")}
               className="min-w-0 flex-1 rounded-sm border border-accent bg-panel px-1.5 py-0.5 text-xs"
             />
             <button
@@ -386,14 +384,14 @@ export const SftpPanel: React.FC = () => {
               onClick={() => void handleCreateRemoteDir()}
               className="rounded-sm bg-accent px-2 py-0.5 text-[11px] text-white"
             >
-              创建
+              {t("common.create")}
             </button>
           </div>
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           {!isConnected ? (
-            <div className="p-4 text-center text-text-muted">连接 SSH 后即可浏览远程文件系统</div>
+            <div className="p-4 text-center text-text-muted">{t("sftp.noConnection")}</div>
           ) : (
             remoteEntries.map((entry) => (
               <div
@@ -435,7 +433,7 @@ export const SftpPanel: React.FC = () => {
                     <>
                       <button
                         type="button"
-                        title="编辑文本"
+                        title={t("sftp.editText")}
                         onClick={() => void handleEditRemote(entry)}
                         className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-accent"
                       >
@@ -443,7 +441,7 @@ export const SftpPanel: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        title="下载到当前本地目录"
+                        title={t("sftp.downloadToLocal")}
                         onClick={() => void handleDownload(entry)}
                         className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-success"
                       >
@@ -453,7 +451,7 @@ export const SftpPanel: React.FC = () => {
                   )}
                   <button
                     type="button"
-                    title="修改权限 (chmod)"
+                    title={t("sftp.chmod")}
                     onClick={() =>
                       connId &&
                       setChmodModal({
@@ -469,7 +467,7 @@ export const SftpPanel: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    title="重命名"
+                    title={t("common.rename")}
                     onClick={() => {
                       setRenamingKey(entry.path);
                       setRenameValue(entry.name);
@@ -480,7 +478,7 @@ export const SftpPanel: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    title="删除"
+                    title={t("common.delete")}
                     onClick={() => void handleDeleteRemote(entry)}
                     className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-error"
                   >
@@ -496,11 +494,11 @@ export const SftpPanel: React.FC = () => {
       {/* Local Pane */}
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex h-7 shrink-0 items-center justify-between bg-sidebar px-2">
-          <span className="font-semibold text-text-primary">本地文件</span>
+          <span className="font-semibold text-text-primary">{t("sftp.local")}</span>
           <div className="flex items-center gap-0.5">
             <button
               type="button"
-              title="上级目录"
+              title={t("sftp.upDir")}
               onClick={() => void loadLocal(parentLocalPath(localPath))}
               className="rounded-sm p-1 text-text-secondary hover:bg-hover"
             >
@@ -508,7 +506,7 @@ export const SftpPanel: React.FC = () => {
             </button>
             <button
               type="button"
-              title="刷新本地目录"
+              title={t("common.refresh")}
               onClick={() => void loadLocal(localPath)}
               className="rounded-sm p-1 text-text-secondary hover:bg-hover"
             >
@@ -530,12 +528,12 @@ export const SftpPanel: React.FC = () => {
             type="text"
             value={localPathInput}
             onChange={(e) => setLocalPathInput(e.target.value)}
-            placeholder="输入本地路径后按回车跳转..."
+            placeholder={t("sftp.goPath")}
             className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[11px] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent"
           />
           <button
             type="submit"
-            title="跳转到指定本地路径"
+            title={t("sftp.goPath")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-border bg-panel text-text-secondary hover:bg-hover hover:text-accent"
           >
             <CornerDownLeft className="h-3 w-3" />
@@ -561,7 +559,7 @@ export const SftpPanel: React.FC = () => {
                 {!entry.isDir && isConnected && (
                   <button
                     type="button"
-                    title="上传到当前远程目录"
+                    title={t("sftp.uploadToRemote")}
                     onClick={() => void handleUpload(entry)}
                     className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-accent"
                   >
@@ -570,7 +568,7 @@ export const SftpPanel: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  title="删除本地项"
+                  title={t("common.delete")}
                   onClick={() => void handleDeleteLocal(entry)}
                   className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-error"
                 >
@@ -586,7 +584,7 @@ export const SftpPanel: React.FC = () => {
       <div className="flex h-36 shrink-0 flex-col bg-sidebar">
         <div className="flex h-6 shrink-0 items-center justify-between border-b border-border px-2">
           <span className="text-[11px] font-semibold text-text-muted">
-            传输队列 ({transfers.length})
+            {t("sftp.transfersTitle", { count: transfers.length })}
           </span>
           {transfers.length > 0 && (
             <button
@@ -597,53 +595,53 @@ export const SftpPanel: React.FC = () => {
               }}
               className="text-[10px] text-text-muted hover:text-text-primary"
             >
-              清理已完成
+              {t("sftp.clearFinished")}
             </button>
           )}
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-1.5">
-          {transfers.map((t) => {
+          {transfers.map((tr) => {
             const pct =
-              t.totalBytes > 0
-                ? Math.min(100, Math.round((t.transferredBytes / t.totalBytes) * 100))
-                : t.status === "completed"
+              tr.totalBytes > 0
+                ? Math.min(100, Math.round((tr.transferredBytes / tr.totalBytes) * 100))
+                : tr.status === "completed"
                   ? 100
                   : 0;
             return (
               <div
-                key={t.id}
+                key={tr.id}
                 className="rounded-sm border border-border bg-panel p-1.5 text-[11px]"
               >
                 <div className="flex items-center justify-between gap-1">
                   <span className="truncate font-medium text-text-primary">
-                    {t.direction === "upload" ? "↑" : "↓"} {t.fileName}
+                    {tr.direction === "upload" ? "↑" : "↓"} {tr.fileName}
                   </span>
                   <div className="flex shrink-0 items-center gap-0.5">
-                    {t.status === "running" && (
+                    {tr.status === "running" && (
                       <button
                         type="button"
-                        title="暂停"
-                        onClick={() => void api.sftpPauseTransfer(t.id)}
+                        title={t("sftp.pause")}
+                        onClick={() => void api.sftpPauseTransfer(tr.id)}
                         className="rounded-sm p-0.5 text-text-secondary hover:bg-hover"
                       >
                         <Pause className="h-3 w-3" />
                       </button>
                     )}
-                    {t.status === "paused" && (
+                    {tr.status === "paused" && (
                       <button
                         type="button"
-                        title="恢复"
-                        onClick={() => void api.sftpResumeTransfer(t.id)}
+                        title={t("sftp.resume")}
+                        onClick={() => void api.sftpResumeTransfer(tr.id)}
                         className="rounded-sm p-0.5 text-success hover:bg-hover"
                       >
                         <Play className="h-3 w-3" />
                       </button>
                     )}
-                    {(t.status === "running" || t.status === "paused") && (
+                    {(tr.status === "running" || tr.status === "paused") && (
                       <button
                         type="button"
-                        title="取消"
-                        onClick={() => void api.sftpCancelTransfer(t.id)}
+                        title={t("sftp.cancel")}
+                        onClick={() => void api.sftpCancelTransfer(tr.id)}
                         className="rounded-sm p-0.5 text-error hover:bg-hover"
                       >
                         <X className="h-3 w-3" />
@@ -654,9 +652,9 @@ export const SftpPanel: React.FC = () => {
                 <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-app">
                   <div
                     className={`h-full transition-all ${
-                      t.status === "failed"
+                      tr.status === "failed"
                         ? "bg-error"
-                        : t.status === "completed"
+                        : tr.status === "completed"
                           ? "bg-success"
                           : "bg-accent"
                     }`}
@@ -665,25 +663,25 @@ export const SftpPanel: React.FC = () => {
                 </div>
                 <div className="mt-1 flex items-center justify-between text-[10px] text-text-muted">
                   <span>
-                    {formatBytes(t.transferredBytes)} / {formatBytes(t.totalBytes)} ({pct}%)
+                    {formatBytes(tr.transferredBytes)} / {formatBytes(tr.totalBytes)} ({pct}%)
                   </span>
                   <span>
-                    {t.status === "running"
-                      ? `${formatBytes(t.speedBytesPerSec)}/s`
-                      : t.status === "paused"
-                        ? "已暂停"
-                        : t.status === "completed"
-                          ? "已完成"
-                          : t.status === "cancelled"
-                            ? "已取消"
-                            : "失败"}
+                    {tr.status === "running"
+                      ? `${formatBytes(tr.speedBytesPerSec)}/s`
+                      : tr.status === "paused"
+                        ? t("sftp.status.paused")
+                        : tr.status === "completed"
+                          ? t("sftp.status.completed")
+                          : tr.status === "cancelled"
+                            ? t("sftp.status.cancelled")
+                            : t("sftp.status.failed")}
                   </span>
                 </div>
               </div>
             );
           })}
           {transfers.length === 0 && (
-            <div className="py-4 text-center text-[11px] text-text-muted">暂无传输任务</div>
+            <div className="py-4 text-center text-[11px] text-text-muted">{t("common.none")}</div>
           )}
         </div>
       </div>

@@ -1,43 +1,47 @@
-<svg viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .bg-start { stop-color: #ffffff; }
+    .bg-end { stop-color: #f5f6fa; }
+    .frame-stroke { stroke: #1a1b26; }
+    .prompt-stroke { stroke: #1a1b26; }
+    @media (prefers-color-scheme: dark) {
+      .bg-start { stop-color: #1f2335; }
+      .bg-end { stop-color: #1a1b26; }
+      .frame-stroke { stroke: #7aa2f7; }
+      .prompt-stroke { stroke: #c0caf5; }
+    }
+  </style>
   <defs>
-    <linearGradient id="bg" x1="14" y1="12" x2="114" y2="118" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#121629"/>
-      <stop offset="100%" stop-color="#1f2544"/>
+    <linearGradient id="bg" x1="120" y1="90" x2="900" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="bg-start" />
+      <stop offset="100%" class="bg-end" />
     </linearGradient>
-    <radialGradient id="g1" cx="35%" cy="35%" r="58%">
-      <stop offset="0%" stop-color="#7aa2f7" stop-opacity="0.42"/>
-      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="g2" cx="72%" cy="68%" r="54%">
-      <stop offset="0%" stop-color="#bb9af7" stop-opacity="0.36"/>
-      <stop offset="100%" stop-color="#bb9af7" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="orb" x1="20" y1="42" x2="108" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#89c4ff" stop-opacity="0.48"/>
-      <stop offset="65%" stop-color="#7aa2f7" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#bb9af7" stop-opacity="0.1"/>
+    <linearGradient id="left" x1="232" y1="530" x2="406" y2="490" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2260fc" />
+      <stop offset="68%" stop-color="#1847ee" />
+      <stop offset="100%" stop-color="#132ac6" />
     </linearGradient>
-    <linearGradient id="chev" x1="36" y1="48" x2="60" y2="86" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#eef7ff"/>
-      <stop offset="100%" stop-color="#89b4fc"/>
+    <linearGradient id="right" x1="635" y1="460" x2="770" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2322c8" />
+      <stop offset="48%" stop-color="#4831e4" />
+      <stop offset="100%" stop-color="#8b4afb" />
     </linearGradient>
-    <linearGradient id="bar" x1="72" y1="84" x2="96" y2="84" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7dcfff"/>
-      <stop offset="100%" stop-color="#bb9af7"/>
+    <linearGradient id="diag" x1="315" y1="285" x2="740" y2="555" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#53bbfd" />
+      <stop offset="35%" stop-color="#4f83ff" />
+      <stop offset="72%" stop-color="#7c52fd" />
+      <stop offset="100%" stop-color="#bd53fd" />
     </linearGradient>
-    <linearGradient id="rim" x1="64" y1="8" x2="64" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a7c4ff" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#7aa2f7" stop-opacity="0.1"/>
+    <linearGradient id="star" x1="740" y1="205" x2="835" y2="325" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4f46ff" />
+      <stop offset="100%" stop-color="#7b48fb" />
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#g1)"/>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#g2)"/>
-  <ellipse cx="64" cy="63" rx="44" ry="18" transform="rotate(-25 64 63)" stroke="url(#orb)" stroke-width="2.2"/>
-  <circle cx="91" cy="38" r="10" fill="#7dcfff" fill-opacity="0.22"/>
-  <path d="M91 27C91.8 34.2 93.8 36.2 101 37C93.8 37.8 91.8 39.8 91 47C90.2 39.8 88.2 37.8 81 37C88.2 36.2 90.2 34.2 91 27Z" fill="#f0f8ff"/>
-  <circle cx="79" cy="32" r="2.2" fill="#c4a7f7" fill-opacity="0.88"/>
-  <path d="M36 49L60 67.5L36 86" stroke="url(#chev)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="72" y1="85" x2="95" y2="85" stroke="url(#bar)" stroke-width="10" stroke-linecap="round"/>
-  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5"/>
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="url(#bg)" class="frame-stroke" stroke-width="30" />
+  <path d="M232 366 L404 398 L404 594 C404 612 396 629 382 640 L282 720 C258 738 232 722 232 692 Z" fill="url(#left)" />
+  <path d="M624 522 L624 388 C624 370 633 353 648 343 L730 292 C752 278 774 294 774 320 L774 520 C774 534 766 546 752 554 Z" fill="url(#right)" />
+  <path d="M232 380 C232 352 246 332 269 318 L346 270 C369 255 399 256 421 272 L756 506 C774 519 778 538 764 553 C759 559 752 565 743 571 L666 616 C641 630 611 628 588 611 L260 379 C244 368 232 373 232 390 Z" fill="url(#diag)" />
+  <path d="M798 186 Q806 244 860 255 Q806 266 798 324 Q790 266 736 255 Q790 244 798 186 Z" fill="url(#star)" />
+  <path d="M648 666 L708 710 L648 754" class="prompt-stroke" stroke-width="32" stroke-linecap="round" stroke-linejoin="round" />
+  <line x1="742" y1="756" x2="832" y2="756" class="prompt-stroke" stroke-width="32" stroke-linecap="round" />
 </svg>

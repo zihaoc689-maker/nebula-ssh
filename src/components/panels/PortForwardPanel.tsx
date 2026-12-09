@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { Play, Plus, Square, Trash2 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { PortForwardKind, PortForwardRule } from "../../types";
 
 export const PortForwardPanel: React.FC = () => {
+  const { t } = useI18n();
   const activePane = useAppStore((s) => s.getActivePane());
   const portForwardsByConn = useAppStore((s) => s.portForwardsByConn);
   const setPortForwards = useAppStore((s) => s.setPortForwards);
@@ -32,7 +34,7 @@ export const PortForwardPanel: React.FC = () => {
   const handleAddAndStart = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!connId || !isConnected) {
-      pushToast("warning", "请先连接 SSH 会话");
+      pushToast("warning", t("pf.noConnection"));
       return;
     }
     const rule: PortForwardRule = {
@@ -51,7 +53,7 @@ export const PortForwardPanel: React.FC = () => {
       setPortForwards(connId, list);
       setName("");
     } catch (err) {
-      pushToast("error", `启动端口转发失败: ${String(err)}`);
+      pushToast("error", t("pf.opFailed", { err: String(err) }));
     }
   };
 
@@ -66,7 +68,7 @@ export const PortForwardPanel: React.FC = () => {
       const list = await api.listPortForwards(connId);
       setPortForwards(connId, list);
     } catch (err) {
-      pushToast("error", `操作失败: ${String(err)}`);
+      pushToast("error", t("pf.opFailed", { err: String(err) }));
     }
   };
 
@@ -90,15 +92,15 @@ export const PortForwardPanel: React.FC = () => {
             onChange={(e) => setKind(e.target.value as PortForwardKind)}
             className="rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary"
           >
-            <option value="local">本地转发 (-L)</option>
-            <option value="remote">远程转发 (-R)</option>
-            <option value="dynamic">动态 SOCKS5 (-D)</option>
+            <option value="local">{t("pf.kindLocal")}</option>
+            <option value="remote">{t("pf.kindRemote")}</option>
+            <option value="dynamic">{t("pf.kindDynamic")}</option>
           </select>
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="规则名称 (可选)"
+            placeholder={t("pf.namePlaceholder")}
             className="min-w-0 flex-1 rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary placeholder:text-text-muted"
           />
         </div>
@@ -108,14 +110,14 @@ export const PortForwardPanel: React.FC = () => {
             type="text"
             value={bindHost}
             onChange={(e) => setBindHost(e.target.value)}
-            placeholder="监听主机"
+            placeholder={t("pf.bindHost")}
             className="col-span-2 rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary"
           />
           <input
             type="number"
             value={bindPort}
             onChange={(e) => setBindPort(e.target.value)}
-            placeholder="端口"
+            placeholder={t("pf.bindPort")}
             className="rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary"
           />
         </div>
@@ -126,14 +128,14 @@ export const PortForwardPanel: React.FC = () => {
               type="text"
               value={targetHost}
               onChange={(e) => setTargetHost(e.target.value)}
-              placeholder="目标主机"
+              placeholder={t("pf.targetHost")}
               className="col-span-2 rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary"
             />
             <input
               type="number"
               value={targetPort}
               onChange={(e) => setTargetPort(e.target.value)}
-              placeholder="端口"
+              placeholder={t("pf.targetPort")}
               className="rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary"
             />
           </div>
@@ -145,7 +147,7 @@ export const PortForwardPanel: React.FC = () => {
           className="inline-flex w-full items-center justify-center gap-1 rounded-sm bg-accent py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" />
-          添加并启动转发
+          {t("pf.addAndStart")}
         </button>
       </form>
 
@@ -177,7 +179,7 @@ export const PortForwardPanel: React.FC = () => {
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    title={listening ? "停止" : "启动"}
+                    title={listening ? t("pf.stop") : t("pf.start")}
                     onClick={() => void handleToggle(fw.rule, listening)}
                     className={`rounded-sm p-1 hover:bg-hover ${
                       listening ? "text-warning" : "text-success"
@@ -187,7 +189,7 @@ export const PortForwardPanel: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    title="移除规则"
+                    title={t("common.delete")}
                     onClick={() => void handleRemove(fw.rule.id)}
                     className="rounded-sm p-1 text-text-muted hover:bg-hover hover:text-error"
                   >
@@ -212,12 +214,12 @@ export const PortForwardPanel: React.FC = () => {
                   }
                 >
                   {fw.status === "listening"
-                    ? "监听中"
+                    ? t("pf.status.listening")
                     : fw.status === "error"
-                      ? `错误: ${fw.error ?? "未知错误"}`
-                      : "已停止"}
+                      ? `${t("pf.status.error")}: ${fw.error ?? ""}`
+                      : t("pf.status.stopped")}
                 </span>
-                {fw.rule.autoStart && <span className="text-text-muted">随会话自启</span>}
+                {fw.rule.autoStart && <span className="text-text-muted">{t("pf.autoStart")}</span>}
               </div>
             </div>
           );
@@ -225,7 +227,7 @@ export const PortForwardPanel: React.FC = () => {
 
         {forwards.length === 0 && (
           <div className="py-6 text-center text-text-muted">
-            {isConnected ? "当前会话暂无端口转发规则" : "连接 SSH 后管理端口转发"}
+            {isConnected ? t("pf.empty") : t("pf.noConnection")}
           </div>
         )}
       </div>

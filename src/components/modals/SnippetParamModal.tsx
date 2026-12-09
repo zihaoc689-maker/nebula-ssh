@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from "react";
 import { Play, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { extractTemplateParams, renderTemplateCommand } from "../../lib/shortcuts";
 import { useAppStore } from "../../store/useAppStore";
 import type { Snippet } from "../../types";
@@ -37,6 +38,7 @@ const SnippetParamModalInner: React.FC<{
   onExecute: (cmd: string) => Promise<void>;
   onClose: () => void;
 }> = ({ name, command, onExecute, onClose }) => {
+  const { t } = useI18n();
   const params = useMemo(() => extractTemplateParams(command), [command]);
   const [values, setValues] = useState<Record<string, string>>({});
 
@@ -53,7 +55,9 @@ const SnippetParamModalInner: React.FC<{
       className="w-full max-w-md rounded-lg border border-border bg-panel shadow-2xl"
     >
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <h3 className="text-sm font-semibold text-text-primary">填写命令参数 — {name}</h3>
+          <h3 className="text-sm font-semibold text-text-primary">
+            {t("snippetParam.title")} — {name}
+          </h3>
           <button
             type="button"
             onClick={onClose}
@@ -72,14 +76,14 @@ const SnippetParamModalInner: React.FC<{
                 type="text"
                 value={values[p] ?? ""}
                 onChange={(e) => setValues((prev) => ({ ...prev, [p]: e.target.value }))}
-                placeholder={`输入 ${p} 的值...`}
+                placeholder={p}
                 className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
               />
             </label>
           ))}
 
           <div className="space-y-1 pt-1">
-            <span className="text-[11px] text-text-muted">命令预览</span>
+            <span className="text-[11px] text-text-muted">{t("snippetParam.preview")}</span>
             <div className="break-all rounded-sm border border-border bg-app p-2 font-mono text-text-primary">
               {preview}
             </div>
@@ -92,14 +96,14 @@ const SnippetParamModalInner: React.FC<{
             onClick={onClose}
             className="rounded-md border border-border bg-app px-3 py-1.5 text-xs text-text-secondary hover:bg-hover"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
             className="inline-flex items-center gap-1.5 rounded-md bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
           >
             <Play className="h-3.5 w-3.5" />
-            执行命令
+            {t("snippetParam.execute")}
           </button>
         </div>
       </form>

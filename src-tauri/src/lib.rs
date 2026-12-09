@@ -3,6 +3,7 @@ pub mod error;
 pub mod models;
 pub mod ssh;
 pub mod storage;
+pub mod updater;
 
 use std::sync::Arc;
 
@@ -100,6 +101,11 @@ pub fn run() {
             commands::clear_history,
             commands::get_settings,
             commands::save_settings,
+            commands::get_app_version,
+            commands::check_for_update,
+            commands::download_update,
+            commands::open_external_url,
+            commands::launch_downloaded_installer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nebula SSH");

@@ -232,6 +232,10 @@ pub struct AppSettings {
     pub animation_speed: f32,
     #[serde(default)]
     pub unified_terminal_style: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     pub default_reconnect_attempts: u32,
     pub default_reconnect_interval_ms: u64,
 }
@@ -257,6 +261,14 @@ fn default_animation_speed() -> f32 {
     1.0
 }
 
+fn default_language() -> String {
+    "zh-CN".to_string()
+}
+
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -278,6 +290,8 @@ impl Default for AppSettings {
             animations_enabled: default_animations_enabled(),
             animation_speed: default_animation_speed(),
             unified_terminal_style: false,
+            language: default_language(),
+            auto_check_updates: default_auto_check_updates(),
             default_reconnect_attempts: 3,
             default_reconnect_interval_ms: 2000,
         }
@@ -415,6 +429,33 @@ pub struct TestConnectionResult {
     pub ok: bool,
     pub latency_ms: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub release_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgressEvent {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub speed_bytes_per_sec: u64,
+    pub status: String,
+    pub file_path: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

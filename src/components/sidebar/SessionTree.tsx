@@ -14,6 +14,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { Session, SessionGroup } from "../../types";
@@ -24,6 +25,7 @@ interface DragPayload {
 }
 
 export const SessionTree: React.FC = () => {
+  const { t } = useI18n();
   const groups = useAppStore((s) => s.groups);
   const sessions = useAppStore((s) => s.sessions);
   const saveGroup = useAppStore((s) => s.saveGroup);
@@ -155,21 +157,21 @@ export const SessionTree: React.FC = () => {
   const handleExportJson = async () => {
     try {
       const defaultName = `nebula-ssh-sessions-${new Date().toISOString().slice(0, 10)}.json`;
-      const pickedPath = await api.pickSavePath("导出 JSON 会话", defaultName);
+      const pickedPath = await api.pickSavePath(t("sidebar.exportJson"), defaultName);
       if (pickedPath === null) return;
       const savedPath = await api.exportSessionsToFile(pickedPath);
-      pushToast("success", "会话配置已导出为 JSON（不含敏感凭据）", {
+      pushToast("success", t("sidebar.exportSuccess"), {
         detail: savedPath,
-        actionLabel: "点击打开文件位置",
+        actionLabel: t("sidebar.openFileLocation"),
         durationMs: 9000,
         onClick: () => {
           void api.revealInFolder(savedPath).catch((e) => {
-            pushToast("error", `无法打开目录: ${String(e)}`);
+            pushToast("error", t("sidebar.openFolderFailed", { err: String(e) }));
           });
         },
       });
     } catch (err) {
-      pushToast("error", `导出失败: ${String(err)}`);
+      pushToast("error", t("sidebar.exportFailed", { err: String(err) }));
     }
   };
 
@@ -180,9 +182,12 @@ export const SessionTree: React.FC = () => {
       const content = await file.text();
       const res = await api.importSessionsJson(content);
       setSessionsAndGroups(res.groups, res.sessions);
-      pushToast("success", "JSON 会话导入成功");
+      pushToast(
+        "success",
+        t("sidebar.importSuccess", { sessions: res.sessions.length, groups: res.groups.length })
+      );
     } catch (err) {
-      pushToast("error", `JSON 导入失败: ${String(err)}`);
+      pushToast("error", t("sidebar.importFailed", { err: String(err) }));
     } finally {
       e.target.value = "";
     }
@@ -255,7 +260,7 @@ export const SessionTree: React.FC = () => {
           <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
             <button
               type="button"
-              title="在此分组新建会话"
+              title={t("sidebar.newSessionInGroup")}
               onClick={(e) => {
                 e.stopPropagation();
                 openSessionModal(null, group.id);
@@ -266,7 +271,7 @@ export const SessionTree: React.FC = () => {
             </button>
             <button
               type="button"
-              title="新建子分组"
+              title={t("sidebar.newSubgroup")}
               onClick={(e) => {
                 e.stopPropagation();
                 setCreatingGroupParent(group.id);
@@ -278,7 +283,7 @@ export const SessionTree: React.FC = () => {
             </button>
             <button
               type="button"
-              title="重命名分组"
+              title={t("common.rename")}
               onClick={(e) => {
                 e.stopPropagation();
                 setRenamingGroupId(group.id);
@@ -290,7 +295,7 @@ export const SessionTree: React.FC = () => {
             </button>
             <button
               type="button"
-              title="删除分组"
+              title={t("sidebar.deleteGroup")}
               onClick={(e) => {
                 e.stopPropagation();
                 void deleteGroup(group.id);
@@ -313,7 +318,7 @@ export const SessionTree: React.FC = () => {
                 if (e.key === "Enter") void handleCreateGroup(group.id);
                 if (e.key === "Escape") setCreatingGroupParent(undefined);
               }}
-              placeholder="输入子分组名称..."
+              placeholder={t("sidebar.groupNamePlaceholder")}
               className="w-full rounded-sm border border-accent bg-app px-2 py-0.5 text-xs text-text-primary"
             />
           </div>
@@ -366,7 +371,7 @@ export const SessionTree: React.FC = () => {
         <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
           <button
             type="button"
-            title="编辑会话"
+            title={t("sidebar.editSession")}
             onClick={(e) => {
               e.stopPropagation();
               openSessionModal(session);
@@ -377,7 +382,7 @@ export const SessionTree: React.FC = () => {
           </button>
           <button
             type="button"
-            title="删除会话"
+            title={t("sidebar.deleteSession")}
             onClick={(e) => {
               e.stopPropagation();
               void deleteSession(session.id);
@@ -403,12 +408,12 @@ export const SessionTree: React.FC = () => {
       {/* Header */}
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-          会话列表
+          {t("sidebar.sessions")}
         </span>
         <div className="flex items-center gap-0.5">
           <button
             type="button"
-            title="新建会话 (Ctrl/Cmd+N)"
+            title={t("topbar.newSessionTip")}
             onClick={() => openSessionModal(null)}
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -416,7 +421,7 @@ export const SessionTree: React.FC = () => {
           </button>
           <button
             type="button"
-            title="新建根分组"
+            title={t("sidebar.newGroup")}
             onClick={() => {
               setCreatingGroupParent(null);
               setNewGroupName("");
@@ -427,7 +432,7 @@ export const SessionTree: React.FC = () => {
           </button>
           <button
             type="button"
-            title="从 ~/.ssh/config 导入"
+            title={t("sidebar.importSshConfig")}
             onClick={() => setSshConfigImportOpen(true)}
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -435,7 +440,7 @@ export const SessionTree: React.FC = () => {
           </button>
           <button
             type="button"
-            title="导入 JSON 会话"
+            title={t("sidebar.importJson")}
             onClick={() => fileInputRef.current?.click()}
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -443,7 +448,7 @@ export const SessionTree: React.FC = () => {
           </button>
           <button
             type="button"
-            title="导出 JSON 会话"
+            title={t("sidebar.exportJson")}
             onClick={() => void handleExportJson()}
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -467,7 +472,7 @@ export const SessionTree: React.FC = () => {
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="筛选会话 / 主机..."
+            placeholder={t("sidebar.searchSessions")}
             className="h-6 w-full bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none"
           />
         </div>
@@ -499,7 +504,7 @@ export const SessionTree: React.FC = () => {
                 if (e.key === "Enter") void handleCreateGroup(null);
                 if (e.key === "Escape") setCreatingGroupParent(undefined);
               }}
-              placeholder="输入分组名称..."
+              placeholder={t("sidebar.groupNamePlaceholder")}
               className="w-full rounded-sm border border-accent bg-app px-2 py-1 text-xs text-text-primary"
             />
           </div>
@@ -510,7 +515,7 @@ export const SessionTree: React.FC = () => {
 
         {rootGroups.length === 0 && rootSessions.length === 0 && (
           <div className="px-3 py-6 text-center text-xs text-text-muted">
-            暂无会话，点击上方 + 新建或导入 ~/.ssh/config
+            {t("sidebar.emptySessions")}
           </div>
         )}
       </div>

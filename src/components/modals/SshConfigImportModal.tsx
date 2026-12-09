@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { FileCode2, RefreshCw, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { ParsedSshConfigHost } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const SshConfigImportModal: React.FC = () => {
+  const { t } = useI18n();
   const open = useAppStore((s) => s.sshConfigImportOpen);
   const setOpen = useAppStore((s) => s.setSshConfigImportOpen);
   const groups = useAppStore((s) => s.groups);
@@ -29,7 +31,7 @@ export const SshConfigImportModal: React.FC = () => {
       });
       setSelected(map);
     } catch (err) {
-      pushToast("error", `解析 SSH 配置失败: ${String(err)}`);
+      pushToast("error", t("sshImport.parseFailed", { err: String(err) }));
     } finally {
       setLoading(false);
     }
@@ -49,10 +51,10 @@ export const SshConfigImportModal: React.FC = () => {
     try {
       const res = await api.importSshConfigHosts(selectedList, hosts, groupId || null);
       setSessionsAndGroups(res.groups, res.sessions);
-      pushToast("success", `成功导入 ${selectedList.length} 个 SSH 会话`);
+      pushToast("success", t("sshImport.imported", { count: selectedList.length }));
       setOpen(false);
     } catch (err) {
-      pushToast("error", `导入失败: ${String(err)}`);
+      pushToast("error", t("sidebar.importFailed", { err: String(err) }));
     }
   };
 
@@ -62,7 +64,7 @@ export const SshConfigImportModal: React.FC = () => {
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
             <FileCode2 className="h-4 w-4 text-accent" />
-            <span>从 ~/.ssh/config 导入会话</span>
+            <span>{t("sshImport.title")}</span>
           </div>
           <button
             type="button"
@@ -86,17 +88,17 @@ export const SshConfigImportModal: React.FC = () => {
             className="inline-flex items-center gap-1 rounded-sm border border-border bg-panel px-2.5 py-1 text-text-primary hover:bg-hover"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            重新解析
+            {t("sshImport.parse")}
           </button>
           <select
             value={groupId}
             onChange={(e) => setGroupId(e.target.value)}
             className="rounded-sm border border-border bg-app px-2 py-1 text-text-primary"
           >
-            <option value="">导入到根目录</option>
+            <option value="">{t("sessionModal.groupRoot")}</option>
             {groups.map((g) => (
               <option key={g.id} value={g.id}>
-                分组: {g.name}
+                {g.name}
               </option>
             ))}
           </select>
@@ -135,14 +137,14 @@ export const SshConfigImportModal: React.FC = () => {
 
           {hosts.length === 0 && !loading && (
             <div className="py-10 text-center text-text-muted">
-              未在配置文件中发现可导入的 Host 项
+              {t("sshImport.empty")}
             </div>
           )}
         </div>
 
         <div className="flex items-center justify-between border-t border-border px-4 py-3 text-xs">
           <span className="text-text-muted">
-            已选择 {selectedList.length} / {hosts.length} 个主机
+            {t("sshImport.selectAll", { selected: selectedList.length, total: hosts.length })}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -150,7 +152,7 @@ export const SshConfigImportModal: React.FC = () => {
               onClick={() => setOpen(false)}
               className="rounded-md border border-border bg-app px-3 py-1.5 text-text-secondary hover:bg-hover"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -158,7 +160,7 @@ export const SshConfigImportModal: React.FC = () => {
               onClick={() => void handleImport()}
               className="rounded-md bg-accent px-4 py-1.5 font-medium text-white hover:bg-accent-hover disabled:opacity-40"
             >
-              导入选中会话
+              {t("sshImport.importBtn", { count: selectedList.length })}
             </button>
           </div>
         </div>

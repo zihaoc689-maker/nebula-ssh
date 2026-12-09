@@ -116,11 +116,14 @@ export type AppTheme =
   | "solarized-light"
   | "gruvbox-light"
   | "rose-pine-light";
+export type AppLanguage = "zh-CN" | "zh-TW" | "en";
 export type CursorStyle = "block" | "underline" | "bar";
 
 export interface AppSettings {
   theme: AppTheme;
   terminalScheme: string;
+  language: AppLanguage;
+  autoCheckUpdates: boolean;
   uiFontFamily: string;
   uiFontSize: number;
   fontFamily: string;
@@ -138,6 +141,29 @@ export interface AppSettings {
   unifiedTerminalStyle: boolean;
   defaultReconnectAttempts: number;
   defaultReconnectIntervalMs: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt?: string | null;
+  releaseUrl: string;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadUrl?: string | null;
+}
+
+export interface UpdateDownloadProgressEvent {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  status: "downloading" | "completed" | "error";
+  filePath?: string | null;
+  error?: string | null;
 }
 
 export type ConnectionState =

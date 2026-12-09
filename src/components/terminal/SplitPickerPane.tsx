@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Layers, Plus, Search, Server, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import type { WorkspaceTab } from "../../types";
 import { ConnectionDot } from "./TerminalPane";
@@ -9,6 +10,7 @@ interface SplitPickerPaneProps {
 }
 
 export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
+  const { t } = useI18n();
   const tabs = useAppStore((s) => s.tabs);
   const sessions = useAppStore((s) => s.sessions);
   const assignTabToPendingSplit = useAppStore((s) => s.assignTabToPendingSplit);
@@ -59,15 +61,6 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
     );
   }, [sessions, q]);
 
-  const sideLabel =
-    tab.pendingSplit?.side === "left"
-      ? "左侧"
-      : tab.pendingSplit?.side === "right"
-        ? "右侧"
-        : tab.pendingSplit?.side === "top"
-          ? "上侧"
-          : "下侧";
-
   return (
     <div
       onKeyDown={(e) => {
@@ -82,11 +75,11 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
       <div className="flex h-7 shrink-0 items-center justify-between border-b border-border bg-sidebar px-2.5 text-xs">
         <div className="flex items-center gap-1.5 font-medium text-accent">
           <Layers className="h-3.5 w-3.5" />
-          <span>为{sideLabel}分屏指定终端</span>
+          <span>{t("splitPicker.title")}</span>
         </div>
         <button
           type="button"
-          title="取消分屏 (Esc)"
+          title={t("splitPicker.cancelSplit")}
           onClick={() => cancelPendingSplit(tab.id)}
           className="rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
         >
@@ -99,10 +92,10 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
         <div className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col gap-3">
           <div className="space-y-1">
             <h3 className="text-sm font-semibold text-text-primary">
-              选择要分配到{sideLabel}分屏的终端
+              {t("splitPicker.title")}
             </h3>
             <p className="text-xs text-text-muted">
-              可选择已打开的标签页（不断线无缝并入），或选择已保存的会话发起新连接
+              {t("splitPicker.subtitle")}
             </p>
           </div>
 
@@ -114,7 +107,7 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索已打开标签页或已保存主机..."
+              placeholder={t("sidebar.searchSessions")}
               className="h-8 w-full bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none"
             />
           </div>
@@ -123,8 +116,7 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
             {/* Open Tabs Section */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                <span>已打开的标签页 ({candidateTabs.length})</span>
-                <span>无缝并入 · 保持连接</span>
+                <span>{t("splitPicker.openTabs", { count: candidateTabs.length })}</span>
               </div>
 
               {candidateTabs.length > 0 ? (
@@ -157,7 +149,7 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
                               </span>
                               {otherTab.panes.length > 1 && (
                                 <span className="rounded-sm bg-hover px-1 text-[10px] text-text-muted">
-                                  {otherTab.panes.length} 屏
+                                  {t("splitPicker.paneCount", { count: otherTab.panes.length })}
                                 </span>
                               )}
                               {isPreferred && (
@@ -178,7 +170,7 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
                 </div>
               ) : (
                 <div className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-text-muted">
-                  没有其他可分配的已打开标签页
+                  {t("splitPicker.emptyHint")}
                 </div>
               )}
             </div>
@@ -186,8 +178,7 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
             {/* Saved Sessions Section */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                <span>已保存的会话 ({candidateSessions.length})</span>
-                <span>新建连接</span>
+                <span>{t("splitPicker.savedSessions", { count: candidateSessions.length })}</span>
               </div>
 
               {candidateSessions.length > 0 ? (
@@ -230,14 +221,14 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
               className="inline-flex items-center gap-1 rounded-sm px-2 py-1 text-text-secondary hover:bg-hover hover:text-text-primary"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>新建会话配置</span>
+              <span>{t("topbar.newSession")}</span>
             </button>
             <button
               type="button"
               onClick={() => cancelPendingSplit(tab.id)}
               className="rounded-md border border-border bg-panel px-3 py-1 text-text-secondary hover:bg-hover hover:text-text-primary"
             >
-              取消分屏
+              {t("splitPicker.cancelSplit")}
             </button>
           </div>
         </div>

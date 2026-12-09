@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { Shield, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { formatOctal } from "../../lib/shortcuts";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
@@ -42,6 +43,7 @@ const ChmodModalInner: React.FC<{
   onDone: (msg: string, ok: boolean) => void;
   onClose: () => void;
 }> = ({ connectionId, remotePath, fileName, initialMode, onDone, onClose }) => {
+  const { t } = useI18n();
   const [mode, setMode] = useState(initialMode);
   const [octalText, setOctalText] = useState(formatOctal(initialMode));
 
@@ -62,16 +64,16 @@ const ChmodModalInner: React.FC<{
     e.preventDefault();
     try {
       await api.sftpChmodRemote(connectionId, remotePath, mode);
-      onDone(`已修改 ${fileName} 权限为 ${formatOctal(mode)}`, true);
+      onDone(`${fileName}: ${t("chmod.updated", { mode: formatOctal(mode) })}`, true);
     } catch (err) {
-      onDone(`修改权限失败: ${String(err)}`, false);
+      onDone(t("chmod.failed", { err: String(err) }), false);
     }
   };
 
   const rows = [
-    { label: "所有者 (Owner)", r: 0o400, w: 0o200, x: 0o100 },
-    { label: "所属组 (Group)", r: 0o040, w: 0o020, x: 0o010 },
-    { label: "其他用户 (Other)", r: 0o004, w: 0o002, x: 0o001 },
+    { label: t("chmod.owner"), r: 0o400, w: 0o200, x: 0o100 },
+    { label: t("chmod.group"), r: 0o040, w: 0o020, x: 0o010 },
+    { label: t("chmod.others"), r: 0o004, w: 0o002, x: 0o001 },
   ];
 
   return (
@@ -82,7 +84,7 @@ const ChmodModalInner: React.FC<{
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-text-primary">
             <Shield className="h-4 w-4 text-accent" />
-            <span>修改权限 (chmod)</span>
+            <span>{t("chmod.title")}</span>
           </div>
           <button
             type="button"
@@ -131,7 +133,7 @@ const ChmodModalInner: React.FC<{
           </div>
 
           <label className="flex items-center justify-between">
-            <span className="text-text-secondary">八进制权限值</span>
+            <span className="text-text-secondary">{t("chmod.octal")}</span>
             <input
               type="text"
               maxLength={3}
@@ -148,13 +150,13 @@ const ChmodModalInner: React.FC<{
             onClick={onClose}
             className="rounded-md border border-border bg-app px-3 py-1.5 text-xs text-text-secondary hover:bg-hover"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
             className="rounded-md bg-accent px-4 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
           >
-            应用权限
+            {t("common.apply")}
           </button>
         </div>
       </form>

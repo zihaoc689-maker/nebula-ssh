@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { normalizeLanguage, setActiveLanguage, translate } from "../lib/i18n";
+import { syncAppIconToTheme } from "../lib/logoSvg";
 import { api, isTauriRuntime } from "../lib/tauri";
 import { clearTerminalBuffer } from "../lib/terminalBuffer";
 import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
@@ -20,12 +22,16 @@ import type {
   SplitDirection,
   TerminalPaneModel,
   TransferTask,
+  UpdateCheckResult,
+  UpdateDownloadProgressEvent,
   WorkspaceTab,
 } from "../types";
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "tokyo-night-dark",
   terminalScheme: "tokyo-night-dark",
+  language: "zh-CN",
+  autoCheckUpdates: true,
   uiFontFamily:
     '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
   uiFontSize: 13,
@@ -99,10 +105,18 @@ interface AppStoreState {
   editingSnippet: Snippet | null;
   snippetParamModal: Snippet | null;
   settingsModalOpen: boolean;
+  updateModalOpen: boolean;
   commandPaletteOpen: boolean;
   sshConfigImportOpen: boolean;
   remoteEditor: RemoteEditorState | null;
   chmodModal: ChmodModalState | null;
+
+  // Software updates
+  appVersion: string;
+  checkingUpdate: boolean;
+  updateInfo: UpdateCheckResult | null;
+  updateError: string | null;
+  updateProgress: UpdateDownloadProgressEvent | null;
 
   // Bootstrap & Events
   bootstrap: () => Promise<void>;
@@ -212,10 +226,16 @@ interface AppStoreState {
   closeSnippetModal: () => void;
   setSnippetParamModal: (snippet: Snippet | null) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  setUpdateModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSshConfigImportOpen: (open: boolean) => void;
   setRemoteEditor: (state: RemoteEditorState | null) => void;
   setChmodModal: (state: ChmodModalState | null) => void;
+
+  // Software update actions
+  checkForUpdates: (silent?: boolean) => Promise<void>;
+  downloadUpdate: (launchAfter: boolean) => Promise<void>;
+  setUpdateProgress: (ev: UpdateDownloadProgressEvent | null) => void;
 
   // Selectors
   getActiveTab: () => WorkspaceTab | null;
@@ -236,6 +256,9 @@ function getAnimExitMs(settings: AppSettings): number {
 
 function applyThemeToDom(settings: AppSettings) {
   const root = document.documentElement;
+  const lang = normalizeLanguage(settings.language);
+  setActiveLanguage(lang);
+  root.lang = lang;
   root.setAttribute("data-theme", normalizeThemeId(settings.theme));
   root.setAttribute("data-animations", settings.animationsEnabled ? "on" : "off");
   const uiSize = Math.min(20, Math.max(11, settings.uiFontSize || 13));
@@ -248,6 +271,7 @@ function applyThemeToDom(settings: AppSettings) {
   root.style.setProperty("--anim-duration", `${animMs}ms`);
   root.style.setProperty("--anim-duration-exit", `${exitMs}ms`);
   root.style.setProperty("--anim-duration-fast", `${Math.round(animMs * 0.72)}ms`);
+  syncAppIconToTheme();
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -282,10 +306,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   editingSnippet: null,
   snippetParamModal: null,
   settingsModalOpen: false,
+  updateModalOpen: false,
   commandPaletteOpen: false,
   sshConfigImportOpen: false,
   remoteEditor: null,
   chmodModal: null,
+
+  appVersion: "0.1.2",
+  checkingUpdate: false,
+  updateInfo: null,
+  updateError: null,
+  updateProgress: null,
 
   bootstrap: async () => {
     if (!isTauriRuntime()) {
@@ -293,18 +324,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const [sg, snippets, settings, history, transfers] = await Promise.all([
+      const [sg, snippets, settings, history, transfers, appVersion] = await Promise.all([
         api.listSessionsAndGroups(),
         api.listSnippets(),
         api.getSettings(),
         api.searchHistory(null, "", 200),
         api.sftpListTransfers(),
+        api.getAppVersion().catch(() => "0.1.0"),
       ]);
       const mergedSettings: AppSettings = {
         ...DEFAULT_SETTINGS,
         ...settings,
         theme: normalizeThemeId(settings.theme),
         terminalScheme: normalizeThemeId(settings.terminalScheme),
+        language: normalizeLanguage(settings.language),
+        autoCheckUpdates: settings.autoCheckUpdates ?? true,
       };
       applyThemeToDom(mergedSettings);
       set({
@@ -314,9 +348,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         settings: mergedSettings,
         history,
         transfers,
+        appVersion,
       });
+
+      if (mergedSettings.autoCheckUpdates) {
+        setTimeout(() => {
+          void get().checkForUpdates(true);
+        }, 2500);
+      }
     } catch (err) {
-      get().pushToast("error", `初始化加载失败: ${String(err)}`);
+      get().pushToast("error", translate("toast.initFailed", { err: String(err) }));
     }
   },
 
@@ -466,6 +507,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ...partial,
       theme: normalizeThemeId(partial.theme ?? get().settings.theme),
       terminalScheme: normalizeThemeId(partial.terminalScheme ?? get().settings.terminalScheme),
+      language: normalizeLanguage(partial.language ?? get().settings.language),
+      autoCheckUpdates: partial.autoCheckUpdates ?? get().settings.autoCheckUpdates,
     };
     applyThemeToDom(merged);
     set({ settings: merged });
@@ -528,7 +571,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         state: "disconnected",
         message: String(err),
       });
-      get().pushToast("error", `连接失败: ${String(err)}`);
+      get().pushToast("error", translate("toast.connectFailed", { err: String(err) }));
     }
   },
 
@@ -593,7 +636,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         state: "disconnected",
         message: String(err),
       });
-      get().pushToast("error", `快速连接失败: ${String(err)}`);
+      get().pushToast("error", translate("toast.quickConnectFailed", { err: String(err) }));
     }
   },
 
@@ -603,12 +646,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (targetSession) {
         await get().openSessionInTab(targetSession);
       } else {
-        get().pushToast("warning", "请先打开一个会话再执行分屏");
+        get().pushToast("warning", translate("toast.needSessionToSplit"));
       }
       return;
     }
     if (tab.panes.length >= 4) {
-      get().pushToast("warning", "单个标签页最多支持 4 个分屏");
+      get().pushToast("warning", translate("toast.maxSplits"));
       return;
     }
 
@@ -732,7 +775,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!sourceTab || !targetTab) return;
 
     if (targetTab.panes.length + sourceTab.panes.length > 4) {
-      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      get().pushToast("warning", translate("toast.maxSplitsScreen"));
       return;
     }
 
@@ -746,7 +789,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const mergedTitle =
       uniqueNames.length <= 2
         ? uniqueNames.join(" + ")
-        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+        : `${uniqueNames[0]} + ${translate("common.hostsCount", { count: uniqueNames.length - 1 })}`;
 
     const mergedBroadcastIds = Array.from(
       new Set([...targetTab.broadcastPaneIds, ...sourceTab.panes.map((p) => p.id)])
@@ -778,7 +821,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
     if (tab.panes.length >= 4) {
-      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      get().pushToast("warning", translate("toast.maxSplitsScreen"));
       return;
     }
     const direction: SplitDirection = placement === "bottom" ? "horizontal" : "vertical";
@@ -814,7 +857,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!targetTab || !sourceTab || !targetTab.pendingSplit) return;
 
     if (targetTab.panes.length + sourceTab.panes.length > 4) {
-      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      get().pushToast("warning", translate("toast.maxSplitsScreen"));
       return;
     }
 
@@ -828,7 +871,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const mergedTitle =
       uniqueNames.length <= 2
         ? uniqueNames.join(" + ")
-        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+        : `${uniqueNames[0]} + ${translate("common.hostsCount", { count: uniqueNames.length - 1 })}`;
 
     const mergedBroadcastIds = Array.from(
       new Set([...targetTab.broadcastPaneIds, ...sourceTab.panes.map((p) => p.id)])
@@ -858,7 +901,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const targetTab = get().tabs.find((t) => t.id === targetTabId);
     if (!targetTab || !targetTab.pendingSplit) return;
     if (targetTab.panes.length >= 4) {
-      get().pushToast("warning", "单个屏幕最多支持 4 个分屏窗口");
+      get().pushToast("warning", translate("toast.maxSplitsScreen"));
       return;
     }
 
@@ -887,7 +930,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const nextTitle =
       uniqueNames.length <= 2
         ? uniqueNames.join(" + ")
-        : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+        : `${uniqueNames[0]} + ${translate("common.hostsCount", { count: uniqueNames.length - 1 })}`;
 
     set((s) => ({
       tabs: s.tabs.map((t) =>
@@ -938,7 +981,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         const nextTitle =
           uniqueNames.length <= 2
             ? uniqueNames.join(" + ")
-            : `${uniqueNames[0]} + ${uniqueNames.length - 1} 主机`;
+            : `${uniqueNames[0]} + ${translate("common.hostsCount", { count: uniqueNames.length - 1 })}`;
         return {
           ...t,
           title: nextTitle,
@@ -989,7 +1032,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const remainingTitle =
       remainingNames.length <= 2
         ? remainingNames.join(" + ")
-        : `${remainingNames[0]} + ${remainingNames.length - 1} 主机`;
+        : `${remainingNames[0]} + ${translate("common.hostsCount", { count: remainingNames.length - 1 })}`;
 
     const newTab: WorkspaceTab = {
       id: newTabId,
@@ -1168,10 +1211,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       // If connection was already dropped from registry, reconnect fresh via session
       if (pane.sessionId) {
         await api.connectSession(pane.connectionId, pane.sessionId, 100, 32).catch((e) => {
-          get().pushToast("error", `重连失败: ${String(e)}`);
+          get().pushToast("error", translate("toast.reconnectFailed", { err: String(e) }));
         });
       } else {
-        get().pushToast("error", `重连失败: ${String(err)}`);
+        get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
       }
     }
   },
@@ -1185,14 +1228,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     get().handleConnectionStateEvent({
       connectionId: pane.connectionId,
       state: "disconnected",
-      message: "已手动断开",
+      message: translate("conn.manualDisconnected"),
     });
   },
 
   sendCommandToActiveTarget: async (command, appendNewline = true) => {
     const tab = get().getActiveTab();
     if (!tab) {
-      get().pushToast("warning", "没有活动的终端会话");
+      get().pushToast("warning", translate("toast.noActiveTerminal"));
       return;
     }
     const payload = appendNewline ? `${command}\r` : command;
@@ -1339,10 +1382,88 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setSnippetParamModal: (snippet) => set({ snippetParamModal: snippet }),
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setSshConfigImportOpen: (open) => set({ sshConfigImportOpen: open }),
   setRemoteEditor: (state) => set({ remoteEditor: state }),
   setChmodModal: (state) => set({ chmodModal: state }),
+
+  checkForUpdates: async (silent = false) => {
+    if (!isTauriRuntime() || get().checkingUpdate) return;
+    set({ checkingUpdate: true, updateError: null });
+    try {
+      const info = await api.checkForUpdate();
+      set({ updateInfo: info, checkingUpdate: false, appVersion: info.currentVersion });
+      if (info.hasUpdate && silent) {
+        get().pushToast("info", translate("update.toastFound", { version: info.latestVersion }), {
+          detail: translate("update.toastFoundDetail"),
+          actionLabel: translate("update.toastAction"),
+          durationMs: 7000,
+          onClick: () => get().setUpdateModalOpen(true),
+        });
+      }
+    } catch (err) {
+      const msg = String(err);
+      set({ checkingUpdate: false, updateError: msg });
+      if (!silent) {
+        get().pushToast("error", `${translate("update.checkFailed")}: ${msg}`);
+      }
+    }
+  },
+
+  downloadUpdate: async (launchAfter) => {
+    const info = get().updateInfo;
+    if (!info?.downloadUrl || !info.assetName) return;
+    set({
+      updateProgress: {
+        downloadedBytes: 0,
+        totalBytes: info.assetSize ?? 0,
+        percent: 0,
+        speedBytesPerSec: 0,
+        status: "downloading",
+      },
+    });
+    try {
+      const savedPath = await api.downloadUpdate(info.downloadUrl, info.assetName, launchAfter);
+      set({
+        updateProgress: {
+          downloadedBytes: info.assetSize ?? 0,
+          totalBytes: info.assetSize ?? 0,
+          percent: 100,
+          speedBytesPerSec: 0,
+          status: "completed",
+          filePath: savedPath,
+        },
+      });
+      get().pushToast(
+        "success",
+        launchAfter ? translate("update.toastLaunched") : translate("update.toastDownloaded"),
+        {
+          detail: savedPath,
+          actionLabel: translate("common.openFolder"),
+          durationMs: 6500,
+          onClick: () => {
+            void api.revealInFolder(savedPath);
+          },
+        }
+      );
+    } catch (err) {
+      const msg = String(err);
+      set((s) => ({
+        updateProgress: {
+          downloadedBytes: s.updateProgress?.downloadedBytes ?? 0,
+          totalBytes: s.updateProgress?.totalBytes ?? 0,
+          percent: s.updateProgress?.percent ?? 0,
+          speedBytesPerSec: 0,
+          status: "error",
+          error: msg,
+        },
+      }));
+      get().pushToast("error", translate("update.downloadFailed", { err: msg }));
+    }
+  },
+
+  setUpdateProgress: (ev) => set({ updateProgress: ev }),
 
   getActiveTab: () => {
     const { tabs, activeTabId } = get();

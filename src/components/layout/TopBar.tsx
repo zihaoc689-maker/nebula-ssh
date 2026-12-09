@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowRight,
+  ArrowUpCircle,
   Columns2,
   Command,
   Copy,
@@ -19,6 +20,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { NebulaLogo } from "../common/NebulaLogo";
 import { isTauriRuntime } from "../../lib/tauri";
 import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
@@ -27,6 +29,7 @@ import type { AuthMethod } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
 
 export const TopBar: React.FC = () => {
+  const { t } = useI18n();
   const [quickTarget, setQuickTarget] = useState("");
   const [quickAuthOpen, setQuickAuthOpen] = useState(false);
   const [quickAuthMethod, setQuickAuthMethod] = useState<AuthMethod>("agent");
@@ -45,6 +48,8 @@ export const TopBar: React.FC = () => {
   const openSessionModal = useAppStore((s) => s.openSessionModal);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const updateInfo = useAppStore((s) => s.updateInfo);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const toggleThemeMode = useAppStore((s) => s.toggleThemeMode);
 
@@ -126,7 +131,7 @@ export const TopBar: React.FC = () => {
 
         <button
           type="button"
-          title="切换侧栏 (Ctrl/Cmd+B)"
+          title={t("topbar.toggleSidebar")}
           onClick={toggleSidebar}
           className={`flex h-7 w-7 items-center justify-center rounded-md ${
             sidebarOpen
@@ -139,12 +144,12 @@ export const TopBar: React.FC = () => {
 
         <button
           type="button"
-          title="新建会话 (Ctrl/Cmd+N)"
+          title={t("topbar.newSessionTip")}
           onClick={() => openSessionModal(null)}
           className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-white shadow-sm hover:bg-accent-hover"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>新建会话</span>
+          <span>{t("topbar.newSession")}</span>
         </button>
       </div>
 
@@ -164,12 +169,12 @@ export const TopBar: React.FC = () => {
               type="text"
               value={quickTarget}
               onChange={(e) => setQuickTarget(e.target.value)}
-              placeholder="快速连接: user@host:port"
+              placeholder={t("topbar.quickConnectPlaceholder")}
               className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-text-primary placeholder:font-sans placeholder:text-text-muted focus:outline-none"
             />
             <button
               type="button"
-              title="快速连接认证选项"
+              title={t("topbar.quickAuthTip")}
               onClick={() => setQuickAuthOpen((v) => !v)}
               className={`mr-1 flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] ${
                 quickAuthOpen
@@ -182,16 +187,16 @@ export const TopBar: React.FC = () => {
                 {quickAuthMethod === "agent"
                   ? "Agent"
                   : quickAuthMethod === "password"
-                    ? "密码"
-                    : "公钥"}
+                    ? t("auth.passwordShort")
+                    : t("auth.publicKeyShort")}
               </span>
             </button>
             <button
               type="submit"
-              title="立即连接"
+              title={t("topbar.quickConnectBtn")}
               className="inline-flex h-5 items-center gap-1 rounded-sm bg-panel px-2 text-[11px] font-medium text-text-primary ring-1 ring-border hover:bg-accent hover:text-white hover:ring-accent"
             >
-              <span>连接</span>
+              <span>{t("topbar.quickConnectBtn")}</span>
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
@@ -202,8 +207,7 @@ export const TopBar: React.FC = () => {
           >
             <div className="w-full rounded-lg border border-border bg-panel p-3 shadow-2xl">
               <div className="mb-2 flex items-center justify-between text-xs font-medium text-text-primary">
-                <span>快速连接认证方式</span>
-                <span className="text-[11px] text-text-muted">仅内存使用，不保存明文</span>
+                <span>{t("topbar.quickAuthMethod")}</span>
               </div>
               <div className="flex items-center gap-2">
                 <select
@@ -211,16 +215,16 @@ export const TopBar: React.FC = () => {
                   onChange={(e) => setQuickAuthMethod(e.target.value as AuthMethod)}
                   className="rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary"
                 >
-                  <option value="agent">SSH Agent</option>
-                  <option value="password">密码</option>
-                  <option value="publicKey">默认公钥</option>
+                  <option value="agent">{t("auth.agent")}</option>
+                  <option value="password">{t("auth.password")}</option>
+                  <option value="publicKey">{t("auth.publicKey")}</option>
                 </select>
                 {quickAuthMethod === "password" && (
                   <input
                     type="password"
                     value={quickPassword}
                     onChange={(e) => setQuickPassword(e.target.value)}
-                    placeholder="输入临时密码"
+                    placeholder={t("topbar.quickPasswordPlaceholder")}
                     className="flex-1 rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary placeholder:text-text-muted"
                   />
                 )}
@@ -235,7 +239,7 @@ export const TopBar: React.FC = () => {
         <div className="flex items-center gap-0.5 rounded-md border border-border/80 bg-app/70 p-0.5">
           <button
             type="button"
-            title="垂直分屏 (Ctrl/Cmd+D)"
+            title={t("topbar.splitVertical")}
             onClick={() => void splitActiveTab("vertical")}
             className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -243,7 +247,7 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title="水平分屏 (Ctrl/Cmd+Shift+D)"
+            title={t("topbar.splitHorizontal")}
             onClick={() => void splitActiveTab("horizontal")}
             className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -252,7 +256,7 @@ export const TopBar: React.FC = () => {
           <div className="mx-0.5 h-3.5 w-px bg-border" />
           <button
             type="button"
-            title="历史命令记录"
+            title={t("bottom.history")}
             onClick={() =>
               setBottomPanel(!(bottomPanelOpen && bottomPanelTab === "history"), "history")
             }
@@ -263,20 +267,39 @@ export const TopBar: React.FC = () => {
             }`}
           >
             <History className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">历史命令</span>
+            <span className="hidden lg:inline">{t("bottom.history")}</span>
           </button>
           <button
             type="button"
-            title="命令面板 (Ctrl/Cmd+K)"
+            title={t("topbar.commandPaletteTip")}
             onClick={() => setCommandPaletteOpen(true)}
             className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs text-text-secondary hover:bg-hover hover:text-text-primary"
           >
             <Command className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">命令面板</span>
+            <span className="hidden lg:inline">{t("topbar.commandPalette")}</span>
           </button>
           <button
             type="button"
-            title={`切换到对应${isLightUiTheme(settings.theme) ? "暗色" : "亮色"}主题 (${
+            title={
+              updateInfo?.hasUpdate
+                ? t("topbar.updateAvailableTip", { version: updateInfo.latestVersion })
+                : t("topbar.checkUpdate")
+            }
+            onClick={() => setUpdateModalOpen(true)}
+            className={`relative flex h-6 w-6 items-center justify-center rounded-sm ${
+              updateInfo?.hasUpdate
+                ? "text-accent hover:bg-hover"
+                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+            }`}
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5" />
+            {updateInfo?.hasUpdate && (
+              <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-accent ring-1 ring-app" />
+            )}
+          </button>
+          <button
+            type="button"
+            title={`${t("topbar.toggleTheme")} (${
               getUiTheme(getCounterpartThemeId(settings.theme)).name
             })`}
             onClick={() => void toggleThemeMode()}
@@ -290,7 +313,7 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title="外观与字体设置"
+            title={t("topbar.settings")}
             onClick={() => setSettingsModalOpen(true)}
             className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -298,7 +321,7 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title="切换右侧面板 (SFTP / 端口转发 / 连接信息)"
+            title={t("topbar.toggleRightPanel")}
             onClick={() => setRightPanel(!rightPanelOpen)}
             className={`flex h-6 w-6 items-center justify-center rounded-sm ${
               rightPanelOpen
@@ -314,7 +337,7 @@ export const TopBar: React.FC = () => {
         <div className="ml-2 flex h-full items-center border-l border-border/60">
           <button
             type="button"
-            title="最小化"
+            title={t("topbar.minimize")}
             onClick={handleMinimize}
             className="flex h-full w-10 items-center justify-center text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -322,7 +345,7 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title={isMaximized ? "还原窗口" : "最大化"}
+            title={isMaximized ? t("topbar.restore") : t("topbar.maximize")}
             onClick={handleToggleMaximize}
             className="flex h-full w-10 items-center justify-center text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -334,7 +357,7 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
-            title="关闭窗口"
+            title={t("topbar.closeWindow")}
             onClick={handleClose}
             className="flex h-full w-10 items-center justify-center text-text-secondary hover:bg-error hover:text-white"
           >

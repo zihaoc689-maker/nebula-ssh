@@ -8,95 +8,126 @@ export const NebulaLogo: React.FC<NebulaLogoProps> = ({ className = "h-6 w-6" })
   const uid = useId().replace(/:/g, "");
   return (
     <svg
-      viewBox="0 0 128 128"
+      viewBox="0 0 1024 1024"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={className}
       aria-label="Nebula SSH Logo"
     >
       <defs>
-        <linearGradient id={`${uid}-bg`} x1="14" y1="12" x2="114" y2="118" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#121629" />
-          <stop offset="100%" stopColor="#1f2544" />
+        <linearGradient
+          id={`${uid}-bg`}
+          x1="120"
+          y1="90"
+          x2="900"
+          y2="940"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" style={{ stopColor: "var(--bg-panel)" }} />
+          <stop offset="100%" style={{ stopColor: "var(--bg-app)" }} />
         </linearGradient>
-        <radialGradient id={`${uid}-glow1`} cx="35%" cy="35%" r="58%">
-          <stop offset="0%" stopColor="#7aa2f7" stopOpacity="0.42" />
-          <stop offset="100%" stopColor="#7aa2f7" stopOpacity="0" />
-        </radialGradient>
-        <radialGradient id={`${uid}-glow2`} cx="72%" cy="68%" r="54%">
-          <stop offset="0%" stopColor="#bb9af7" stopOpacity="0.36" />
-          <stop offset="100%" stopColor="#bb9af7" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={`${uid}-orb`} x1="20" y1="42" x2="108" y2="88" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#89c4ff" stopOpacity="0.48" />
-          <stop offset="65%" stopColor="#7aa2f7" stopOpacity="0.28" />
-          <stop offset="100%" stopColor="#bb9af7" stopOpacity="0.1" />
+        <linearGradient
+          id={`${uid}-left`}
+          x1="232"
+          y1="530"
+          x2="406"
+          y2="490"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#2260fc" />
+          <stop offset="68%" stopColor="#1847ee" />
+          <stop offset="100%" stopColor="#132ac6" />
         </linearGradient>
-        <linearGradient id={`${uid}-chev`} x1="36" y1="48" x2="60" y2="86" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#eef7ff" />
-          <stop offset="100%" stopColor="#89b4fc" />
+        <linearGradient
+          id={`${uid}-right`}
+          x1="635"
+          y1="460"
+          x2="770"
+          y2="300"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#2322c8" />
+          <stop offset="48%" stopColor="#4831e4" />
+          <stop offset="100%" stopColor="#8b4afb" />
         </linearGradient>
-        <linearGradient id={`${uid}-bar`} x1="72" y1="84" x2="96" y2="84" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#7dcfff" />
-          <stop offset="100%" stopColor="#bb9af7" />
+        <linearGradient
+          id={`${uid}-diag`}
+          x1="315"
+          y1="285"
+          x2="740"
+          y2="555"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#53bbfd" />
+          <stop offset="35%" stopColor="#4f83ff" />
+          <stop offset="72%" stopColor="#7c52fd" />
+          <stop offset="100%" stopColor="#bd53fd" />
         </linearGradient>
-        <linearGradient id={`${uid}-rim`} x1="64" y1="8" x2="64" y2="120" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#a7c4ff" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#7aa2f7" stopOpacity="0.1" />
+        <linearGradient
+          id={`${uid}-star`}
+          x1="740"
+          y1="205"
+          x2="835"
+          y2="325"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="#4f46ff" />
+          <stop offset="100%" stopColor="#7b48fb" />
         </linearGradient>
       </defs>
 
-      {/* Squircle background */}
-      <rect x="8" y="8" width="112" height="112" rx="28" fill={`url(#${uid}-bg)`} />
-      <rect x="8" y="8" width="112" height="112" rx="28" fill={`url(#${uid}-glow1)`} />
-      <rect x="8" y="8" width="112" height="112" rx="28" fill={`url(#${uid}-glow2)`} />
-
-      {/* Tilted cosmic orbital ring */}
-      <ellipse
-        cx="64"
-        cy="63"
-        rx="44"
-        ry="18"
-        transform="rotate(-25 64 63)"
-        stroke={`url(#${uid}-orb)`}
-        strokeWidth="2.2"
+      {/* Theme-adaptive squircle background & border */}
+      <rect
+        x="64"
+        y="64"
+        width="896"
+        height="896"
+        rx="224"
+        fill={`url(#${uid}-bg)`}
+        stroke="var(--accent)"
+        strokeWidth="30"
       />
 
-      {/* Nebula 4-point star glint + tiny violet companion */}
-      <circle cx="91" cy="38" r="10" fill="#7dcfff" fillOpacity="0.22" />
+      {/* Left vertical ribbon leg */}
       <path
-        d="M91 27C91.8 34.2 93.8 36.2 101 37C93.8 37.8 91.8 39.8 91 47C90.2 39.8 88.2 37.8 81 37C88.2 36.2 90.2 34.2 91 27Z"
-        fill="#f0f8ff"
+        d="M232 366 L404 398 L404 594 C404 612 396 629 382 640 L282 720 C258 738 232 722 232 692 Z"
+        fill={`url(#${uid}-left)`}
       />
-      <circle cx="79" cy="32" r="2.2" fill="#c4a7f7" fillOpacity="0.88" />
 
-      {/* Terminal >_ prompt monogram */}
+      {/* Right vertical ribbon leg */}
       <path
-        d="M36 49L60 67.5L36 86"
-        stroke={`url(#${uid}-chev)`}
-        strokeWidth="11"
+        d="M624 522 L624 388 C624 370 633 353 648 343 L730 292 C752 278 774 294 774 320 L774 520 C774 534 766 546 752 554 Z"
+        fill={`url(#${uid}-right)`}
+      />
+
+      {/* Diagonal folded ribbon band */}
+      <path
+        d="M232 380 C232 352 246 332 269 318 L346 270 C369 255 399 256 421 272 L756 506 C774 519 778 538 764 553 C759 559 752 565 743 571 L666 616 C641 630 611 628 588 611 L260 379 C244 368 232 373 232 390 Z"
+        fill={`url(#${uid}-diag)`}
+      />
+
+      {/* 4-point star sparkle */}
+      <path
+        d="M798 186 Q806 244 860 255 Q806 266 798 324 Q790 266 736 255 Q790 244 798 186 Z"
+        fill={`url(#${uid}-star)`}
+      />
+
+      {/* Terminal prompt >_ (follows theme foreground) */}
+      <path
+        d="M648 666 L708 710 L648 754"
+        stroke="var(--text-primary)"
+        strokeWidth="32"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <line
-        x1="72"
-        y1="85"
-        x2="95"
-        y2="85"
-        stroke={`url(#${uid}-bar)`}
-        strokeWidth="10"
+        x1="742"
+        y1="756"
+        x2="832"
+        y2="756"
+        stroke="var(--text-primary)"
+        strokeWidth="32"
         strokeLinecap="round"
-      />
-
-      {/* Crisp inner glass rim */}
-      <rect
-        x="8.75"
-        y="8.75"
-        width="110.5"
-        height="110.5"
-        rx="27.25"
-        stroke={`url(#${uid}-rim)`}
-        strokeWidth="1.5"
       />
     </svg>
   );

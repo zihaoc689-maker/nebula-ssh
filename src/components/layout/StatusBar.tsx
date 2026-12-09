@@ -1,9 +1,11 @@
 import React from "react";
 import { FolderSync, History, Info, Network, Radio } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import { ConnectionDot } from "../terminal/TerminalPane";
 
 export const StatusBar: React.FC = () => {
+  const { t } = useI18n();
   const activeTab = useAppStore((s) => s.getActiveTab());
   const activePane = useAppStore((s) => s.getActivePane());
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
@@ -38,14 +40,14 @@ export const StatusBar: React.FC = () => {
               />
               <span className="font-medium text-text-primary">
                 {activePane.state === "connected"
-                  ? "已连接"
+                  ? t("conn.connected")
                   : activePane.state === "connecting"
-                    ? "连接中"
+                    ? t("conn.connecting")
                     : activePane.state === "authenticating"
-                      ? "认证中"
+                      ? t("conn.authenticating")
                       : activePane.state === "reconnecting"
-                        ? "重连中"
-                        : "已断开"}
+                        ? t("conn.reconnecting")
+                        : t("conn.disconnected")}
               </span>
             </div>
             <span className="truncate text-text-muted">
@@ -53,12 +55,12 @@ export const StatusBar: React.FC = () => {
             </span>
             {activePane.proxyJumps.length > 0 && (
               <span className="rounded-sm bg-hover px-1.5 py-0.5 text-[10px] text-accent">
-                {activePane.proxyJumps.length} 跳板
+                {activePane.proxyJumps.length} hop
               </span>
             )}
           </>
         ) : (
-          <span className="text-text-muted">就绪 — 无活动连接</span>
+          <span className="text-text-muted">{t("status.noActiveSession")}</span>
         )}
       </div>
 
@@ -76,7 +78,7 @@ export const StatusBar: React.FC = () => {
           }`}
         >
           <History className="h-3 w-3" />
-          <span>命令历史</span>
+          <span>{t("status.historyBtn")}</span>
         </button>
 
         <button
@@ -93,7 +95,11 @@ export const StatusBar: React.FC = () => {
           }`}
         >
           <Radio className="h-3 w-3" />
-          <span>广播{activeTab?.broadcastEnabled ? " (开)" : ""}</span>
+          <span>
+            {activeTab?.broadcastEnabled
+              ? t("status.broadcastActive", { count: activeTab.broadcastPaneIds.length })
+              : t("status.broadcastBtn")}
+          </span>
         </button>
 
         <div className="mx-1 h-3 w-px bg-border" />
@@ -108,7 +114,7 @@ export const StatusBar: React.FC = () => {
           }`}
         >
           <FolderSync className="h-3 w-3" />
-          <span>SFTP</span>
+          <span>{t("status.sftpBtn")}</span>
         </button>
 
         <button
@@ -126,7 +132,10 @@ export const StatusBar: React.FC = () => {
           }`}
         >
           <Network className="h-3 w-3" />
-          <span>转发{activeForwardsCount > 0 ? ` (${activeForwardsCount})` : ""}</span>
+          <span>
+            {t("status.portForwardBtn")}
+            {activeForwardsCount > 0 ? ` (${activeForwardsCount})` : ""}
+          </span>
         </button>
 
         <button
@@ -144,7 +153,7 @@ export const StatusBar: React.FC = () => {
           }`}
         >
           <Info className="h-3 w-3" />
-          <span>信息</span>
+          <span>{t("right.connectionInfo")}</span>
         </button>
       </div>
     </footer>

@@ -1,10 +1,12 @@
 import React, { useRef } from "react";
 import { AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import type { HostKeyPromptEvent } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const HostKeyModal: React.FC = () => {
+  const { t } = useI18n();
   const queue = useAppStore((s) => s.hostKeyQueue);
   const resolveHostKeyPrompt = useAppStore((s) => s.resolveHostKeyPrompt);
   const lastRef = useRef<HostKeyPromptEvent | null>(null);
@@ -31,44 +33,40 @@ export const HostKeyModal: React.FC = () => {
           </div>
           <div className="min-w-0 flex-1 space-y-1">
             <h3 className="text-sm font-semibold text-text-primary">
-              {current.isMismatch
-                ? "警告：远端主机密钥发生变更！"
-                : "首次连接：确认远端主机指纹"}
+              {current.isMismatch ? t("hostKey.mismatchTitle") : t("hostKey.unknownTitle")}
             </h3>
             <p className="text-xs text-text-secondary">
-              {current.isMismatch
-                ? "主机密钥与本地记录不一致，可能存在中间人攻击或服务器重装。连接已自动阻断，请核实指纹后再决定是否继续。"
-                : "无法验证该主机的真实性，请确认以下指纹后再信任并保存。"}
+              {current.isMismatch ? t("hostKey.mismatchDesc") : t("hostKey.unknownDesc")}
             </p>
           </div>
         </div>
 
         <div className="mt-4 space-y-2 rounded-md border border-border bg-app p-3 text-xs">
           <div className="flex justify-between gap-2">
-            <span className="text-text-muted">目标主机</span>
+            <span className="text-text-muted">{t("hostKey.host")}</span>
             <span className="font-mono font-medium text-text-primary">
               {current.host}:{current.port}
             </span>
           </div>
           {current.hopLabel && (
             <div className="flex justify-between gap-2">
-              <span className="text-text-muted">跳板阶段</span>
+              <span className="text-text-muted">{t("hostKey.hop")}</span>
               <span className="font-mono text-accent">{current.hopLabel}</span>
             </div>
           )}
           <div className="flex justify-between gap-2">
-            <span className="text-text-muted">密钥算法</span>
+            <span className="text-text-muted">{t("hostKey.keyType")}</span>
             <span className="font-mono text-text-primary">{current.keyType}</span>
           </div>
           <div className="space-y-1 pt-1">
-            <div className="text-text-muted">当前服务器指纹</div>
+            <div className="text-text-muted">{t("hostKey.newFingerprint")}</div>
             <div className="break-all rounded-sm bg-panel p-2 font-mono text-[11px] text-accent">
               {current.fingerprint}
             </div>
           </div>
           {current.previousFingerprint && (
             <div className="space-y-1">
-              <div className="text-error">历史记录指纹</div>
+              <div className="text-error">{t("hostKey.prevFingerprint")}</div>
               <div className="break-all rounded-sm bg-error/10 p-2 font-mono text-[11px] text-error">
                 {current.previousFingerprint}
               </div>
@@ -82,7 +80,7 @@ export const HostKeyModal: React.FC = () => {
             onClick={() => void resolveHostKeyPrompt(current.requestId, false)}
             className="rounded-md border border-border bg-app px-3.5 py-1.5 text-xs font-medium text-text-primary hover:bg-hover"
           >
-            拒绝并断开
+            {t("hostKey.reject")}
           </button>
           <button
             type="button"
@@ -94,7 +92,7 @@ export const HostKeyModal: React.FC = () => {
             }`}
           >
             <ShieldCheck className="h-3.5 w-3.5" />
-            {current.isMismatch ? "确认风险并更新指纹" : "信任并继续连接"}
+            {current.isMismatch ? t("hostKey.acceptMismatch") : t("hostKey.acceptUnknown")}
           </button>
         </div>
       </div>

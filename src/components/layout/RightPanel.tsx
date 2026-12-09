@@ -1,18 +1,21 @@
 import React, { useState } from "react";
 import { FolderSync, Info, Network, X } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
+import type { I18nKey } from "../../lib/i18n";
 import { useAppStore } from "../../store/useAppStore";
 import type { RightPanelTab } from "../../types";
 import { SftpPanel } from "../panels/SftpPanel";
 import { PortForwardPanel } from "../panels/PortForwardPanel";
 import { ConnectionInfoPanel } from "../panels/ConnectionInfoPanel";
 
-const TABS: { id: RightPanelTab; label: string; icon: React.ReactNode }[] = [
-  { id: "sftp", label: "SFTP", icon: <FolderSync className="h-3.5 w-3.5" /> },
-  { id: "portForward", label: "端口转发", icon: <Network className="h-3.5 w-3.5" /> },
-  { id: "connectionInfo", label: "连接信息", icon: <Info className="h-3.5 w-3.5" /> },
+const TABS: { id: RightPanelTab; labelKey: I18nKey; icon: React.ReactNode }[] = [
+  { id: "sftp", labelKey: "right.sftp", icon: <FolderSync className="h-3.5 w-3.5" /> },
+  { id: "portForward", labelKey: "right.portForward", icon: <Network className="h-3.5 w-3.5" /> },
+  { id: "connectionInfo", labelKey: "right.connectionInfo", icon: <Info className="h-3.5 w-3.5" /> },
 ];
 
 export const RightPanel: React.FC = () => {
+  const { t } = useI18n();
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
   const rightPanelTab = useAppStore((s) => s.rightPanelTab);
@@ -68,21 +71,21 @@ export const RightPanel: React.FC = () => {
       >
         <div className="flex h-9 shrink-0 items-center justify-between border-b border-border bg-sidebar px-1.5">
           <div className="flex items-center gap-0.5">
-            {TABS.map((t) => {
-              const active = rightPanelTab === t.id;
+            {TABS.map((tabItem) => {
+              const active = rightPanelTab === tabItem.id;
               return (
                 <button
-                  key={t.id}
+                  key={tabItem.id}
                   type="button"
-                  onClick={() => setRightPanel(true, t.id)}
+                  onClick={() => setRightPanel(true, tabItem.id)}
                   className={`relative flex items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium ${
                     active
                       ? "bg-panel text-text-primary"
                       : "text-text-secondary hover:bg-hover hover:text-text-primary"
                   }`}
                 >
-                  {t.icon}
-                  <span>{t.label}</span>
+                  {tabItem.icon}
+                  <span>{t(tabItem.labelKey)}</span>
                   {active && (
                     <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-accent" />
                   )}
@@ -92,7 +95,7 @@ export const RightPanel: React.FC = () => {
           </div>
           <button
             type="button"
-            title="关闭右侧面板"
+            title={t("right.collapse")}
             onClick={() => setRightPanel(false)}
             className="rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
           >
