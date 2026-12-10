@@ -37,6 +37,7 @@ export const SessionTree: React.FC = () => {
   const openSessionModal = useAppStore((s) => s.openSessionModal);
   const setSshConfigImportOpen = useAppStore((s) => s.setSshConfigImportOpen);
   const setSessionsAndGroups = useAppStore((s) => s.setSessionsAndGroups);
+  const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [filter, setFilter] = useState("");
@@ -298,7 +299,15 @@ export const SessionTree: React.FC = () => {
               title={t("sidebar.deleteGroup")}
               onClick={(e) => {
                 e.stopPropagation();
-                void deleteGroup(group.id);
+                openConfirmDialog({
+                  title: t("sidebar.deleteGroup"),
+                  message: t("sidebar.deleteGroupConfirm", { name: group.name }),
+                  confirmLabel: t("common.delete"),
+                  tone: "danger",
+                  onConfirm: async () => {
+                    await deleteGroup(group.id);
+                  },
+                });
               }}
               className="rounded-sm p-0.5 text-text-muted hover:bg-panel hover:text-error"
             >
@@ -385,7 +394,21 @@ export const SessionTree: React.FC = () => {
             title={t("sidebar.deleteSession")}
             onClick={(e) => {
               e.stopPropagation();
-              void deleteSession(session.id);
+              openConfirmDialog({
+                title: t("sidebar.deleteSession"),
+                message: t("sidebar.deleteSessionConfirm", { name: session.name }),
+                detail: `${session.username}@${session.host}:${session.port}`,
+                confirmLabel: t("common.delete"),
+                tone: "danger",
+                onConfirm: async () => {
+                  try {
+                    await deleteSession(session.id);
+                    pushToast("success", t("sidebar.sessionDeleted"));
+                  } catch (err) {
+                    pushToast("error", String(err));
+                  }
+                },
+              });
             }}
             className="rounded-sm p-1 text-text-muted hover:bg-panel hover:text-error"
           >

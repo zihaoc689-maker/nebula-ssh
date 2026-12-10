@@ -1,0 +1,526 @@
+import React, { useRef, useState } from "react";
+import {
+  CheckCircle2,
+  Database,
+  FolderOpen,
+  Link,
+  Loader2,
+  PlugZap,
+  X,
+  XCircle,
+} from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
+import { DB_ENGINES, getDbEngineMeta, parseDbConnectionUri } from "../../lib/dbEngines";
+import { api } from "../../lib/tauri";
+import { useAppStore } from "../../store/useAppStore";
+import type { DbConnection, DbEngine, DbSecretInput } from "../../types";
+import { AnimatedModal } from "./AnimatedModal";
+
+export const DatabaseModal: React.FC = () => {
+  const { t } = useI18n();
+  const open = useAppStore((s) => s.dbModalOpen);
+  const editing = useAppStore((s) => s.editingDbConnection);
+  const saveDbConnection = useAppStore((s) => s.saveDbConnection);
+  const closeDbModal = useAppStore((s) => s.closeDbModal);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const lastEditingRef = useRef<DbConnection | null>(editing);
+  if (open) {
+    lastEditingRef.current = editing;
+  }
+  const activeEditing = open ? editing : lastEditingRef.current;
+
+  return (
+    <AnimatedModal open={open} onBackdropClick={closeDbModal}>
+      <DatabaseModalInner
+        key={activeEditing?.id ?? "new-db"}
+        editing={activeEditing}
+        onSave={async (conn, secrets) => {
+          await saveDbConnection(conn, secrets);
+          pushToast("success", t("db.saved"));
+          closeDbModal();
+        }}
+        onClose={closeDbModal}
+      />
+    </AnimatedModal>
+  );
+};
+
+const DatabaseModalInner: React.FC<{
+  editing: DbConnection | null;
+  onSave: (conn: DbConnection, secrets: DbSecretInput) => Promise<void>;
+  onClose: () => void;
+}> = ({ editing, onSave, onClose }) => {
+  const { t } = useI18n();
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const initialEngine: DbEngine = editing?.engine ?? "mysql";
+  const initialMeta = getDbEngineMeta(initialEngine);
+
+  const [engine, setEngine] = useState<DbEngine>(initialEngine);
+  const [name, setName] = useState(editing?.name ?? "");
+  const [host, setHost] = useState(editing?.host ?? "127.0.0.1");
+  const [port, setPort] = useState(String(editing?.port ?? initialMeta.defaultPort));
+  const [username, setUsername] = useState(editing?.username ?? initialMeta.defaultUser);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const [database, setDatabase] = useState(editing?.database ?? initialMeta.defaultDb);
+  const [filePath, setFilePath] = useState(editing?.filePath ?? "");
+  const [useTls, setUseTls] = useState(editing?.useTls ?? false);
+  const [redisDb, setRedisDb] = useState(String(editing?.redisDb ?? 0));
+  const [authSource, setAuthSource] = useState(editing?.authSource ?? "");
+  const [notes, setNotes] = useState(editing?.notes ?? "");
+  const [uriInput, setUriInput] = useState("");
+
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const handleEngineSwitch = (next: DbEngine) => {
+    const prevMeta = getDbEngineMeta(engine);
+    const nextMeta = getDbEngineMeta(next);
+    setEngine(next);
+    setTestResult(null);
+    if (!editing || Number(port) === prevMeta.defaultPort) {
+      setPort(String(nextMeta.defaultPort));
+    }
+    if (!editing && (username === prevMeta.defaultUser || !username)) {
+      setUsername(nextMeta.defaultUser);
+    }
+    if (!editing && (database === prevMeta.defaultDb || !database)) {
+      setDatabase(nextMeta.defaultDb);
+    }
+  };
+
+  const handleParseUri = () => {
+    const parsed = parseDbConnectionUri(uriInput);
+    if (!parsed) {
+      pushToast("warning", t("db.uriInvalid"));
+      return;
+    }
+    if (parsed.engine) setEngine(parsed.engine);
+    if (parsed.host) setHost(parsed.host);
+    if (parsed.port !== undefined) setPort(String(parsed.port));
+    if (parsed.username !== undefined) setUsername(parsed.username);
+    if (parsed.password !== undefined) {
+      setPasswordInput(parsed.password);
+      setClearPassword(false);
+    }
+    if (parsed.database !== undefined) setDatabase(parsed.database);
+    if (parsed.filePath !== undefined) setFilePath(parsed.filePath);
+    if (parsed.useTls !== undefined) setUseTls(parsed.useTls);
+    if (parsed.redisDb !== undefined) setRedisDb(String(parsed.redisDb));
+    pushToast("success", t("db.uriParsed"));
+  };
+
+  const buildPayload = (): { conn: DbConnection; secrets: DbSecretInput } => {
+    const meta = getDbEngineMeta(engine);
+    const fallbackName =
+      engine === "sqlite"
+        ? filePath.split(/[\\/]/).pop() || "SQLite DB"
+        : `${meta.name} (${host.trim() || "127.0.0.1"}:${Number(port) || meta.defaultPort})`;
+
+    const conn: DbConnection = {
+      id: editing?.id ?? "",
+      name: name.trim() || fallbackName,
+      engine,
+      host: host.trim() || "127.0.0.1",
+      port: engine === "sqlite" ? 0 : Number(port) || meta.defaultPort,
+      username: username.trim(),
+      hasPassword: editing?.hasPassword ?? false,
+      database: database.trim(),
+      filePath: engine === "sqlite" ? filePath.trim() || null : null,
+      useTls,
+      redisDb: Math.max(0, Number(redisDb) || 0),
+      authSource: engine === "mongodb" ? authSource.trim() || null : null,
+      notes: notes.trim() || null,
+      sortOrder: editing?.sortOrder ?? 0,
+      createdAt: editing?.createdAt ?? "",
+      updatedAt: "",
+    };
+    const secrets: DbSecretInput = {
+      password: passwordInput || undefined,
+      clearPassword,
+    };
+    return { conn, secrets };
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const { conn, secrets } = buildPayload();
+      const res = await api.testDbConnection(conn, secrets);
+      setTestResult({ ok: res.ok, message: res.message });
+    } catch (err) {
+      setTestResult({ ok: false, message: String(err) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (engine === "sqlite" && !filePath.trim()) return;
+    if (engine !== "sqlite" && !host.trim()) return;
+    setSaving(true);
+    try {
+      const { conn, secrets } = buildPayload();
+      await onSave(conn, secrets);
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const sqlEngines = DB_ENGINES.filter((e) => e.category === "sql");
+  const nosqlEngines = DB_ENGINES.filter((e) => e.category === "nosql");
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border bg-panel shadow-2xl"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <div className="flex items-center gap-2">
+          <Database className="h-4 w-4 text-accent" />
+          <h3 className="text-sm font-semibold text-text-primary">
+            {editing ? t("db.editConnection") : t("db.newConnection")}
+          </h3>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div
+        style={{ scrollbarGutter: "stable" }}
+        className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-xs"
+      >
+        {/* Engine Selector */}
+        <div className="space-y-2">
+          <div className="font-medium text-text-primary">{t("db.engine")}</div>
+          <div className="space-y-2 rounded-md border border-border bg-app p-2.5">
+            <div>
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                {t("db.categorySql")}
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {sqlEngines.map((item) => {
+                  const active = engine === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleEngineSwitch(item.id)}
+                      className={`flex items-center justify-center gap-1.5 rounded-sm border px-2 py-1.5 font-medium ${
+                        active
+                          ? "border-accent bg-accent/15 text-text-primary ring-1 ring-accent"
+                          : "border-border bg-panel text-text-secondary hover:bg-hover hover:text-text-primary"
+                      }`}
+                    >
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: item.badgeColor }}
+                      />
+                      <span className="truncate">{item.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="border-t border-border/70 pt-2">
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                {t("db.categoryNosql")}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {nosqlEngines.map((item) => {
+                  const active = engine === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleEngineSwitch(item.id)}
+                      className={`flex items-center justify-center gap-1.5 rounded-sm border px-2 py-1.5 font-medium ${
+                        active
+                          ? "border-accent bg-accent/15 text-text-primary ring-1 ring-accent"
+                          : "border-border bg-panel text-text-secondary hover:bg-hover hover:text-text-primary"
+                      }`}
+                    >
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: item.badgeColor }}
+                      />
+                      <span className="truncate">{item.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* URI Quick Parse */}
+        <div className="space-y-1">
+          <span className="text-text-secondary">{t("db.uriQuickFill")}</span>
+          <div className="flex items-center gap-1.5">
+            <div className="flex flex-1 items-center rounded-sm border border-border bg-app px-2">
+              <Link className="mr-1.5 h-3.5 w-3.5 shrink-0 text-text-muted" />
+              <input
+                type="text"
+                value={uriInput}
+                onChange={(e) => setUriInput(e.target.value)}
+                placeholder={t("db.uriPlaceholder")}
+                className="h-7 w-full bg-transparent font-mono text-xs text-text-primary placeholder:font-sans placeholder:text-text-muted focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleParseUri}
+              disabled={!uriInput.trim()}
+              className="h-7 rounded-sm border border-border bg-app px-2.5 font-medium text-text-primary hover:bg-hover disabled:opacity-40"
+            >
+              {t("db.uriParseBtn")}
+            </button>
+          </div>
+        </div>
+
+        {/* Name */}
+        <label className="block space-y-1">
+          <span className="text-text-secondary">{t("db.name")}</span>
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={t("db.namePlaceholder")}
+            className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+          />
+        </label>
+
+        {/* SQLite File Picker vs Network DB fields */}
+        {engine === "sqlite" ? (
+          <label className="block space-y-1">
+            <span className="text-text-secondary">{t("db.filePath")} *</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                required
+                type="text"
+                value={filePath}
+                onChange={(e) => setFilePath(e.target.value)}
+                placeholder={t("db.filePathPlaceholder")}
+                className="flex-1 rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const picked = await api.pickFile(t("db.filePath"));
+                  if (picked) setFilePath(picked);
+                }}
+                className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-secondary hover:bg-hover hover:text-text-primary"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t("common.browse")}
+              </button>
+            </div>
+          </label>
+        ) : (
+          <>
+            <div className="grid grid-cols-4 gap-3">
+              <label className="col-span-3 space-y-1">
+                <span className="text-text-secondary">{t("db.host")} *</span>
+                <input
+                  required
+                  type="text"
+                  value={host}
+                  onChange={(e) => setHost(e.target.value)}
+                  placeholder="127.0.0.1"
+                  className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-text-secondary">{t("db.port")}</span>
+                <input
+                  type="number"
+                  value={port}
+                  onChange={(e) => setPort(e.target.value)}
+                  className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-text-secondary">{t("db.username")}</span>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                />
+              </label>
+              <div className="space-y-1">
+                <span className="text-text-secondary">{t("db.password")}</span>
+                <input
+                  type="password"
+                  value={passwordInput}
+                  onChange={(e) => {
+                    setPasswordInput(e.target.value);
+                    setClearPassword(false);
+                  }}
+                  placeholder={
+                    editing?.hasPassword
+                      ? t("db.passwordSavedHint")
+                      : t("db.passwordPlaceholder")
+                  }
+                  className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                />
+                {editing?.hasPassword && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-text-muted">
+                    <input
+                      type="checkbox"
+                      checked={clearPassword}
+                      onChange={(e) => setClearPassword(e.target.checked)}
+                    />
+                    {t("db.clearPassword")}
+                  </label>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              {engine === "redis" ? (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("db.redisDb")}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={15}
+                    value={redisDb}
+                    onChange={(e) => setRedisDb(e.target.value)}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                  />
+                </label>
+              ) : engine !== "elasticsearch" ? (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("db.database")}</span>
+                  <input
+                    type="text"
+                    value={database}
+                    onChange={(e) => setDatabase(e.target.value)}
+                    placeholder={t("db.databasePlaceholder")}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                  />
+                </label>
+              ) : (
+                <div />
+              )}
+
+              {engine === "mongodb" ? (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("db.authSource")}</span>
+                  <input
+                    type="text"
+                    value={authSource}
+                    onChange={(e) => setAuthSource(e.target.value)}
+                    placeholder="admin"
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
+                  />
+                </label>
+              ) : (
+                <label className="flex cursor-pointer items-center gap-2 pt-5">
+                  <input
+                    type="checkbox"
+                    checked={useTls}
+                    onChange={(e) => setUseTls(e.target.checked)}
+                    className="h-4 w-4 accent-accent"
+                  />
+                  <span className="text-text-primary">{t("db.useTls")}</span>
+                </label>
+              )}
+            </div>
+
+            {engine === "mongodb" && (
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={useTls}
+                  onChange={(e) => setUseTls(e.target.checked)}
+                  className="h-4 w-4 accent-accent"
+                />
+                <span className="text-text-primary">{t("db.useTls")}</span>
+              </label>
+            )}
+          </>
+        )}
+
+        <label className="block space-y-1">
+          <span className="text-text-secondary">{t("db.notes")}</span>
+          <textarea
+            rows={2}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+          />
+        </label>
+      </div>
+
+      {/* Test result banner */}
+      {testResult && (
+        <div
+          className={`flex items-center gap-2 border-t border-border px-4 py-2 text-xs ${
+            testResult.ok ? "bg-success/10 text-success" : "bg-error/10 text-error"
+          }`}
+        >
+          {testResult.ok ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <XCircle className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span className="min-w-0 flex-1 break-all">{testResult.message}</span>
+        </div>
+      )}
+
+      {/* Footer */}
+      <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs">
+        <button
+          type="button"
+          disabled={testing || saving}
+          onClick={() => void handleTest()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-app px-3 py-1.5 font-medium text-text-primary hover:bg-hover disabled:opacity-50"
+        >
+          {testing ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+          ) : (
+            <PlugZap className="h-3.5 w-3.5 text-accent" />
+          )}
+          <span>{testing ? t("db.testing") : t("db.testBtn")}</span>
+        </button>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border border-border bg-app px-3 py-1.5 font-medium text-text-secondary hover:bg-hover hover:text-text-primary"
+          >
+            {t("common.cancel")}
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded-md bg-accent px-4 py-1.5 font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+          >
+            {saving ? t("editor.saving") : t("common.save")}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+};

@@ -61,6 +61,7 @@ export const SftpPanel: React.FC = () => {
   const setSftpFollowTerminal = useAppStore((s) => s.setSftpFollowTerminal);
   const setRemoteEditor = useAppStore((s) => s.setRemoteEditor);
   const setChmodModal = useAppStore((s) => s.setChmodModal);
+  const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
   const pushToast = useAppStore((s) => s.pushToast);
   const refreshTransfers = useAppStore((s) => s.refreshTransfers);
 
@@ -236,15 +237,24 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
-  const handleDeleteRemote = async (entry: SftpEntry) => {
+  const handleDeleteRemote = (entry: SftpEntry) => {
     if (!connId) return;
-    try {
-      await api.sftpDeleteRemote(connId, entry.path, entry.isDir);
-      await loadRemote(remotePath);
-      pushToast("success", t("sftp.deleted", { name: entry.name }));
-    } catch (err) {
-      pushToast("error", t("sftp.opFailed", { err: String(err) }));
-    }
+    openConfirmDialog({
+      title: t("sftp.deleteTitle"),
+      message: t("sftp.deleteConfirm", { name: entry.name }),
+      detail: entry.path,
+      confirmLabel: t("common.delete"),
+      tone: "danger",
+      onConfirm: async () => {
+        try {
+          await api.sftpDeleteRemote(connId, entry.path, entry.isDir);
+          await loadRemote(remotePath);
+          pushToast("success", t("sftp.deleted", { name: entry.name }));
+        } catch (err) {
+          pushToast("error", t("sftp.opFailed", { err: String(err) }));
+        }
+      },
+    });
   };
 
   const handleCommitRenameRemote = async (entry: SftpEntry) => {
@@ -273,13 +283,23 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
-  const handleDeleteLocal = async (entry: SftpEntry) => {
-    try {
-      await api.sftpDeleteLocal(entry.path, entry.isDir);
-      await loadLocal(localPath);
-    } catch (err) {
-      pushToast("error", t("sftp.opFailed", { err: String(err) }));
-    }
+  const handleDeleteLocal = (entry: SftpEntry) => {
+    openConfirmDialog({
+      title: t("sftp.deleteTitle"),
+      message: t("sftp.deleteConfirm", { name: entry.name }),
+      detail: entry.path,
+      confirmLabel: t("common.delete"),
+      tone: "danger",
+      onConfirm: async () => {
+        try {
+          await api.sftpDeleteLocal(entry.path, entry.isDir);
+          await loadLocal(localPath);
+          pushToast("success", t("sftp.deleted", { name: entry.name }));
+        } catch (err) {
+          pushToast("error", t("sftp.opFailed", { err: String(err) }));
+        }
+      },
+    });
   };
 
   return (

@@ -27,6 +27,10 @@ impl KeychainStore {
         format!("session:{}:hop:{}:passphrase", session_id, hop_id)
     }
 
+    pub fn db_password_key(db_id: &str) -> String {
+        format!("db:{}:password", db_id)
+    }
+
     pub fn set_secret(account: &str, secret: &str) -> AppResult<()> {
         let entry = Self::entry(account)?;
         entry
@@ -58,5 +62,9 @@ impl KeychainStore {
             let _ = Self::delete_secret(&Self::hop_password_key(session_id, hop_id));
             let _ = Self::delete_secret(&Self::hop_passphrase_key(session_id, hop_id));
         }
+    }
+
+    pub fn delete_db_secrets(db_id: &str) {
+        let _ = Self::delete_secret(&Self::db_password_key(db_id));
     }
 }

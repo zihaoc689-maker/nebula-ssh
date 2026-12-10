@@ -21,6 +21,9 @@ pub enum AppError {
     #[error("SFTP error: {0}")]
     Sftp(String),
 
+    #[error("Database error: {0}")]
+    Db(String),
+
     #[error("Not found: {0}")]
     NotFound(String),
 

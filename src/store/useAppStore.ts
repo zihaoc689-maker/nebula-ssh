@@ -9,9 +9,17 @@ import type {
   AuthMethod,
   BottomPanelTab,
   ChmodModalState,
+  ConfirmDialogState,
   ConnectionStateEvent,
+  DatabaseTabModel,
+  DbConnection,
+  DbQueryHistoryItem,
+  DbRightPanelTab,
+  DbSecretInput,
+  DbWorkspaceContext,
   HistoryEntry,
   HostKeyPromptEvent,
+  PendingDbQuery,
   PortForwardState,
   RemoteEditorState,
   RightPanelTab,
@@ -48,9 +56,39 @@ const DEFAULT_SETTINGS: AppSettings = {
   animationsEnabled: true,
   animationSpeed: 1.0,
   unifiedTerminalStyle: false,
+  dbZoom: 1.0,
   defaultReconnectAttempts: 3,
   defaultReconnectIntervalMs: 2000,
 };
+
+const DB_HISTORY_STORAGE_KEY = "nebula-ssh:db-query-history";
+
+function clampDbZoom(v: number | undefined): number {
+  if (typeof v !== "number" || !Number.isFinite(v)) return 1.0;
+  return Math.round(Math.min(1.8, Math.max(0.7, v)) * 100) / 100;
+}
+
+function loadDbQueryHistory(): DbQueryHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(DB_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as DbQueryHistoryItem[]).slice(0, 200) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDbQueryHistory(items: DbQueryHistoryItem[]) {
+  try {
+    localStorage.setItem(DB_HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, 200)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+let dbZoomPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDbQuerySeq = 0;
 
 function uid(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -72,6 +110,7 @@ interface AppStoreState {
   // Persistent data
   groups: SessionGroup[];
   sessions: Session[];
+  dbConnections: DbConnection[];
   snippets: Snippet[];
   history: HistoryEntry[];
   settings: AppSettings;
@@ -88,19 +127,29 @@ interface AppStoreState {
 
   // Layout panels & resizable dimensions
   sidebarOpen: boolean;
+  sidebarMode: "ssh" | "database";
   sidebarWidth: number;
   rightPanelOpen: boolean;
   rightPanelWidth: number;
   rightPanelTab: RightPanelTab;
+  dbRightPanelTab: DbRightPanelTab;
   bottomPanelOpen: boolean;
   bottomPanelHeight: number;
   bottomPanelTab: BottomPanelTab;
   sftpFollowTerminal: boolean;
 
+  // Database studio runtime context & history
+  dbWorkspaceCtxByTab: Record<string, DbWorkspaceContext>;
+  dbQueryHistory: DbQueryHistoryItem[];
+  pendingDbQuery: PendingDbQuery | null;
+
   // Modals
+  newConnectionModalOpen: boolean;
   sessionModalOpen: boolean;
   editingSession: Session | null;
   defaultGroupIdForNewSession: string | null;
+  dbModalOpen: boolean;
+  editingDbConnection: DbConnection | null;
   snippetModalOpen: boolean;
   editingSnippet: Snippet | null;
   snippetParamModal: Snippet | null;
@@ -110,6 +159,7 @@ interface AppStoreState {
   sshConfigImportOpen: boolean;
   remoteEditor: RemoteEditorState | null;
   chmodModal: ChmodModalState | null;
+  confirmDialog: ConfirmDialogState | null;
 
   // Software updates
   appVersion: string;
@@ -136,6 +186,15 @@ interface AppStoreState {
   reorderTree: (groups: SessionGroup[], sessions: Session[]) => Promise<void>;
   setSessionsAndGroups: (groups: SessionGroup[], sessions: Session[]) => void;
 
+  // Database Connections CRUD & Tabs
+  saveDbConnection: (conn: DbConnection, secrets?: DbSecretInput) => Promise<DbConnection>;
+  deleteDbConnection: (id: string) => Promise<void>;
+  openDbInTab: (conn: DbConnection) => Promise<void>;
+  reconnectDbTab: (tabId: string) => Promise<void>;
+  setSidebarMode: (mode: "ssh" | "database") => void;
+  openDbModal: (conn?: DbConnection | null) => void;
+  closeDbModal: () => void;
+
   // Snippets & History
   saveSnippet: (snippet: Snippet) => Promise<void>;
   deleteSnippet: (snippetId: string) => Promise<void>;
@@ -150,7 +209,17 @@ interface AppStoreState {
 
   // Settings
   updateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  setDbZoomLive: (zoom: number) => void;
   toggleThemeMode: () => Promise<void>;
+
+  // Database right-panel & studio helpers
+  setDbRightPanel: (open: boolean, tab?: DbRightPanelTab) => void;
+  setDbWorkspaceCtx: (tabId: string, ctx: DbWorkspaceContext) => void;
+  addDbQueryHistory: (item: Omit<DbQueryHistoryItem, "id" | "executedAt">) => void;
+  deleteDbQueryHistory: (id: string) => void;
+  clearDbQueryHistory: (dbId?: string | null) => void;
+  dispatchDbQueryToTab: (tabId: string, query: string, run?: boolean) => void;
+  clearPendingDbQuery: (seq?: number) => void;
 
   // Connections & Tabs/Splits
   openSessionInTab: (session: Session) => Promise<void>;
@@ -220,6 +289,7 @@ interface AppStoreState {
   setSftpFollowTerminal: (follow: boolean) => void;
 
   // Modal controls
+  setNewConnectionModalOpen: (open: boolean) => void;
   openSessionModal: (session?: Session | null, defaultGroupId?: string | null) => void;
   closeSessionModal: () => void;
   openSnippetModal: (snippet?: Snippet | null) => void;
@@ -231,6 +301,8 @@ interface AppStoreState {
   setSshConfigImportOpen: (open: boolean) => void;
   setRemoteEditor: (state: RemoteEditorState | null) => void;
   setChmodModal: (state: ChmodModalState | null) => void;
+  openConfirmDialog: (dialog: ConfirmDialogState) => void;
+  closeConfirmDialog: () => void;
 
   // Software update actions
   checkForUpdates: (silent?: boolean) => Promise<void>;
@@ -277,6 +349,7 @@ function applyThemeToDom(settings: AppSettings) {
 export const useAppStore = create<AppStoreState>((set, get) => ({
   groups: [],
   sessions: [],
+  dbConnections: [],
   snippets: [],
   history: [],
   settings: DEFAULT_SETTINGS,
@@ -290,18 +363,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   toasts: [],
 
   sidebarOpen: true,
+  sidebarMode: "ssh",
   sidebarWidth: 260,
   rightPanelOpen: false,
-  rightPanelWidth: 320,
+  rightPanelWidth: 360,
   rightPanelTab: "sftp",
+  dbRightPanelTab: "dbSchema",
   bottomPanelOpen: false,
   bottomPanelHeight: 220,
-  bottomPanelTab: "history",
+  bottomPanelTab: "broadcast",
   sftpFollowTerminal: false,
 
+  dbWorkspaceCtxByTab: {},
+  dbQueryHistory: loadDbQueryHistory(),
+  pendingDbQuery: null,
+
+  newConnectionModalOpen: false,
   sessionModalOpen: false,
   editingSession: null,
   defaultGroupIdForNewSession: null,
+  dbModalOpen: false,
+  editingDbConnection: null,
   snippetModalOpen: false,
   editingSnippet: null,
   snippetParamModal: null,
@@ -311,8 +393,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   sshConfigImportOpen: false,
   remoteEditor: null,
   chmodModal: null,
+  confirmDialog: null,
 
-  appVersion: "0.1.2",
+  appVersion: "0.2.0",
   checkingUpdate: false,
   updateInfo: null,
   updateError: null,
@@ -324,13 +407,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const [sg, snippets, settings, history, transfers, appVersion] = await Promise.all([
+      const [sg, dbConnections, snippets, settings, history, transfers, appVersion] = await Promise.all([
         api.listSessionsAndGroups(),
+        api.listDbConnections().catch(() => [] as DbConnection[]),
         api.listSnippets(),
         api.getSettings(),
         api.searchHistory(null, "", 200),
         api.sftpListTransfers(),
-        api.getAppVersion().catch(() => "0.1.0"),
+        api.getAppVersion().catch(() => "0.2.0"),
       ]);
       const mergedSettings: AppSettings = {
         ...DEFAULT_SETTINGS,
@@ -339,11 +423,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         terminalScheme: normalizeThemeId(settings.terminalScheme),
         language: normalizeLanguage(settings.language),
         autoCheckUpdates: settings.autoCheckUpdates ?? true,
+        dbZoom: clampDbZoom(settings.dbZoom),
       };
       applyThemeToDom(mergedSettings);
       set({
         groups: sg.groups,
         sessions: sg.sessions,
+        dbConnections,
         snippets,
         settings: mergedSettings,
         history,
@@ -455,6 +541,135 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setSessionsAndGroups: (groups, sessions) => set({ groups, sessions }),
 
+  saveDbConnection: async (conn, secrets) => {
+    const saved = await api.saveDbConnection(conn, secrets);
+    set((s) => {
+      const exists = s.dbConnections.some((x) => x.id === saved.id);
+      return {
+        dbConnections: exists
+          ? s.dbConnections.map((x) => (x.id === saved.id ? saved : x))
+          : [...s.dbConnections, saved],
+      };
+    });
+    return saved;
+  },
+
+  deleteDbConnection: async (id) => {
+    await api.deleteDbConnection(id);
+    set((s) => ({ dbConnections: s.dbConnections.filter((x) => x.id !== id) }));
+  },
+
+  openDbInTab: async (conn) => {
+    const tabId = uid();
+    const runtimeId = uid();
+    const dbTab: DatabaseTabModel = {
+      runtimeId,
+      dbId: conn.id,
+      name: conn.name,
+      engine: conn.engine,
+      host: conn.host,
+      port: conn.port,
+      database: conn.database,
+      filePath: conn.filePath ?? null,
+      state: "connecting",
+      namespaces: [],
+    };
+    const tab: WorkspaceTab = {
+      id: tabId,
+      kind: "database",
+      title: conn.name,
+      panes: [],
+      splitDirection: "vertical",
+      activePaneId: "",
+      broadcastEnabled: false,
+      broadcastPaneIds: [],
+      colRatio: 50,
+      rowRatio: 50,
+      dbTab,
+    };
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tabId,
+    }));
+
+    try {
+      const res = await api.connectDb(runtimeId, conn.id);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "connected",
+                  serverVersion: res.serverVersion ?? null,
+                  namespaces: res.namespaces,
+                  errorMessage: null,
+                },
+              }
+            : t
+        ),
+      }));
+    } catch (err) {
+      const msg = String(err);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            : t
+        ),
+      }));
+      get().pushToast("error", translate("db.connectFailed", { err: msg }));
+    }
+  },
+
+  reconnectDbTab: async (tabId) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab?.dbTab) return;
+    const { runtimeId, dbId } = tab.dbTab;
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId && t.dbTab
+          ? { ...t, dbTab: { ...t.dbTab, state: "connecting", errorMessage: null } }
+          : t
+      ),
+    }));
+    await api.disconnectDb(runtimeId).catch(() => {});
+    try {
+      const res = await api.connectDb(runtimeId, dbId);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "connected",
+                  serverVersion: res.serverVersion ?? null,
+                  namespaces: res.namespaces,
+                  errorMessage: null,
+                },
+              }
+            : t
+        ),
+      }));
+    } catch (err) {
+      const msg = String(err);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            : t
+        ),
+      }));
+      get().pushToast("error", translate("db.connectFailed", { err: msg }));
+    }
+  },
+
+  setSidebarMode: (mode) => set({ sidebarMode: mode }),
+  openDbModal: (conn = null) => set({ dbModalOpen: true, editingDbConnection: conn }),
+  closeDbModal: () => set({ dbModalOpen: false, editingDbConnection: null }),
+
   saveSnippet: async (snippet) => {
     const saved = await api.saveSnippet(snippet);
     set((s) => {
@@ -509,6 +724,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       terminalScheme: normalizeThemeId(partial.terminalScheme ?? get().settings.terminalScheme),
       language: normalizeLanguage(partial.language ?? get().settings.language),
       autoCheckUpdates: partial.autoCheckUpdates ?? get().settings.autoCheckUpdates,
+      dbZoom: clampDbZoom(partial.dbZoom ?? get().settings.dbZoom),
     };
     applyThemeToDom(merged);
     set({ settings: merged });
@@ -516,6 +732,78 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await api.saveSettings(merged);
     }
   },
+
+  setDbZoomLive: (zoom) => {
+    const nextZoom = clampDbZoom(zoom);
+    const current = get().settings;
+    if (Math.abs(current.dbZoom - nextZoom) < 0.001) return;
+    const merged: AppSettings = { ...current, dbZoom: nextZoom };
+    set({ settings: merged });
+    if (isTauriRuntime()) {
+      if (dbZoomPersistTimer) clearTimeout(dbZoomPersistTimer);
+      dbZoomPersistTimer = setTimeout(() => {
+        dbZoomPersistTimer = null;
+        void api.saveSettings(get().settings).catch(() => {});
+      }, 320);
+    }
+  },
+
+  setDbRightPanel: (open, tab) =>
+    set((s) => ({
+      rightPanelOpen: open,
+      dbRightPanelTab: tab ?? s.dbRightPanelTab,
+    })),
+
+  setDbWorkspaceCtx: (tabId, ctx) =>
+    set((s) => ({
+      dbWorkspaceCtxByTab: { ...s.dbWorkspaceCtxByTab, [tabId]: ctx },
+    })),
+
+  addDbQueryHistory: (item) => {
+    const cleaned = item.query.trim();
+    if (!cleaned) return;
+    const entry: DbQueryHistoryItem = {
+      ...item,
+      query: cleaned,
+      id: uid(),
+      executedAt: new Date().toISOString(),
+    };
+    set((s) => {
+      // Deduplicate consecutive identical query on same db/ns by lifting to top
+      const filtered = s.dbQueryHistory.filter(
+        (h, idx) => !(idx === 0 && h.dbId === entry.dbId && h.query === entry.query)
+      );
+      const next = [entry, ...filtered].slice(0, 200);
+      saveDbQueryHistory(next);
+      return { dbQueryHistory: next };
+    });
+  },
+
+  deleteDbQueryHistory: (id) =>
+    set((s) => {
+      const next = s.dbQueryHistory.filter((h) => h.id !== id);
+      saveDbQueryHistory(next);
+      return { dbQueryHistory: next };
+    }),
+
+  clearDbQueryHistory: (dbId) =>
+    set((s) => {
+      const next = dbId ? s.dbQueryHistory.filter((h) => h.dbId !== dbId) : [];
+      saveDbQueryHistory(next);
+      return { dbQueryHistory: next };
+    }),
+
+  dispatchDbQueryToTab: (tabId, query, run = false) => {
+    pendingDbQuerySeq += 1;
+    set({ pendingDbQuery: { tabId, query, run, seq: pendingDbQuerySeq } });
+  },
+
+  clearPendingDbQuery: (seq) =>
+    set((s) => {
+      if (!s.pendingDbQuery) return s;
+      if (seq !== undefined && s.pendingDbQuery.seq !== seq) return s;
+      return { pendingDbQuery: null };
+    }),
 
   toggleThemeMode: async () => {
     const current = get().settings;
@@ -642,7 +930,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   splitActiveTab: async (direction, targetSession) => {
     const tab = get().getActiveTab();
-    if (!tab) {
+    if (!tab || tab.kind === "database" || tab.panes.length === 0) {
       if (targetSession) {
         await get().openSessionInTab(targetSession);
       } else {
@@ -737,17 +1025,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }));
       await new Promise((r) => setTimeout(r, exitMs + 25));
     }
-    await Promise.all(
-      tab.panes.map((p) => {
-        clearTerminalBuffer(p.connectionId);
-        return api.disconnectConnection(p.connectionId).catch(() => {});
-      })
-    );
+    if (tab.kind === "database" && tab.dbTab) {
+      await api.disconnectDb(tab.dbTab.runtimeId).catch(() => {});
+    } else {
+      await Promise.all(
+        tab.panes.map((p) => {
+          clearTerminalBuffer(p.connectionId);
+          return api.disconnectConnection(p.connectionId).catch(() => {});
+        })
+      );
+    }
     set((s) => {
       const remaining = s.tabs.filter((t) => t.id !== tabId);
       const nextActive =
         s.activeTabId === tabId ? remaining[remaining.length - 1]?.id ?? null : s.activeTabId;
-      return { tabs: remaining, activeTabId: nextActive };
+      const nextCtx = { ...s.dbWorkspaceCtxByTab };
+      delete nextCtx[tabId];
+      return { tabs: remaining, activeTabId: nextActive, dbWorkspaceCtxByTab: nextCtx };
     });
   },
 
@@ -1360,6 +1654,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setSftpFollowTerminal: (follow) => set({ sftpFollowTerminal: follow }),
 
+  setNewConnectionModalOpen: (open) => set({ newConnectionModalOpen: open }),
+
   openSessionModal: (session = null, defaultGroupId = null) =>
     set({
       sessionModalOpen: true,
@@ -1369,7 +1665,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   closeSessionModal: () =>
     set({
-      sessionModalOpen: false,
+      newConnectionModalOpen: false,
+  sessionModalOpen: false,
       editingSession: null,
       defaultGroupIdForNewSession: null,
     }),
@@ -1387,6 +1684,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSshConfigImportOpen: (open) => set({ sshConfigImportOpen: open }),
   setRemoteEditor: (state) => set({ remoteEditor: state }),
   setChmodModal: (state) => set({ chmodModal: state }),
+  openConfirmDialog: (dialog) => set({ confirmDialog: dialog }),
+  closeConfirmDialog: () => set({ confirmDialog: null }),
 
   checkForUpdates: async (silent = false) => {
     if (!isTauriRuntime() || get().checkingUpdate) return;

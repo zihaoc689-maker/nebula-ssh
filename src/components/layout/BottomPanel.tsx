@@ -1,22 +1,13 @@
 import React, { useState } from "react";
-import { History, Radio, X } from "lucide-react";
+import { Radio, X } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
-import type { I18nKey } from "../../lib/i18n";
 import { useAppStore } from "../../store/useAppStore";
-import type { BottomPanelTab } from "../../types";
-import { CommandHistoryPanel } from "../panels/CommandHistoryPanel";
 import { BroadcastPanel } from "../panels/BroadcastPanel";
-
-const TABS: { id: BottomPanelTab; labelKey: I18nKey; icon: React.ReactNode }[] = [
-  { id: "history", labelKey: "bottom.history", icon: <History className="h-3.5 w-3.5" /> },
-  { id: "broadcast", labelKey: "bottom.broadcast", icon: <Radio className="h-3.5 w-3.5" /> },
-];
 
 export const BottomPanel: React.FC = () => {
   const { t } = useI18n();
   const bottomPanelOpen = useAppStore((s) => s.bottomPanelOpen);
   const bottomPanelHeight = useAppStore((s) => s.bottomPanelHeight);
-  const bottomPanelTab = useAppStore((s) => s.bottomPanelTab);
   const setBottomPanel = useAppStore((s) => s.setBottomPanel);
   const setBottomPanelHeight = useAppStore((s) => s.setBottomPanelHeight);
   const [dragging, setDragging] = useState(false);
@@ -67,29 +58,10 @@ export const BottomPanel: React.FC = () => {
         style={{ height: bottomPanelHeight }}
         className="flex shrink-0 flex-col bg-panel"
       >
-        <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-sidebar px-2">
-          <div className="flex items-center gap-1">
-            {TABS.map((tabItem) => {
-              const active = bottomPanelTab === tabItem.id;
-              return (
-                <button
-                  key={tabItem.id}
-                  type="button"
-                  onClick={() => setBottomPanel(true, tabItem.id)}
-                  className={`relative flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs font-medium ${
-                    active
-                      ? "bg-panel text-text-primary"
-                      : "text-text-secondary hover:bg-hover hover:text-text-primary"
-                  }`}
-                >
-                  {tabItem.icon}
-                  <span>{t(tabItem.labelKey)}</span>
-                  {active && (
-                    <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-accent" />
-                  )}
-                </button>
-              );
-            })}
+        <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-sidebar px-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-text-primary">
+            <Radio className="h-3.5 w-3.5 text-accent" />
+            <span>{t("bottom.broadcast")}</span>
           </div>
           <button
             type="button"
@@ -102,8 +74,7 @@ export const BottomPanel: React.FC = () => {
         </div>
 
         <div className="min-h-0 flex-1 overflow-hidden">
-          {bottomPanelOpen && bottomPanelTab === "history" && <CommandHistoryPanel />}
-          {bottomPanelOpen && bottomPanelTab === "broadcast" && <BroadcastPanel />}
+          {bottomPanelOpen && <BroadcastPanel />}
         </div>
       </section>
     </div>

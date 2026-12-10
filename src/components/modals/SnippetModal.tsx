@@ -11,6 +11,8 @@ export const SnippetModal: React.FC = () => {
   const open = useAppStore((s) => s.snippetModalOpen);
   const editing = useAppStore((s) => s.editingSnippet);
   const sessions = useAppStore((s) => s.sessions);
+  const dbConnections = useAppStore((s) => s.dbConnections);
+  const activeTab = useAppStore((s) => s.getActiveTab());
   const saveSnippet = useAppStore((s) => s.saveSnippet);
   const closeSnippetModal = useAppStore((s) => s.closeSnippetModal);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -20,13 +22,20 @@ export const SnippetModal: React.FC = () => {
     lastEditingRef.current = editing;
   }
   const activeEditing = open ? editing : lastEditingRef.current;
+  const activeDbId = activeTab?.kind === "database" ? activeTab.dbTab?.dbId ?? null : null;
+  const isDbContext = activeEditing
+    ? Boolean(activeEditing.sessionId?.startsWith("db:"))
+    : Boolean(activeDbId);
 
   return (
     <AnimatedModal open={open} onBackdropClick={closeSnippetModal}>
       <SnippetModalInner
-        key={activeEditing?.id ?? "new-snippet"}
+        key={`${activeEditing?.id ?? "new-snippet"}-${isDbContext ? "db" : "ssh"}`}
         editing={activeEditing}
+        isDbContext={isDbContext}
+        activeDbId={activeDbId}
         sessions={sessions}
+        dbConnections={dbConnections}
         onSave={async (snippet) => {
           await saveSnippet(snippet);
           pushToast("success", t("snippetModal.saved"));
@@ -40,10 +49,13 @@ export const SnippetModal: React.FC = () => {
 
 const SnippetModalInner: React.FC<{
   editing: Snippet | null;
+  isDbContext: boolean;
+  activeDbId: string | null;
   sessions: { id: string; name: string }[];
+  dbConnections: { id: string; name: string }[];
   onSave: (snippet: Snippet) => Promise<void>;
   onClose: () => void;
-}> = ({ editing, sessions, onSave, onClose }) => {
+}> = ({ editing, isDbContext, activeDbId, sessions, dbConnections, onSave, onClose }) => {
   const { t } = useI18n();
   const [name, setName] = useState(editing?.name ?? "");
   const [command, setCommand] = useState(editing?.command ?? "");
@@ -51,11 +63,37 @@ const SnippetModalInner: React.FC<{
   const [scope, setScope] = useState<SnippetScope>(editing?.scope ?? "global");
   const [sessionId, setSessionId] = useState(editing?.sessionId ?? sessions[0]?.id ?? "");
 
+  // DB snippet scope: "all" -> sessionId="db:*", "single" -> sessionId="db:<dbId>"
+  const [dbScope, setDbScope] = useState<"all" | "single">(() => {
+    if (editing?.sessionId && editing.sessionId !== "db:*") return "single";
+    return activeDbId ? "single" : "all";
+  });
+  const [targetDbId, setTargetDbId] = useState<string>(() => {
+    if (editing?.sessionId?.startsWith("db:") && editing.sessionId !== "db:*") {
+      return editing.sessionId.slice(3);
+    }
+    return activeDbId ?? dbConnections[0]?.id ?? "";
+  });
+
   const params = extractTemplateParams(command);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !command.trim()) return;
+    if (isDbContext) {
+      const dbSessionKey = dbScope === "single" && targetDbId ? `db:${targetDbId}` : "db:*";
+      await onSave({
+        id: editing?.id ?? "",
+        name: name.trim(),
+        command,
+        description: description.trim() || null,
+        scope: "session",
+        sessionId: dbSessionKey,
+        createdAt: editing?.createdAt ?? "",
+        updatedAt: "",
+      });
+      return;
+    }
     await onSave({
       id: editing?.id ?? "",
       name: name.trim(),
@@ -106,7 +144,11 @@ const SnippetModalInner: React.FC<{
               rows={3}
               value={command}
               onChange={(e) => setCommand(e.target.value)}
-              placeholder={t("snippetModal.commandPlaceholder")}
+              placeholder={
+                isDbContext
+                  ? t("snippetModal.dbCommandPlaceholder")
+                  : t("snippetModal.commandPlaceholder")
+              }
               className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
             />
           </label>
@@ -124,35 +166,67 @@ const SnippetModalInner: React.FC<{
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="text-text-secondary">{t("snippetModal.scope")}</span>
-              <select
-                value={scope}
-                onChange={(e) => setScope(e.target.value as SnippetScope)}
-                className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
-              >
-                <option value="global">{t("snippetModal.scopeGlobal")}</option>
-                <option value="session">{t("snippetModal.scopeSession")}</option>
-              </select>
-            </label>
-            {scope === "session" && (
+          {isDbContext ? (
+            <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="text-text-secondary">{t("snippetModal.targetSession")}</span>
+                <span className="text-text-secondary">{t("snippetModal.scope")}</span>
                 <select
-                  value={sessionId}
-                  onChange={(e) => setSessionId(e.target.value)}
+                  value={dbScope}
+                  onChange={(e) => setDbScope(e.target.value as "all" | "single")}
                   className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
                 >
-                  {sessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
+                  <option value="all">{t("snippetModal.scopeDbGlobal")}</option>
+                  <option value="single">{t("snippetModal.scopeDbCurrent")}</option>
                 </select>
               </label>
-            )}
-          </div>
+              {dbScope === "single" && (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("snippetModal.targetDb")}</span>
+                  <select
+                    value={targetDbId}
+                    onChange={(e) => setTargetDbId(e.target.value)}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                  >
+                    {dbConnections.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-text-secondary">{t("snippetModal.scope")}</span>
+                <select
+                  value={scope}
+                  onChange={(e) => setScope(e.target.value as SnippetScope)}
+                  className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                >
+                  <option value="global">{t("snippetModal.scopeGlobal")}</option>
+                  <option value="session">{t("snippetModal.scopeSession")}</option>
+                </select>
+              </label>
+              {scope === "session" && (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("snippetModal.targetSession")}</span>
+                  <select
+                    value={sessionId}
+                    onChange={(e) => setSessionId(e.target.value)}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                  >
+                    {sessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
 
           <label className="block space-y-1">
             <span className="text-text-secondary">{t("snippetModal.description")}</span>

@@ -10,6 +10,7 @@ export const SnippetParamModal: React.FC = () => {
   const snippet = useAppStore((s) => s.snippetParamModal);
   const setSnippetParamModal = useAppStore((s) => s.setSnippetParamModal);
   const sendCommandToActiveTarget = useAppStore((s) => s.sendCommandToActiveTarget);
+  const dispatchDbQueryToTab = useAppStore((s) => s.dispatchDbQueryToTab);
   const lastRef = useRef<Snippet | null>(null);
   if (snippet) lastRef.current = snippet;
   const active = snippet ?? lastRef.current;
@@ -22,7 +23,12 @@ export const SnippetParamModal: React.FC = () => {
           name={active.name}
           command={active.command}
           onExecute={async (rendered) => {
-            await sendCommandToActiveTarget(rendered, true);
+            const tab = useAppStore.getState().getActiveTab();
+            if (tab?.kind === "database") {
+              dispatchDbQueryToTab(tab.id, rendered, true);
+            } else {
+              await sendCommandToActiveTarget(rendered, true);
+            }
             setSnippetParamModal(null);
           }}
           onClose={() => setSnippetParamModal(null)}

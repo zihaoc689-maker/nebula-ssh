@@ -5,7 +5,7 @@ use std::sync::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::error::AppResult;
-use crate::models::{AppSettings, KnownHostEntry, Session, SessionGroup, Snippet};
+use crate::models::{AppSettings, DbConnection, KnownHostEntry, Session, SessionGroup, Snippet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SessionsFile {
@@ -23,6 +23,7 @@ pub struct JsonStore {
     snippets_lock: RwLock<()>,
     settings_lock: RwLock<()>,
     hosts_lock: RwLock<()>,
+    dbs_lock: RwLock<()>,
 }
 
 impl JsonStore {
@@ -34,6 +35,7 @@ impl JsonStore {
             snippets_lock: RwLock::new(()),
             settings_lock: RwLock::new(()),
             hosts_lock: RwLock::new(()),
+            dbs_lock: RwLock::new(()),
         })
     }
 
@@ -130,5 +132,22 @@ impl JsonStore {
     pub fn save_known_hosts(&self, hosts: &[KnownHostEntry]) -> AppResult<()> {
         let _guard = self.hosts_lock.write().unwrap();
         self.write_json_atomic("known_hosts.json", &hosts)
+    }
+
+    // ---- Database Connections ----
+
+    pub fn load_db_connections(&self) -> AppResult<Vec<DbConnection>> {
+        let _guard = self.dbs_lock.read().unwrap();
+        self.read_json("databases.json")
+    }
+
+    pub fn save_db_connections(&self, dbs: &[DbConnection]) -> AppResult<()> {
+        let _guard = self.dbs_lock.write().unwrap();
+        self.write_json_atomic("databases.json", &dbs)
+    }
+
+    pub fn get_db_connection(&self, id: &str) -> AppResult<Option<DbConnection>> {
+        let dbs = self.load_db_connections()?;
+        Ok(dbs.into_iter().find(|d| d.id == id))
     }
 }

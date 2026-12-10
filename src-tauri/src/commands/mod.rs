@@ -7,12 +7,14 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
+use crate::db::DbManager;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppSettings, ConnectionInfo, HistoryEntry, KnownHostEntry, ParsedSshConfigHost,
-    PortForwardRule, PortForwardState, QuickConnectRequest, Session, SessionExportBundle,
-    SessionGroup, SessionSecretInput, SftpEntry, Snippet, TestConnectionResult, TransferTask,
-    UpdateCheckResult,
+    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbNamespace,
+    DbObjectItem, DbQueryResult, DbSecretInput, DbTestResult, HistoryEntry, KnownHostEntry,
+    ParsedSshConfigHost, PortForwardRule, PortForwardState, QuickConnectRequest, RedisKeyDetail,
+    Session, SessionExportBundle, SessionGroup, SessionSecretInput, SftpEntry, Snippet,
+    TestConnectionResult, TransferTask, UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
@@ -31,6 +33,7 @@ pub struct AppState {
     pub verifier: Arc<HostKeyVerifier>,
     pub connections: Arc<ConnectionManager>,
     pub transfers: Arc<TransferManager>,
+    pub databases: Arc<DbManager>,
 }
 
 #[derive(Serialize)]
@@ -778,4 +781,256 @@ pub fn open_external_url(url: String) -> AppResult<()> {
 #[tauri::command]
 pub fn launch_downloaded_installer(path: String) -> AppResult<()> {
     crate::updater::launch_installer_or_open(&std::path::PathBuf::from(path))
+}
+
+// ==================== Database Management ====================
+
+#[tauri::command]
+pub fn list_db_connections(state: State<'_, AppState>) -> AppResult<Vec<DbConnection>> {
+    state.store.load_db_connections()
+}
+
+#[tauri::command]
+pub fn save_db_connection(
+    state: State<'_, AppState>,
+    mut connection: DbConnection,
+    secrets: Option<DbSecretInput>,
+) -> AppResult<DbConnection> {
+    let mut dbs = state.store.load_db_connections()?;
+    let now = Utc::now().to_rfc3339();
+    if connection.id.is_empty() {
+        connection.id = Uuid::new_v4().to_string();
+        connection.created_at = now.clone();
+        connection.sort_order = dbs.len() as i32;
+    }
+    connection.updated_at = now;
+
+    if let Some(sec) = secrets {
+        if sec.clear_password {
+            KeychainStore::delete_secret(&KeychainStore::db_password_key(&connection.id))?;
+            connection.has_password = false;
+        } else if let Some(pw) = sec.password.as_deref().filter(|p| !p.is_empty()) {
+            KeychainStore::set_secret(&KeychainStore::db_password_key(&connection.id), pw)?;
+            connection.has_password = true;
+        }
+    }
+
+    if let Some(existing) = dbs.iter_mut().find(|d| d.id == connection.id) {
+        *existing = connection.clone();
+    } else {
+        dbs.push(connection.clone());
+    }
+    state.store.save_db_connections(&dbs)?;
+    Ok(connection)
+}
+
+#[tauri::command]
+pub fn delete_db_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let mut dbs = state.store.load_db_connections()?;
+    dbs.retain(|d| d.id != id);
+    state.store.save_db_connections(&dbs)?;
+    KeychainStore::delete_db_secrets(&id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn test_db_connection(
+    state: State<'_, AppState>,
+    connection: DbConnection,
+    secrets: Option<DbSecretInput>,
+) -> AppResult<DbTestResult> {
+    Ok(state
+        .databases
+        .test_connection(&connection, secrets.as_ref())
+        .await)
+}
+
+#[tauri::command]
+pub async fn connect_db(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    db_id: String,
+) -> AppResult<DbConnectResponse> {
+    state.databases.connect(runtime_id, &db_id).await
+}
+
+#[tauri::command]
+pub async fn disconnect_db(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
+    state.databases.disconnect(&runtime_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn db_list_namespaces(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> AppResult<Vec<DbNamespace>> {
+    state.databases.list_namespaces(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn db_list_objects(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    pattern: Option<String>,
+) -> AppResult<Vec<DbObjectItem>> {
+    state
+        .databases
+        .list_objects(&runtime_id, &namespace, pattern.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn db_describe_object(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    object: String,
+) -> AppResult<Vec<DbColumnInfo>> {
+    state
+        .databases
+        .describe_object(&runtime_id, &namespace, &object)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_preview_object(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    object: String,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    filter_json: Option<String>,
+) -> AppResult<DbQueryResult> {
+    state
+        .databases
+        .preview_object(
+            &runtime_id,
+            &namespace,
+            &object,
+            limit.unwrap_or(100),
+            offset.unwrap_or(0),
+            filter_json.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn db_execute_query(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: Option<String>,
+    query: String,
+) -> AppResult<DbQueryResult> {
+    state
+        .databases
+        .execute_query(&runtime_id, namespace.as_deref(), &query)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_get_key(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    key: String,
+) -> AppResult<RedisKeyDetail> {
+    state
+        .databases
+        .redis_get_key(&runtime_id, &namespace, &key)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_set_key(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    key: String,
+    key_type: String,
+    value: serde_json::Value,
+    ttl_secs: Option<i64>,
+) -> AppResult<()> {
+    state
+        .databases
+        .redis_set_key_value(&runtime_id, &namespace, &key, &key_type, value, ttl_secs)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_delete_key(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    key: String,
+) -> AppResult<u64> {
+    state
+        .databases
+        .redis_delete_key_item(&runtime_id, &namespace, &key)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_insert_doc(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+    doc_json: String,
+) -> AppResult<serde_json::Value> {
+    state
+        .databases
+        .mongo_insert(&runtime_id, &namespace, &collection, &doc_json)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_update_doc(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+    filter_json: String,
+    replacement_json: String,
+) -> AppResult<u64> {
+    state
+        .databases
+        .mongo_update(
+            &runtime_id,
+            &namespace,
+            &collection,
+            &filter_json,
+            &replacement_json,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_delete_doc(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+    filter_json: String,
+) -> AppResult<u64> {
+    state
+        .databases
+        .mongo_delete(&runtime_id, &namespace, &collection, &filter_json)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_es_request(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    method: String,
+    path: String,
+    body_json: Option<String>,
+) -> AppResult<DbQueryResult> {
+    state
+        .databases
+        .es_request(&runtime_id, &method, &path, body_json.as_deref())
+        .await
 }

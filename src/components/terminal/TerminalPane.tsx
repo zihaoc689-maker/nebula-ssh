@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -52,6 +52,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 }) => {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -59,6 +60,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const promptAnchorRef = useRef<{ row: number; col: number } | null>(null);
   const prevCwdRef = useRef<string>("~");
   const promptScanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const zoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [zoomDelta, setZoomDelta] = useState(0);
+  const [zoomToastVisible, setZoomToastVisible] = useState(false);
 
   const settings = useAppStore((s) => s.settings);
   const setActivePane = useAppStore((s) => s.setActivePane);
@@ -67,7 +71,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const togglePaneSearch = useAppStore((s) => s.togglePaneSearch);
   const togglePaneThemeMode = useAppStore((s) => s.togglePaneThemeMode);
   const updatePaneCwd = useAppStore((s) => s.updatePaneCwd);
-  const setBottomPanel = useAppStore((s) => s.setBottomPanel);
+  const setRightPanel = useAppStore((s) => s.setRightPanel);
   const reconnectPane = useAppStore((s) => s.reconnectPane);
   const disconnectPane = useAppStore((s) => s.disconnectPane);
   const recordCommandHistory = useAppStore((s) => s.recordCommandHistory);
@@ -268,14 +272,62 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane.connectionId]);
 
-  // Apply live appearance, per-pane dark/light override & WebGL updates without wiping terminal buffer
+  const effectiveFontSize = Math.min(32, Math.max(9, settings.fontSize + zoomDelta));
+  const zoomPercent = Math.round((effectiveFontSize / Math.max(1, settings.fontSize)) * 100);
+
+  const flashZoomBadge = useCallback(() => {
+    setZoomToastVisible(true);
+    if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
+    zoomTimerRef.current = setTimeout(() => {
+      setZoomToastVisible(false);
+    }, 1500);
+  }, []);
+
+  // Reset local zoom offset when user applies a new base fontSize in Settings
+  useEffect(() => {
+    setZoomDelta(0);
+  }, [settings.fontSize]);
+
+  // Ctrl/Cmd + Mouse Wheel zoom on terminal viewport (prevent WebView2 browser zoom)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const step = e.deltaY < 0 ? 1 : -1;
+      const baseSize = useAppStore.getState().settings.fontSize;
+      setZoomDelta((prev) => {
+        const nextSize = Math.min(32, Math.max(9, baseSize + prev + step));
+        return nextSize - baseSize;
+      });
+      flashZoomBadge();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "0") {
+        e.preventDefault();
+        setZoomDelta(0);
+        flashZoomBadge();
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    el.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      el.removeEventListener("wheel", onWheel, true);
+      el.removeEventListener("keydown", onKeyDown, true);
+      if (zoomTimerRef.current) clearTimeout(zoomTimerRef.current);
+    };
+  }, [flashZoomBadge]);
+
+  // Apply live appearance, per-pane dark/light override, zoom & WebGL updates without wiping terminal buffer
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
     const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
     term.options.theme = scheme.theme;
     term.options.fontFamily = settings.fontFamily;
-    term.options.fontSize = settings.fontSize;
+    term.options.fontSize = effectiveFontSize;
     term.options.lineHeight = settings.lineHeight;
     term.options.cursorStyle = settings.cursorStyle;
     term.options.cursorBlink = settings.cursorBlink;
@@ -305,7 +357,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     } catch {
       // ignore
     }
-  }, [settings, pane.themeOverride]);
+  }, [settings, pane.themeOverride, effectiveFontSize]);
 
   // Re-fit & focus when pane becomes active, connected, or tab becomes visible
   useEffect(() => {
@@ -440,6 +492,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {zoomDelta !== 0 && (
+            <button
+              type="button"
+              title={t("common.reset")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoomDelta(0);
+                flashZoomBadge();
+              }}
+              className="mr-0.5 rounded-sm bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent hover:bg-accent hover:text-white"
+            >
+              {zoomPercent}%
+            </button>
+          )}
           <button
             type="button"
             title={`${
@@ -457,11 +523,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           </button>
           <button
             type="button"
-            title={t("bottom.history")}
+            title={t("right.history")}
             onClick={(e) => {
               e.stopPropagation();
               setActivePane(tabId, pane.id);
-              setBottomPanel(true, "history");
+              setRightPanel(true, "history");
             }}
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
@@ -534,6 +600,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       {/* Terminal viewport */}
       <div
+        ref={viewportRef}
         className="relative min-h-0 flex-1 overflow-hidden"
         onMouseDown={() => {
           setActivePane(tabId, pane.id);
@@ -547,6 +614,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }}
       >
         <div ref={containerRef} className="h-full w-full" />
+
+        {zoomToastVisible && (
+          <div className="pointer-events-none absolute right-3 top-2 z-20 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">
+            {effectiveFontSize}px ({zoomPercent}%)
+          </div>
+        )}
 
         <AnimatedPopover open={pane.searchOpen} className="absolute right-3 top-2 z-20">
           <TerminalSearchBar

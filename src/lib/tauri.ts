@@ -5,6 +5,14 @@ import type {
   AppSettings,
   ConnectionInfo,
   ConnectionStateEvent,
+  DbColumnInfo,
+  DbConnectResponse,
+  DbConnection,
+  DbNamespace,
+  DbObjectItem,
+  DbQueryResult,
+  DbSecretInput,
+  DbTestResult,
   DirListingResponse,
   HistoryEntry,
   HostKeyPromptEvent,
@@ -13,6 +21,7 @@ import type {
   PortForwardRule,
   PortForwardState,
   QuickConnectRequest,
+  RedisKeyDetail,
   Session,
   SessionGroup,
   SessionSecretInput,
@@ -190,6 +199,102 @@ export const api = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   launchDownloadedInstaller: (path: string) =>
     invoke<void>("launch_downloaded_installer", { path }),
+
+  // Database Management
+  listDbConnections: () => invoke<DbConnection[]>("list_db_connections"),
+  saveDbConnection: (connection: DbConnection, secrets?: DbSecretInput) =>
+    invoke<DbConnection>("save_db_connection", { connection, secrets: secrets ?? null }),
+  deleteDbConnection: (id: string) => invoke<void>("delete_db_connection", { id }),
+  testDbConnection: (connection: DbConnection, secrets?: DbSecretInput) =>
+    invoke<DbTestResult>("test_db_connection", { connection, secrets: secrets ?? null }),
+  connectDb: (runtimeId: string, dbId: string) =>
+    invoke<DbConnectResponse>("connect_db", { runtimeId, dbId }),
+  disconnectDb: (runtimeId: string) => invoke<void>("disconnect_db", { runtimeId }),
+  dbListNamespaces: (runtimeId: string) =>
+    invoke<DbNamespace[]>("db_list_namespaces", { runtimeId }),
+  dbListObjects: (runtimeId: string, namespace: string, pattern?: string) =>
+    invoke<DbObjectItem[]>("db_list_objects", {
+      runtimeId,
+      namespace,
+      pattern: pattern ?? null,
+    }),
+  dbDescribeObject: (runtimeId: string, namespace: string, object: string) =>
+    invoke<DbColumnInfo[]>("db_describe_object", { runtimeId, namespace, object }),
+  dbPreviewObject: (
+    runtimeId: string,
+    namespace: string,
+    object: string,
+    opts?: { limit?: number; offset?: number; filterJson?: string }
+  ) =>
+    invoke<DbQueryResult>("db_preview_object", {
+      runtimeId,
+      namespace,
+      object,
+      limit: opts?.limit ?? 100,
+      offset: opts?.offset ?? 0,
+      filterJson: opts?.filterJson ?? null,
+    }),
+  dbExecuteQuery: (runtimeId: string, query: string, namespace?: string | null) =>
+    invoke<DbQueryResult>("db_execute_query", {
+      runtimeId,
+      namespace: namespace ?? null,
+      query,
+    }),
+  dbRedisGetKey: (runtimeId: string, namespace: string, key: string) =>
+    invoke<RedisKeyDetail>("db_redis_get_key", { runtimeId, namespace, key }),
+  dbRedisSetKey: (
+    runtimeId: string,
+    namespace: string,
+    key: string,
+    keyType: string,
+    value: unknown,
+    ttlSecs?: number | null
+  ) =>
+    invoke<void>("db_redis_set_key", {
+      runtimeId,
+      namespace,
+      key,
+      keyType,
+      value,
+      ttlSecs: ttlSecs ?? null,
+    }),
+  dbRedisDeleteKey: (runtimeId: string, namespace: string, key: string) =>
+    invoke<number>("db_redis_delete_key", { runtimeId, namespace, key }),
+  dbMongoInsertDoc: (
+    runtimeId: string,
+    namespace: string,
+    collection: string,
+    docJson: string
+  ) =>
+    invoke<unknown>("db_mongo_insert_doc", { runtimeId, namespace, collection, docJson }),
+  dbMongoUpdateDoc: (
+    runtimeId: string,
+    namespace: string,
+    collection: string,
+    filterJson: string,
+    replacementJson: string
+  ) =>
+    invoke<number>("db_mongo_update_doc", {
+      runtimeId,
+      namespace,
+      collection,
+      filterJson,
+      replacementJson,
+    }),
+  dbMongoDeleteDoc: (
+    runtimeId: string,
+    namespace: string,
+    collection: string,
+    filterJson: string
+  ) =>
+    invoke<number>("db_mongo_delete_doc", { runtimeId, namespace, collection, filterJson }),
+  dbEsRequest: (runtimeId: string, method: string, path: string, bodyJson?: string | null) =>
+    invoke<DbQueryResult>("db_es_request", {
+      runtimeId,
+      method,
+      path,
+      bodyJson: bodyJson ?? null,
+    }),
 
   // Native File Dialogs
   pickFile: async (title: string): Promise<string | null> => {

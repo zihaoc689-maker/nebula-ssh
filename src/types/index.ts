@@ -139,6 +139,7 @@ export interface AppSettings {
   animationsEnabled: boolean;
   animationSpeed: number;
   unifiedTerminalStyle: boolean;
+  dbZoom: number;
   defaultReconnectAttempts: number;
   defaultReconnectIntervalMs: number;
 }
@@ -316,6 +317,7 @@ export interface PendingSplitSlot {
 
 export interface WorkspaceTab {
   id: string;
+  kind?: "ssh" | "database";
   title: string;
   panes: TerminalPaneModel[];
   splitDirection: SplitDirection;
@@ -325,11 +327,147 @@ export interface WorkspaceTab {
   colRatio: number;
   rowRatio: number;
   pendingSplit?: PendingSplitSlot | null;
+  dbTab?: DatabaseTabModel | null;
   closing?: boolean;
 }
 
-export type RightPanelTab = "sftp" | "portForward" | "connectionInfo";
-export type BottomPanelTab = "history" | "broadcast";
+// ==================== Database Management Types ====================
+
+export type DbEngine =
+  | "mysql"
+  | "mariadb"
+  | "postgres"
+  | "sqlite"
+  | "clickhouse"
+  | "redis"
+  | "mongodb"
+  | "elasticsearch";
+
+export interface DbConnection {
+  id: string;
+  name: string;
+  engine: DbEngine;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  database: string;
+  filePath?: string | null;
+  useTls: boolean;
+  redisDb: number;
+  authSource?: string | null;
+  notes?: string | null;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DbSecretInput {
+  password?: string;
+  clearPassword?: boolean;
+}
+
+export interface DbTestResult {
+  ok: boolean;
+  latencyMs: number;
+  serverVersion?: string | null;
+  message: string;
+}
+
+export interface DbConnectResponse {
+  connectionId: string;
+  serverVersion?: string | null;
+  namespaces: DbNamespace[];
+}
+
+export interface DbNamespace {
+  name: string;
+  meta?: string | null;
+}
+
+export interface DbObjectItem {
+  name: string;
+  kind: "table" | "view" | "collection" | "index" | "key" | string;
+  namespace: string;
+  rowCount?: number | null;
+  sizeBytes?: number | null;
+  extra?: string | null;
+}
+
+export interface DbColumnInfo {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  keyKind?: string | null;
+  defaultValue?: string | null;
+  extra?: string | null;
+}
+
+export interface DbQueryResult {
+  columns: string[];
+  rows: unknown[][];
+  affectedRows: number;
+  executionMs: number;
+  rawJson?: unknown;
+  message?: string | null;
+}
+
+export interface RedisKeyDetail {
+  key: string;
+  keyType: string;
+  ttlSecs: number;
+  value: unknown;
+  sizeHint?: number | null;
+}
+
+export interface DatabaseTabModel {
+  runtimeId: string;
+  dbId: string;
+  name: string;
+  engine: DbEngine;
+  host: string;
+  port: number;
+  database: string;
+  filePath?: string | null;
+  state: "connecting" | "connected" | "error" | "disconnected";
+  serverVersion?: string | null;
+  errorMessage?: string | null;
+  namespaces: DbNamespace[];
+}
+
+export type RightPanelTab = "sftp" | "portForward" | "history" | "connectionInfo";
+export type DbRightPanelTab = "dbSchema" | "dbHistory" | "dbInfo";
+export type BottomPanelTab = "broadcast";
+
+export interface DbQueryHistoryItem {
+  id: string;
+  dbId: string;
+  dbName: string;
+  engine: DbEngine;
+  namespace: string;
+  query: string;
+  executionMs: number;
+  affectedRows: number;
+  rowCount: number;
+  executedAt: string;
+  error?: string | null;
+}
+
+export interface DbWorkspaceContext {
+  tabId: string;
+  selectedNs: string;
+  selectedObj: DbObjectItem | null;
+  objects: DbObjectItem[];
+  columnsSchema: DbColumnInfo[];
+  redisDetail: RedisKeyDetail | null;
+}
+
+export interface PendingDbQuery {
+  tabId: string;
+  query: string;
+  run?: boolean;
+  seq: number;
+}
 
 export interface RemoteEditorState {
   connectionId: string;
@@ -343,4 +481,14 @@ export interface ChmodModalState {
   remotePath: string;
   fileName: string;
   currentMode: number;
+}
+
+export interface ConfirmDialogState {
+  title: string;
+  message: string;
+  detail?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: "danger" | "warning" | "info";
+  onConfirm: () => void | Promise<void>;
 }

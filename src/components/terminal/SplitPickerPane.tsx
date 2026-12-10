@@ -31,7 +31,12 @@ export const SplitPickerPane: React.FC<SplitPickerPaneProps> = ({ tab }) => {
 
   const candidateTabs = useMemo(() => {
     const eligible = tabs.filter(
-      (t) => t.id !== tab.id && !t.closing && t.panes.length <= maxAddable
+      (t) =>
+        t.id !== tab.id &&
+        !t.closing &&
+        t.kind !== "database" &&
+        t.panes.length > 0 &&
+        t.panes.length <= maxAddable
     );
     const sorted = [...eligible].sort((a, b) => {
       if (a.id === preferredTabId) return -1;

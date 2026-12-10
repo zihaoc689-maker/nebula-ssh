@@ -10,12 +10,15 @@ import { Workspace } from "./components/layout/Workspace";
 import { RightPanel } from "./components/layout/RightPanel";
 import { BottomPanel } from "./components/layout/BottomPanel";
 import { StatusBar } from "./components/layout/StatusBar";
+import { NewConnectionModal } from "./components/modals/NewConnectionModal";
 import { SessionModal } from "./components/modals/SessionModal";
+import { DatabaseModal } from "./components/modals/DatabaseModal";
 import { HostKeyModal } from "./components/modals/HostKeyModal";
 import { SnippetModal } from "./components/modals/SnippetModal";
 import { SnippetParamModal } from "./components/modals/SnippetParamModal";
 import { RemoteEditorModal } from "./components/modals/RemoteEditorModal";
 import { ChmodModal } from "./components/modals/ChmodModal";
+import { ConfirmModal } from "./components/modals/ConfirmModal";
 import { SettingsModal } from "./components/modals/SettingsModal";
 import { UpdateModal } from "./components/modals/UpdateModal";
 import { CommandPaletteModal } from "./components/modals/CommandPaletteModal";
@@ -89,7 +92,7 @@ export const App: React.FC = () => {
         }
       } else if (key === "n") {
         e.preventDefault();
-        state.openSessionModal(null);
+        state.setNewConnectionModalOpen(true);
       } else if (key === "k") {
         e.preventDefault();
         state.setCommandPaletteOpen(!state.commandPaletteOpen);
@@ -120,12 +123,15 @@ export const App: React.FC = () => {
       <StatusBar />
 
       {/* Modals */}
+      <NewConnectionModal />
       <SessionModal />
+      <DatabaseModal />
       <HostKeyModal />
       <SnippetModal />
       <SnippetParamModal />
       <RemoteEditorModal />
       <ChmodModal />
+      <ConfirmModal />
       <SettingsModal />
       <UpdateModal />
       <CommandPaletteModal />

@@ -3,6 +3,7 @@ import {
   ArrowLeftRight,
   ArrowUpRight,
   Columns2,
+  Database,
   Plus,
   Radio,
   Rows2,
@@ -10,9 +11,11 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { getDbEngineMeta } from "../../lib/dbEngines";
 import { NebulaLogo } from "../common/NebulaLogo";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel, WorkspaceTab } from "../../types";
+import { DatabaseWorkbench } from "../database/DatabaseWorkbench";
 import { ConnectionDot, TerminalPane } from "../terminal/TerminalPane";
 import { SplitPickerPane } from "../terminal/SplitPickerPane";
 
@@ -48,7 +51,7 @@ export const Workspace: React.FC = () => {
   const rearrangeTwoPaneSplit = useAppStore((s) => s.rearrangeTwoPaneSplit);
   const detachPaneToTab = useAppStore((s) => s.detachPaneToTab);
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
-  const openSessionModal = useAppStore((s) => s.openSessionModal);
+  const setNewConnectionModalOpen = useAppStore((s) => s.setNewConnectionModalOpen);
   const setSshConfigImportOpen = useAppStore((s) => s.setSshConfigImportOpen);
 
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
@@ -248,7 +251,7 @@ export const Workspace: React.FC = () => {
           ? currentTabs.find((t) => t.id === state.activeTabId) ?? null
           : null;
 
-        if (sourceTab) {
+        if (sourceTab && sourceTab.kind !== "database") {
           const relX = (moveEvent.clientX - bodyRect.left) / Math.max(1, bodyRect.width);
           const relY = (moveEvent.clientY - bodyRect.top) / Math.max(1, bodyRect.height);
 
@@ -266,15 +269,17 @@ export const Workspace: React.FC = () => {
           }
 
           // Direct merge when:
-          // (a) exactly 2 tabs exist (unambiguous — no need to ask user which tab to assign), OR
-          // (b) dragging an inactive tab onto an ALREADY multi-pane screen.
+          // (a) exactly 2 SSH tabs exist (unambiguous — no need to ask user which tab to assign), OR
+          // (b) dragging an inactive SSH tab onto an ALREADY multi-pane screen.
+          const sshTabs = currentTabs.filter((t) => t.kind !== "database" && t.panes.length > 0);
           const otherTabWhenTwo =
-            currentTabs.length === 2
-              ? currentTabs.find((t) => t.id !== sourceTab.id) ?? null
-              : null;
+            sshTabs.length === 2 ? sshTabs.find((t) => t.id !== sourceTab.id) ?? null : null;
           const directTarget =
             otherTabWhenTwo ??
-            (currentActive && currentActive.id !== sourceTab.id && currentActive.panes.length >= 2
+            (currentActive &&
+            currentActive.kind !== "database" &&
+            currentActive.id !== sourceTab.id &&
+            currentActive.panes.length >= 2
               ? currentActive
               : null);
 
@@ -290,9 +295,11 @@ export const Workspace: React.FC = () => {
                 mode: "pick",
                 targetTabId: sourceTab.id,
                 preferredTabId:
-                  currentActive && currentActive.id !== sourceTab.id
+                  currentActive &&
+                  currentActive.kind !== "database" &&
+                  currentActive.id !== sourceTab.id
                     ? currentActive.id
-                    : currentTabs.find((t) => t.id !== sourceTab.id)?.id ?? null,
+                    : sshTabs.find((t) => t.id !== sourceTab.id)?.id ?? null,
                 placement,
                 exceedsLimit: sourceTab.panes.length >= 4,
               };
@@ -387,10 +394,13 @@ export const Workspace: React.FC = () => {
       >
         {tabs.map((tab, tabIdx) => {
           const isCurrent = tab.id === activeTabId;
-          const leadPane =
-            tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0]!;
+          const isDbTab = tab.kind === "database" && Boolean(tab.dbTab);
+          const leadPane = !isDbTab
+            ? tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0]
+            : undefined;
           const hasError =
-            leadPane.state === "disconnected" && Boolean(leadPane.statusMessage);
+            leadPane?.state === "disconnected" && Boolean(leadPane.statusMessage);
+          const dbMeta = isDbTab && tab.dbTab ? getDbEngineMeta(tab.dbTab.engine) : null;
           const isDragging = draggingTabId === tab.id;
           const isDropBefore =
             (dropTarget?.tabId === tab.id && dropTarget.position === "before" && !isDragging) ||
@@ -445,7 +455,11 @@ export const Workspace: React.FC = () => {
               {isCurrent && (
                 <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-accent" />
               )}
-              <ConnectionDot state={leadPane.state} hasError={hasError} />
+              {isDbTab && dbMeta ? (
+                <Database className="h-3.5 w-3.5 shrink-0" style={{ color: dbMeta.badgeColor }} />
+              ) : leadPane ? (
+                <ConnectionDot state={leadPane.state} hasError={hasError} />
+              ) : null}
               <span className="truncate font-medium">{tab.title}</span>
               {tab.panes.length > 1 && (
                 <span className="rounded-sm bg-hover px-1 text-[10px] text-text-muted">
@@ -472,8 +486,8 @@ export const Workspace: React.FC = () => {
 
         <button
           type="button"
-          title={t("workspace.newSessionTab")}
-          onClick={() => openSessionModal(null)}
+          title={t("workspace.newConnectionTab")}
+          onClick={() => setNewConnectionModalOpen(true)}
           className="ml-1 rounded-sm p-1.5 text-text-muted hover:bg-hover hover:text-text-primary"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -516,14 +530,14 @@ export const Workspace: React.FC = () => {
                 {t("workspace.welcomeSubtitle")}
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => openSessionModal(null)}
+                onClick={() => setNewConnectionModalOpen(true)}
                 className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
               >
                 <Plus className="h-3.5 w-3.5" />
-                {t("workspace.newSession")}
+                {t("topbar.newConnection")}
               </button>
               <button
                 type="button"
@@ -542,16 +556,25 @@ export const Workspace: React.FC = () => {
             </div>
           </div>
         ) : (
-          tabs.map((tab) => (
-            <ResizableTabPanes
-              key={tab.id}
-              tab={tab}
-              visible={tab.id === activeTabId}
-              paneElementsRef={paneElementsRef}
-              paneDrag={paneDrag}
-              onPaneHeaderPointerDown={handlePaneHeaderPointerDown}
-            />
-          ))
+          tabs.map((tab) =>
+            tab.kind === "database" && tab.dbTab ? (
+              <div
+                key={tab.id}
+                className={tab.id === activeTabId ? "h-full w-full" : "hidden"}
+              >
+                <DatabaseWorkbench tabId={tab.id} dbTab={tab.dbTab} />
+              </div>
+            ) : (
+              <ResizableTabPanes
+                key={tab.id}
+                tab={tab}
+                visible={tab.id === activeTabId}
+                paneElementsRef={paneElementsRef}
+                paneDrag={paneDrag}
+                onPaneHeaderPointerDown={handlePaneHeaderPointerDown}
+              />
+            )
+          )
         )}
 
         {/* Drag-to-Split Visual Drop Zone Overlay */}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpCircle,
   Check,
+  Database,
   Globe,
   Palette,
   RefreshCw,
@@ -444,6 +445,44 @@ const SettingsModalInner: React.FC<{
                   </div>
                 </label>
               </div>
+            </div>
+
+            {/* Database Global Zoom */}
+            <div className="space-y-2.5 rounded-md border border-border bg-app p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-text-primary">
+                  <Database className="h-3.5 w-3.5 text-accent" />
+                  <span>
+                    {t("settings.dbZoomTitle")} ({Math.round((draft.dbZoom ?? 1) * 100)}%)
+                  </span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {([0.85, 1.0, 1.15, 1.3] as const).map((z) => (
+                    <button
+                      key={z}
+                      type="button"
+                      onClick={() => patchDraft({ dbZoom: z })}
+                      className={`rounded-sm border px-1.5 py-0.5 text-[11px] ${
+                        Math.abs((draft.dbZoom ?? 1) - z) < 0.03
+                          ? "border-accent bg-accent/15 text-accent"
+                          : "border-border bg-panel text-text-muted hover:text-text-primary"
+                      }`}
+                    >
+                      {Math.round(z * 100)}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0.7}
+                max={1.8}
+                step={0.05}
+                value={draft.dbZoom ?? 1.0}
+                onChange={(e) => patchDraft({ dbZoom: Number(e.target.value) })}
+                className="w-full accent-accent"
+              />
+              <div className="text-[11px] text-text-muted">{t("settings.dbZoomHint")}</div>
             </div>
 
             {/* Animation Controls */}

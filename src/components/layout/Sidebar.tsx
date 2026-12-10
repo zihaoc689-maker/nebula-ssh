@@ -1,11 +1,17 @@
 import React, { useRef, useState } from "react";
+import { Database, Terminal } from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
+import { DatabaseTree } from "../sidebar/DatabaseTree";
 import { SessionTree } from "../sidebar/SessionTree";
 import { SnippetList } from "../sidebar/SnippetList";
 
 export const Sidebar: React.FC = () => {
+  const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const sidebarMode = useAppStore((s) => s.sidebarMode);
+  const setSidebarMode = useAppStore((s) => s.setSidebarMode);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
 
@@ -68,8 +74,36 @@ export const Sidebar: React.FC = () => {
         style={{ width: sidebarWidth }}
         className="flex h-full shrink-0 flex-col bg-sidebar"
       >
-        <div style={{ height: `${topRatio}%` }} className="min-h-0 overflow-hidden">
-          <SessionTree />
+        {/* Mode Switcher: SSH Hosts / Databases */}
+        <div className="grid shrink-0 grid-cols-2 gap-1 border-b border-border bg-sidebar p-1.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setSidebarMode("ssh")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-sm py-1 font-medium ${
+              sidebarMode === "ssh"
+                ? "bg-panel text-accent shadow-sm ring-1 ring-border"
+                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            <span>{t("db.tabSsh")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSidebarMode("database")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-sm py-1 font-medium ${
+              sidebarMode === "database"
+                ? "bg-panel text-accent shadow-sm ring-1 ring-border"
+                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+            }`}
+          >
+            <Database className="h-3.5 w-3.5" />
+            <span>{t("db.tabDatabase")}</span>
+          </button>
+        </div>
+
+        <div style={{ height: `${topRatio}%` }} className="min-h-0 flex-1 overflow-hidden">
+          {sidebarMode === "ssh" ? <SessionTree /> : <DatabaseTree />}
         </div>
 
         {/* Draggable internal splitter */}

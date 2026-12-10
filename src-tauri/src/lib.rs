@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod db;
 pub mod error;
 pub mod models;
 pub mod ssh;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::commands::AppState;
+use crate::db::DbManager;
 use crate::ssh::host_key::HostKeyVerifier;
 use crate::ssh::manager::ConnectionManager;
 use crate::ssh::sftp::TransferManager;
@@ -37,6 +39,7 @@ pub fn run() {
             let verifier = Arc::new(HostKeyVerifier::new(store.clone()));
             let connections = Arc::new(ConnectionManager::new(store.clone(), verifier.clone()));
             let transfers = Arc::new(TransferManager::new());
+            let databases = Arc::new(DbManager::new(store.clone()));
 
             app.manage(AppState {
                 store,
@@ -44,6 +47,7 @@ pub fn run() {
                 verifier,
                 connections,
                 transfers,
+                databases,
             });
             Ok(())
         })
@@ -106,6 +110,24 @@ pub fn run() {
             commands::download_update,
             commands::open_external_url,
             commands::launch_downloaded_installer,
+            commands::list_db_connections,
+            commands::save_db_connection,
+            commands::delete_db_connection,
+            commands::test_db_connection,
+            commands::connect_db,
+            commands::disconnect_db,
+            commands::db_list_namespaces,
+            commands::db_list_objects,
+            commands::db_describe_object,
+            commands::db_preview_object,
+            commands::db_execute_query,
+            commands::db_redis_get_key,
+            commands::db_redis_set_key,
+            commands::db_redis_delete_key,
+            commands::db_mongo_insert_doc,
+            commands::db_mongo_update_doc,
+            commands::db_mongo_delete_doc,
+            commands::db_es_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nebula SSH");

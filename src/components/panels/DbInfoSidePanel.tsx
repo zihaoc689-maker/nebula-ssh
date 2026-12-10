@@ -1,0 +1,184 @@
+import React from "react";
+import {
+  Database,
+  FileText,
+  Pencil,
+  RefreshCw,
+  ShieldCheck,
+  ShieldOff,
+} from "lucide-react";
+import { useI18n } from "../../hooks/useI18n";
+import { getDbEngineMeta } from "../../lib/dbEngines";
+import { useAppStore } from "../../store/useAppStore";
+
+export const DbInfoSidePanel: React.FC = () => {
+  const { t } = useI18n();
+  const activeTab = useAppStore((s) => s.getActiveTab());
+  const dbConnections = useAppStore((s) => s.dbConnections);
+  const ctx = useAppStore((s) => (activeTab ? s.dbWorkspaceCtxByTab[activeTab.id] : undefined));
+  const reconnectDbTab = useAppStore((s) => s.reconnectDbTab);
+  const openDbModal = useAppStore((s) => s.openDbModal);
+
+  const dbTab = activeTab?.kind === "database" ? activeTab.dbTab : null;
+  if (!activeTab || !dbTab) {
+    return (
+      <div className="p-4 text-center text-xs text-text-muted">{t("dbPanel.noActiveDb")}</div>
+    );
+  }
+
+  const meta = getDbEngineMeta(dbTab.engine);
+  const isFileBased = dbTab.engine === "sqlite";
+  const savedConn = dbConnections.find((c) => c.id === dbTab.dbId) ?? null;
+
+  const stateColor =
+    dbTab.state === "connected"
+      ? "bg-success"
+      : dbTab.state === "connecting"
+        ? "bg-warning animate-pulse"
+        : dbTab.state === "error"
+          ? "bg-error"
+          : "bg-text-muted";
+
+  return (
+    <div className="flex h-full flex-col gap-3 overflow-y-auto p-3 text-xs">
+      {/* Main Connection Card */}
+      <div className="select-text space-y-2.5 rounded-md border border-border bg-app p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2 font-semibold text-text-primary">
+            <span
+              className="inline-flex h-5 items-center rounded-sm px-1.5 text-[10px] font-bold text-white"
+              style={{ backgroundColor: meta.badgeColor }}
+            >
+              {meta.shortName}
+            </span>
+            <span className="truncate">{dbTab.name}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className={`h-2 w-2 rounded-full ${stateColor}`} />
+            <span className="text-[11px] capitalize text-text-secondary">{dbTab.state}</span>
+          </div>
+        </div>
+
+        <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[11px]">
+          <dt className="text-text-muted">{t("db.engine")}</dt>
+          <dd className="col-span-2 font-medium text-text-primary">
+            {meta.name} ({meta.category === "sql" ? t("db.relational") : t("db.nosql")})
+          </dd>
+
+          {isFileBased ? (
+            <>
+              <dt className="text-text-muted">{t("db.filePath")}</dt>
+              <dd className="col-span-2 break-all font-mono text-text-primary">
+                {dbTab.filePath || "-"}
+              </dd>
+            </>
+          ) : (
+            <>
+              <dt className="text-text-muted">{t("connInfo.host")}</dt>
+              <dd className="col-span-2 font-mono text-text-primary">
+                {dbTab.host}:{dbTab.port}
+              </dd>
+            </>
+          )}
+
+          {savedConn && !isFileBased && (
+            <>
+              <dt className="text-text-muted">{t("connInfo.username")}</dt>
+              <dd className="col-span-2 font-mono text-text-primary">
+                {savedConn.username || "-"}
+              </dd>
+              <dt className="text-text-muted">TLS / SSL</dt>
+              <dd className="col-span-2 flex items-center gap-1 text-text-primary">
+                {savedConn.useTls ? (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5 text-success" />
+                    <span>{t("common.enabled")}</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldOff className="h-3.5 w-3.5 text-text-muted" />
+                    <span className="text-text-muted">{t("common.disabled")}</span>
+                  </>
+                )}
+              </dd>
+            </>
+          )}
+
+          {dbTab.serverVersion && (
+            <>
+              <dt className="text-text-muted">{t("dbPanel.serverVersion")}</dt>
+              <dd className="col-span-2 break-all font-mono text-text-secondary">
+                {dbTab.serverVersion}
+              </dd>
+            </>
+          )}
+        </dl>
+
+        {dbTab.errorMessage && (
+          <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[11px] text-error">
+            {dbTab.errorMessage}
+          </div>
+        )}
+      </div>
+
+      {/* Live Workspace Stats */}
+      <div className="space-y-2 rounded-md border border-border bg-app p-3">
+        <div className="flex items-center gap-1.5 font-semibold text-text-primary">
+          <Database className="h-3.5 w-3.5 text-accent" />
+          <span>{t("dbPanel.workspaceStatus")}</span>
+        </div>
+        <dl className="grid grid-cols-3 gap-y-1.5 text-[11px]">
+          <dt className="text-text-muted">{t("dbPanel.activeNamespace")}</dt>
+          <dd className="col-span-2 truncate font-mono text-text-primary">
+            {ctx?.selectedNs || dbTab.database || "-"}
+          </dd>
+          <dt className="text-text-muted">{t("dbPanel.namespaceCount")}</dt>
+          <dd className="col-span-2 font-mono text-text-secondary">{dbTab.namespaces.length}</dd>
+          <dt className="text-text-muted">{t("dbPanel.objectCount")}</dt>
+          <dd className="col-span-2 font-mono text-text-secondary">{ctx?.objects.length ?? 0}</dd>
+          {ctx?.selectedObj && (
+            <>
+              <dt className="text-text-muted">{t("dbPanel.selectedObject")}</dt>
+              <dd className="col-span-2 truncate font-mono text-accent">
+                {ctx.selectedObj.name}
+              </dd>
+            </>
+          )}
+        </dl>
+      </div>
+
+      {/* Notes */}
+      {savedConn?.notes && (
+        <div className="select-text space-y-1.5 rounded-md border border-border bg-app p-3">
+          <div className="flex items-center gap-1.5 font-semibold text-text-primary">
+            <FileText className="h-3.5 w-3.5 text-accent" />
+            <span>{t("sessionModal.notes")}</span>
+          </div>
+          <p className="whitespace-pre-wrap text-[11px] text-text-secondary">{savedConn.notes}</p>
+        </div>
+      )}
+
+      {/* Actions */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void reconnectDbTab(activeTab.id)}
+          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-sm bg-accent py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          {t("common.reconnect")}
+        </button>
+        {savedConn && (
+          <button
+            type="button"
+            onClick={() => openDbModal(savedConn)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-sm border border-border bg-panel px-3 py-1.5 text-xs text-text-primary hover:bg-hover"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            {t("common.edit")}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};

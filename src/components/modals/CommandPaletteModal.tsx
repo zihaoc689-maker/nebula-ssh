@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpCircle,
   Columns2,
+  Database,
   FileCode2,
   FolderSync,
   Moon,
@@ -35,15 +36,18 @@ export const CommandPaletteModal: React.FC = () => {
   const open = useAppStore((s) => s.commandPaletteOpen);
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const sessions = useAppStore((s) => s.sessions);
+  const dbConnections = useAppStore((s) => s.dbConnections);
   const snippets = useAppStore((s) => s.snippets);
   const settings = useAppStore((s) => s.settings);
   const openSessionInTab = useAppStore((s) => s.openSessionInTab);
   const openSessionModal = useAppStore((s) => s.openSessionModal);
+  const openDbInTab = useAppStore((s) => s.openDbInTab);
+  const openDbModal = useAppStore((s) => s.openDbModal);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
-  const setBottomPanel = useAppStore((s) => s.setBottomPanel);
+  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setSshConfigImportOpen = useAppStore((s) => s.setSshConfigImportOpen);
@@ -72,6 +76,13 @@ export const CommandPaletteModal: React.FC = () => {
         category: t("palette.catAction"),
         icon: <Plus className="h-3.5 w-3.5 text-accent" />,
         run: () => openSessionModal(null),
+      },
+      {
+        id: "act:new-db",
+        label: t("db.paletteNewDb"),
+        category: t("db.paletteCat"),
+        icon: <Database className="h-3.5 w-3.5 text-accent" />,
+        run: () => openDbModal(null),
       },
       {
         id: "act:split-v",
@@ -123,7 +134,14 @@ export const CommandPaletteModal: React.FC = () => {
         label: t("palette.actToggleHistory"),
         category: t("palette.catAction"),
         icon: <Search className="h-3.5 w-3.5 text-accent" />,
-        run: () => setBottomPanel(true, "history"),
+        run: () => {
+          const active = useAppStore.getState().getActiveTab();
+          if (active?.kind === "database") {
+            setDbRightPanel(true, "dbHistory");
+          } else {
+            setRightPanel(true, "history");
+          }
+        },
       },
       {
         id: "act:import-ssh",
@@ -185,7 +203,16 @@ export const CommandPaletteModal: React.FC = () => {
       },
     }));
 
-    const all = [...sessionItems, ...snippetItems, ...actions];
+    const dbItems: PaletteItem[] = dbConnections.map((d) => ({
+      id: `db:${d.id}`,
+      label: `${t("common.connect")}: ${d.name}`,
+      sublabel: d.engine === "sqlite" ? d.filePath || d.database : `${d.engine} · ${d.host}:${d.port}`,
+      category: t("db.paletteCat"),
+      icon: <Database className="h-3.5 w-3.5 text-accent" />,
+      run: () => void openDbInTab(d),
+    }));
+
+    const all = [...sessionItems, ...dbItems, ...snippetItems, ...actions];
     const q = query.trim().toLowerCase();
     if (!q) return all.slice(0, 20);
     return all.filter(
@@ -198,15 +225,18 @@ export const CommandPaletteModal: React.FC = () => {
     t,
     query,
     sessions,
+    dbConnections,
     snippets,
     settings.theme,
     openSessionInTab,
     openSessionModal,
+    openDbInTab,
+    openDbModal,
     splitActiveTab,
     toggleSidebar,
     toggleBroadcast,
     setRightPanel,
-    setBottomPanel,
+    setDbRightPanel,
     setSettingsModalOpen,
     setUpdateModalOpen,
     setSshConfigImportOpen,

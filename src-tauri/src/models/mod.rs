@@ -236,6 +236,8 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_db_zoom")]
+    pub db_zoom: f32,
     pub default_reconnect_attempts: u32,
     pub default_reconnect_interval_ms: u64,
 }
@@ -269,6 +271,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_db_zoom() -> f32 {
+    1.0
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -292,6 +298,7 @@ impl Default for AppSettings {
             unified_terminal_style: false,
             language: default_language(),
             auto_check_updates: default_auto_check_updates(),
+            db_zoom: default_db_zoom(),
             default_reconnect_attempts: 3,
             default_reconnect_interval_ms: 2000,
         }
@@ -469,4 +476,132 @@ pub struct QuickConnectRequest {
     pub passphrase: Option<String>,
     pub cols: u32,
     pub rows: u32,
+}
+
+// ==================== Database Management Models ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DbEngine {
+    Mysql,
+    Mariadb,
+    Postgres,
+    Sqlite,
+    Clickhouse,
+    Redis,
+    Mongodb,
+    Elasticsearch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbConnection {
+    pub id: String,
+    pub name: String,
+    pub engine: DbEngine,
+    #[serde(default = "default_db_host")]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub database: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default)]
+    pub redis_db: i64,
+    #[serde(default)]
+    pub auth_source: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_db_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSecretInput {
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub server_version: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbConnectResponse {
+    pub connection_id: String,
+    pub server_version: Option<String>,
+    pub namespaces: Vec<DbNamespace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbNamespace {
+    pub name: String,
+    pub meta: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbObjectItem {
+    pub name: String,
+    pub kind: String,
+    pub namespace: String,
+    pub row_count: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub key_kind: Option<String>,
+    pub default_value: Option<String>,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub affected_rows: u64,
+    pub execution_ms: u64,
+    pub raw_json: Option<serde_json::Value>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisKeyDetail {
+    pub key: String,
+    pub key_type: String,
+    pub ttl_secs: i64,
+    pub value: serde_json::Value,
+    pub size_hint: Option<u64>,
 }

@@ -37,15 +37,16 @@ export const TopBar: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
 
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const activeTab = useAppStore((s) => s.getActiveTab());
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
-  const bottomPanelOpen = useAppStore((s) => s.bottomPanelOpen);
-  const bottomPanelTab = useAppStore((s) => s.bottomPanelTab);
+  const rightPanelTab = useAppStore((s) => s.rightPanelTab);
+  const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
   const settings = useAppStore((s) => s.settings);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
-  const setBottomPanel = useAppStore((s) => s.setBottomPanel);
+  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const openQuickConnect = useAppStore((s) => s.openQuickConnect);
-  const openSessionModal = useAppStore((s) => s.openSessionModal);
+  const setNewConnectionModalOpen = useAppStore((s) => s.setNewConnectionModalOpen);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
@@ -144,12 +145,12 @@ export const TopBar: React.FC = () => {
 
         <button
           type="button"
-          title={t("topbar.newSessionTip")}
-          onClick={() => openSessionModal(null)}
+          title={t("topbar.newConnectionTip")}
+          onClick={() => setNewConnectionModalOpen(true)}
           className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-white shadow-sm hover:bg-accent-hover"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>{t("topbar.newSession")}</span>
+          <span>{t("topbar.newConnection")}</span>
         </button>
       </div>
 
@@ -256,18 +257,27 @@ export const TopBar: React.FC = () => {
           <div className="mx-0.5 h-3.5 w-px bg-border" />
           <button
             type="button"
-            title={t("bottom.history")}
-            onClick={() =>
-              setBottomPanel(!(bottomPanelOpen && bottomPanelTab === "history"), "history")
-            }
+            title={activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
+            onClick={() => {
+              if (activeTab?.kind === "database") {
+                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbHistory"), "dbHistory");
+              } else {
+                setRightPanel(!(rightPanelOpen && rightPanelTab === "history"), "history");
+              }
+            }}
             className={`inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs ${
-              bottomPanelOpen && bottomPanelTab === "history"
+              rightPanelOpen &&
+              (activeTab?.kind === "database"
+                ? dbRightPanelTab === "dbHistory"
+                : rightPanelTab === "history")
                 ? "bg-hover text-accent"
                 : "text-text-secondary hover:bg-hover hover:text-text-primary"
             }`}
           >
             <History className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">{t("bottom.history")}</span>
+            <span className="hidden lg:inline">
+              {activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
+            </span>
           </button>
           <button
             type="button"

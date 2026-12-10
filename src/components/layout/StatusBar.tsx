@@ -1,6 +1,15 @@
 import React from "react";
-import { FolderSync, History, Info, Network, Radio } from "lucide-react";
+import {
+  Database,
+  FolderSync,
+  History,
+  Info,
+  Network,
+  Radio,
+  TableProperties,
+} from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { getDbEngineMeta } from "../../lib/dbEngines";
 import { useAppStore } from "../../store/useAppStore";
 import { ConnectionDot } from "../terminal/TerminalPane";
 
@@ -10,11 +19,14 @@ export const StatusBar: React.FC = () => {
   const activePane = useAppStore((s) => s.getActivePane());
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const rightPanelTab = useAppStore((s) => s.rightPanelTab);
+  const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
   const bottomPanelOpen = useAppStore((s) => s.bottomPanelOpen);
-  const bottomPanelTab = useAppStore((s) => s.bottomPanelTab);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
+  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const setBottomPanel = useAppStore((s) => s.setBottomPanel);
   const portForwardsByConn = useAppStore((s) => s.portForwardsByConn);
+
+  const isDbActive = activeTab?.kind === "database";
 
   const activeForwardsCount = activePane
     ? (portForwardsByConn[activePane.connectionId] ?? []).filter(
@@ -59,6 +71,28 @@ export const StatusBar: React.FC = () => {
               </span>
             )}
           </>
+        ) : activeTab?.kind === "database" && activeTab.dbTab ? (
+          <>
+            <div className="flex items-center gap-1.5">
+              <Database
+                className="h-3 w-3 shrink-0"
+                style={{ color: getDbEngineMeta(activeTab.dbTab.engine).badgeColor }}
+              />
+              <span className="font-medium text-text-primary">
+                {getDbEngineMeta(activeTab.dbTab.engine).name} ·{" "}
+                {activeTab.dbTab.state === "connected"
+                  ? t("conn.connected")
+                  : activeTab.dbTab.state === "connecting"
+                    ? t("conn.connecting")
+                    : t("conn.disconnected")}
+              </span>
+            </div>
+            <span className="truncate text-text-muted">
+              {activeTab.dbTab.engine === "sqlite"
+                ? activeTab.dbTab.filePath
+                : `${activeTab.dbTab.host}:${activeTab.dbTab.port}`}
+            </span>
+          </>
         ) : (
           <span className="text-text-muted">{t("status.noActiveSession")}</span>
         )}
@@ -68,28 +102,11 @@ export const StatusBar: React.FC = () => {
       <div className="flex items-center gap-1">
         <button
           type="button"
-          onClick={() =>
-            setBottomPanel(!(bottomPanelOpen && bottomPanelTab === "history"), "history")
-          }
-          className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-            bottomPanelOpen && bottomPanelTab === "history"
-              ? "bg-hover text-accent"
-              : "hover:bg-hover hover:text-text-primary"
-          }`}
-        >
-          <History className="h-3 w-3" />
-          <span>{t("status.historyBtn")}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setBottomPanel(!(bottomPanelOpen && bottomPanelTab === "broadcast"), "broadcast")
-          }
+          onClick={() => setBottomPanel(!bottomPanelOpen, "broadcast")}
           className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
             activeTab?.broadcastEnabled
               ? "bg-warning/20 text-warning"
-              : bottomPanelOpen && bottomPanelTab === "broadcast"
+              : bottomPanelOpen
                 ? "bg-hover text-accent"
                 : "hover:bg-hover hover:text-text-primary"
           }`}
@@ -104,57 +121,123 @@ export const StatusBar: React.FC = () => {
 
         <div className="mx-1 h-3 w-px bg-border" />
 
-        <button
-          type="button"
-          onClick={() => setRightPanel(!(rightPanelOpen && rightPanelTab === "sftp"), "sftp")}
-          className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-            rightPanelOpen && rightPanelTab === "sftp"
-              ? "bg-hover text-accent"
-              : "hover:bg-hover hover:text-text-primary"
-          }`}
-        >
-          <FolderSync className="h-3 w-3" />
-          <span>{t("status.sftpBtn")}</span>
-        </button>
+        {isDbActive ? (
+          <>
+            <button
+              type="button"
+              onClick={() =>
+                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbSchema"), "dbSchema")
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && dbRightPanelTab === "dbSchema"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <TableProperties className="h-3 w-3" />
+              <span>{t("right.dbSchema")}</span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() =>
-            setRightPanel(
-              !(rightPanelOpen && rightPanelTab === "portForward"),
-              "portForward"
-            )
-          }
-          className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-            rightPanelOpen && rightPanelTab === "portForward"
-              ? "bg-hover text-accent"
-              : "hover:bg-hover hover:text-text-primary"
-          }`}
-        >
-          <Network className="h-3 w-3" />
-          <span>
-            {t("status.portForwardBtn")}
-            {activeForwardsCount > 0 ? ` (${activeForwardsCount})` : ""}
-          </span>
-        </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbHistory"), "dbHistory")
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && dbRightPanelTab === "dbHistory"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <History className="h-3 w-3" />
+              <span>{t("right.dbHistory")}</span>
+            </button>
 
-        <button
-          type="button"
-          onClick={() =>
-            setRightPanel(
-              !(rightPanelOpen && rightPanelTab === "connectionInfo"),
-              "connectionInfo"
-            )
-          }
-          className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-            rightPanelOpen && rightPanelTab === "connectionInfo"
-              ? "bg-hover text-accent"
-              : "hover:bg-hover hover:text-text-primary"
-          }`}
-        >
-          <Info className="h-3 w-3" />
-          <span>{t("right.connectionInfo")}</span>
-        </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbInfo"), "dbInfo")
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && dbRightPanelTab === "dbInfo"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <Info className="h-3 w-3" />
+              <span>{t("right.dbInfo")}</span>
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => setRightPanel(!(rightPanelOpen && rightPanelTab === "sftp"), "sftp")}
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && rightPanelTab === "sftp"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <FolderSync className="h-3 w-3" />
+              <span>{t("status.sftpBtn")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRightPanel(
+                  !(rightPanelOpen && rightPanelTab === "portForward"),
+                  "portForward"
+                )
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && rightPanelTab === "portForward"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <Network className="h-3 w-3" />
+              <span>
+                {t("status.portForwardBtn")}
+                {activeForwardsCount > 0 ? ` (${activeForwardsCount})` : ""}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRightPanel(!(rightPanelOpen && rightPanelTab === "history"), "history")
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && rightPanelTab === "history"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <History className="h-3 w-3" />
+              <span>{t("right.history")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRightPanel(
+                  !(rightPanelOpen && rightPanelTab === "connectionInfo"),
+                  "connectionInfo"
+                )
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && rightPanelTab === "connectionInfo"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <Info className="h-3 w-3" />
+              <span>{t("right.connectionInfo")}</span>
+            </button>
+          </>
+        )}
       </div>
     </footer>
   );

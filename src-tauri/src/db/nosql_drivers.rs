@@ -1,0 +1,1174 @@
+use std::time::{Duration, Instant};
+
+use mongodb::bson::{self, doc, Document};
+use futures_util::TryStreamExt;
+use mongodb::options::{ClientOptions, Credential, FindOptions};
+use serde_json::{json, Value};
+
+use crate::db::sql_drivers::build_http_client;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbTestResult,
+    RedisKeyDetail,
+};
+
+// ==================== Redis ====================
+
+pub fn build_redis_client(
+    conn: &DbConnection,
+    password: Option<&str>,
+) -> AppResult<redis::Client> {
+    let scheme = if conn.use_tls { "rediss" } else { "redis" };
+    let port = if conn.port == 0 { 6379 } else { conn.port };
+    let auth_part = match (
+        conn.username.trim().is_empty(),
+        password.filter(|p| !p.is_empty()),
+    ) {
+        (true, None) => String::new(),
+        (true, Some(pw)) => format!(":{}@", url_encode(pw)),
+        (false, None) => format!("{}@", url_encode(conn.username.trim())),
+        (false, Some(pw)) => format!("{}:{}@", url_encode(conn.username.trim()), url_encode(pw)),
+    };
+    let url = format!(
+        "{}://{}{}:{}/{}",
+        scheme,
+        auth_part,
+        conn.host.trim(),
+        port,
+        conn.redis_db.max(0)
+    );
+    redis::Client::open(url).map_err(|e| AppError::Db(format!("Invalid Redis config: {}", e)))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+pub fn tokenize_redis_command(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                in_quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            in_quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+pub fn redis_value_to_json(val: redis::Value) -> Value {
+    match val {
+        redis::Value::Nil => Value::Null,
+        redis::Value::Int(i) => json!(i),
+        redis::Value::BulkString(bytes) => Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+        redis::Value::SimpleString(s) => Value::String(s),
+        redis::Value::Okay => Value::String("OK".to_string()),
+        redis::Value::Double(f) => json!(f),
+        redis::Value::Boolean(b) => Value::Bool(b),
+        redis::Value::VerbatimString { text, .. } => Value::String(text),
+        redis::Value::BigNumber(n) => Value::String(n.to_string()),
+        redis::Value::Array(arr) | redis::Value::Set(arr) => {
+            Value::Array(arr.into_iter().map(redis_value_to_json).collect())
+        }
+        redis::Value::Map(pairs) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in pairs {
+                let key_str = match redis_value_to_json(k) {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                map.insert(key_str, redis_value_to_json(v));
+            }
+            Value::Object(map)
+        }
+        redis::Value::Attribute { data, .. } => redis_value_to_json(*data),
+        redis::Value::Push { kind, data } => json!({
+            "kind": format!("{:?}", kind),
+            "data": data.into_iter().map(redis_value_to_json).collect::<Vec<_>>()
+        }),
+        redis::Value::ServerError(e) => Value::String(format!("ERR: {:?}", e)),
+    }
+}
+
+pub async fn test_redis(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+    let start = Instant::now();
+    let client = match build_redis_client(conn, password) {
+        Ok(c) => c,
+        Err(e) => {
+            return DbTestResult {
+                ok: false,
+                latency_ms: 0,
+                server_version: None,
+                message: e.to_string(),
+            }
+        }
+    };
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.get_multiplexed_async_connection(),
+    )
+    .await;
+    match res {
+        Ok(Ok(mut c)) => {
+            let pong: Result<String, _> = redis::cmd("PING").query_async(&mut c).await;
+            let info: Result<String, _> = redis::cmd("INFO").arg("server").query_async(&mut c).await;
+            let version = info.ok().and_then(|txt| {
+                txt.lines()
+                    .find(|l| l.starts_with("redis_version:"))
+                    .map(|l| format!("Redis {}", l.trim_start_matches("redis_version:").trim()))
+            });
+            let ms = start.elapsed().as_millis() as u64;
+            match pong {
+                Ok(_) => DbTestResult {
+                    ok: true,
+                    latency_ms: ms,
+                    server_version: version.clone(),
+                    message: format!(
+                        "Connected ({} ms) — {}",
+                        ms,
+                        version.unwrap_or_else(|| "PONG".to_string())
+                    ),
+                },
+                Err(e) => DbTestResult {
+                    ok: false,
+                    latency_ms: ms,
+                    server_version: None,
+                    message: e.to_string(),
+                },
+            }
+        }
+        Ok(Err(e)) => DbTestResult {
+            ok: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            server_version: None,
+            message: e.to_string(),
+        },
+        Err(_) => DbTestResult {
+            ok: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            server_version: None,
+            message: "Redis connection timed out".to_string(),
+        },
+    }
+}
+
+pub async fn redis_server_version(client: &redis::Client) -> Option<String> {
+    let mut c = client.get_multiplexed_async_connection().await.ok()?;
+    let info: String = redis::cmd("INFO").arg("server").query_async(&mut c).await.ok()?;
+    info.lines()
+        .find(|l| l.starts_with("redis_version:"))
+        .map(|l| format!("Redis {}", l.trim_start_matches("redis_version:").trim()))
+}
+
+pub async fn redis_list_namespaces(client: &redis::Client) -> AppResult<Vec<DbNamespace>> {
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let keyspace: String = redis::cmd("INFO")
+        .arg("keyspace")
+        .query_async(&mut c)
+        .await
+        .unwrap_or_default();
+    let mut counts = std::collections::HashMap::<i64, String>::new();
+    for line in keyspace.lines() {
+        if let Some(rest) = line.strip_prefix("db") {
+            if let Some((idx_s, stats)) = rest.split_once(':') {
+                if let Ok(idx) = idx_s.parse::<i64>() {
+                    let keys_part = stats.split(',').next().unwrap_or(stats).trim();
+                    counts.insert(idx, keys_part.to_string());
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(16);
+    for i in 0..16 {
+        out.push(DbNamespace {
+            name: format!("db{}", i),
+            meta: counts.remove(&i),
+        });
+    }
+    Ok(out)
+}
+
+async fn select_redis_db(c: &mut redis::aio::MultiplexedConnection, ns: &str) -> AppResult<()> {
+    let db_num: i64 = ns
+        .trim()
+        .trim_start_matches("db")
+        .parse()
+        .unwrap_or(0)
+        .max(0);
+    let _: () = redis::cmd("SELECT")
+        .arg(db_num)
+        .query_async(c)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub async fn redis_scan_keys(
+    client: &redis::Client,
+    namespace: &str,
+    pattern: &str,
+    limit: usize,
+) -> AppResult<Vec<DbObjectItem>> {
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    select_redis_db(&mut c, namespace).await?;
+
+    let pat = if pattern.trim().is_empty() {
+        "*"
+    } else {
+        pattern.trim()
+    };
+    let mut cursor: u64 = 0;
+    let mut keys: Vec<String> = Vec::new();
+    let cap = limit.clamp(10, 500);
+
+    for _ in 0..20 {
+        let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pat)
+            .arg("COUNT")
+            .arg(100)
+            .query_async(&mut c)
+            .await
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        for k in batch {
+            keys.push(k);
+            if keys.len() >= cap {
+                break;
+            }
+        }
+        cursor = next_cursor;
+        if cursor == 0 || keys.len() >= cap {
+            break;
+        }
+    }
+    keys.sort();
+
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let ktype: String = redis::cmd("TYPE")
+            .arg(&key)
+            .query_async(&mut c)
+            .await
+            .unwrap_or_else(|_| "unknown".to_string());
+        out.push(DbObjectItem {
+            name: key,
+            kind: "key".to_string(),
+            namespace: namespace.to_string(),
+            row_count: None,
+            size_bytes: None,
+            extra: Some(ktype),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn redis_get_key_detail(
+    client: &redis::Client,
+    namespace: &str,
+    key: &str,
+) -> AppResult<RedisKeyDetail> {
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    select_redis_db(&mut c, namespace).await?;
+
+    let key_type: String = redis::cmd("TYPE")
+        .arg(key)
+        .query_async(&mut c)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let ttl_secs: i64 = redis::cmd("TTL")
+        .arg(key)
+        .query_async(&mut c)
+        .await
+        .unwrap_or(-1);
+
+    let (value, size_hint) = match key_type.as_str() {
+        "string" => {
+            let v: Option<String> = redis::cmd("GET")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let len = v.as_ref().map(|s| s.len() as u64);
+            (v.map(Value::String).unwrap_or(Value::Null), len)
+        }
+        "hash" => {
+            let pairs: Vec<(String, String)> = redis::cmd("HGETALL")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let len = pairs.len() as u64;
+            let mut map = serde_json::Map::new();
+            for (k, v) in pairs {
+                map.insert(k, Value::String(v));
+            }
+            (Value::Object(map), Some(len))
+        }
+        "list" => {
+            let items: Vec<String> = redis::cmd("LRANGE")
+                .arg(key)
+                .arg(0)
+                .arg(499)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let len: u64 = redis::cmd("LLEN")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(items.len() as u64);
+            (
+                Value::Array(items.into_iter().map(Value::String).collect()),
+                Some(len),
+            )
+        }
+        "set" => {
+            let items: Vec<String> = redis::cmd("SMEMBERS")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let len = items.len() as u64;
+            (
+                Value::Array(items.into_iter().map(Value::String).collect()),
+                Some(len),
+            )
+        }
+        "zset" => {
+            let items: Vec<(String, f64)> = redis::cmd("ZRANGE")
+                .arg(key)
+                .arg(0)
+                .arg(499)
+                .arg("WITHSCORES")
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let len = items.len() as u64;
+            (
+                Value::Array(
+                    items
+                        .into_iter()
+                        .map(|(m, s)| json!({ "member": m, "score": s }))
+                        .collect(),
+                ),
+                Some(len),
+            )
+        }
+        _ => (Value::Null, None),
+    };
+
+    Ok(RedisKeyDetail {
+        key: key.to_string(),
+        key_type,
+        ttl_secs,
+        value,
+        size_hint,
+    })
+}
+
+pub async fn redis_set_key(
+    client: &redis::Client,
+    namespace: &str,
+    key: &str,
+    key_type: &str,
+    value: Value,
+    ttl_secs: Option<i64>,
+) -> AppResult<()> {
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    select_redis_db(&mut c, namespace).await?;
+
+    match key_type {
+        "string" => {
+            let s = match value {
+                Value::String(v) => v,
+                other => other.to_string(),
+            };
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg(s)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+        }
+        "hash" => {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| AppError::InvalidInput("Hash value must be a JSON object".into()))?;
+            let _: () = redis::cmd("DEL")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if !obj.is_empty() {
+                let mut cmd = redis::cmd("HSET");
+                cmd.arg(key);
+                for (f, v) in obj {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    cmd.arg(f).arg(s);
+                }
+                let _: () = cmd
+                    .query_async(&mut c)
+                    .await
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+            }
+        }
+        "list" => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| AppError::InvalidInput("List value must be a JSON array".into()))?;
+            let _: () = redis::cmd("DEL")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if !arr.is_empty() {
+                let mut cmd = redis::cmd("RPUSH");
+                cmd.arg(key);
+                for item in arr {
+                    let s = match item {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    cmd.arg(s);
+                }
+                let _: () = cmd
+                    .query_async(&mut c)
+                    .await
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+            }
+        }
+        "set" => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| AppError::InvalidInput("Set value must be a JSON array".into()))?;
+            let _: () = redis::cmd("DEL")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if !arr.is_empty() {
+                let mut cmd = redis::cmd("SADD");
+                cmd.arg(key);
+                for item in arr {
+                    let s = match item {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    cmd.arg(s);
+                }
+                let _: () = cmd
+                    .query_async(&mut c)
+                    .await
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+            }
+        }
+        "zset" => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "ZSet value must be a JSON array of {member, score}".into(),
+                    )
+                })?;
+            let _: () = redis::cmd("DEL")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if !arr.is_empty() {
+                let mut cmd = redis::cmd("ZADD");
+                cmd.arg(key);
+                for item in arr {
+                    let score = item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+                    let member = item
+                        .get("member")
+                        .map(|m| match m {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    cmd.arg(score).arg(member);
+                }
+                let _: () = cmd
+                    .query_async(&mut c)
+                    .await
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+            }
+        }
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported Redis key type: {}",
+                other
+            )))
+        }
+    }
+
+    if let Some(ttl) = ttl_secs {
+        if ttl > 0 {
+            let _: () = redis::cmd("EXPIRE")
+                .arg(key)
+                .arg(ttl)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+        } else {
+            let _: () = redis::cmd("PERSIST")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(());
+        }
+    }
+    Ok(())
+}
+
+pub async fn redis_delete_key(
+    client: &redis::Client,
+    namespace: &str,
+    key: &str,
+) -> AppResult<u64> {
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    select_redis_db(&mut c, namespace).await?;
+    let deleted: u64 = redis::cmd("DEL")
+        .arg(key)
+        .query_async(&mut c)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(deleted)
+}
+
+pub async fn redis_exec_command(
+    client: &redis::Client,
+    namespace: &str,
+    command_line: &str,
+) -> AppResult<DbQueryResult> {
+    let start = Instant::now();
+    let tokens = tokenize_redis_command(command_line);
+    if tokens.is_empty() {
+        return Err(AppError::InvalidInput("Empty Redis command".into()));
+    }
+    let mut c = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    select_redis_db(&mut c, namespace).await?;
+
+    let mut cmd = redis::cmd(&tokens[0]);
+    for arg in &tokens[1..] {
+        cmd.arg(arg);
+    }
+    let raw_val: redis::Value = cmd
+        .query_async(&mut c)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let json_val = redis_value_to_json(raw_val);
+
+    Ok(DbQueryResult {
+        columns: vec!["result".to_string()],
+        rows: vec![vec![json_val.clone()]],
+        affected_rows: 1,
+        execution_ms: start.elapsed().as_millis() as u64,
+        raw_json: Some(json_val),
+        message: None,
+    })
+}
+
+// ==================== MongoDB ====================
+
+pub async fn connect_mongo_client(
+    conn: &DbConnection,
+    password: Option<&str>,
+) -> AppResult<mongodb::Client> {
+    let port = if conn.port == 0 { 27017 } else { conn.port };
+    let uri = if conn.host.starts_with("mongodb://") || conn.host.starts_with("mongodb+srv://") {
+        conn.host.clone()
+    } else {
+        format!("mongodb://{}:{}", conn.host.trim(), port)
+    };
+    let mut opts = ClientOptions::parse(&uri)
+        .await
+        .map_err(|e| AppError::Db(format!("Invalid MongoDB URI: {}", e)))?;
+    opts.connect_timeout = Some(Duration::from_secs(10));
+    opts.server_selection_timeout = Some(Duration::from_secs(10));
+
+    if !conn.username.trim().is_empty() {
+        let mut cred = Credential::default();
+        cred.username = Some(conn.username.trim().to_string());
+        cred.password = password.filter(|p| !p.is_empty()).map(|s| s.to_string());
+        if let Some(src) = conn.auth_source.as_deref().filter(|s| !s.trim().is_empty()) {
+            cred.source = Some(src.trim().to_string());
+        }
+        opts.credential = Some(cred);
+    }
+    if conn.use_tls {
+        opts.tls = Some(mongodb::options::Tls::Enabled(
+            mongodb::options::TlsOptions::default(),
+        ));
+    }
+
+    mongodb::Client::with_options(opts)
+        .map_err(|e| AppError::Db(format!("MongoDB client error: {}", e)))
+}
+
+pub async fn test_mongo(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+    let start = Instant::now();
+    match connect_mongo_client(conn, password).await {
+        Ok(client) => {
+            let db_name = if conn.database.trim().is_empty() {
+                "admin"
+            } else {
+                conn.database.trim()
+            };
+            let ping = client.database(db_name).run_command(doc! { "ping": 1 }).await;
+            let build = client
+                .database("admin")
+                .run_command(doc! { "buildInfo": 1 })
+                .await
+                .ok()
+                .and_then(|d| d.get_str("version").ok().map(|v| format!("MongoDB {}", v)));
+            let ms = start.elapsed().as_millis() as u64;
+            match ping {
+                Ok(_) => DbTestResult {
+                    ok: true,
+                    latency_ms: ms,
+                    server_version: build.clone(),
+                    message: format!(
+                        "Connected ({} ms) — {}",
+                        ms,
+                        build.unwrap_or_else(|| "MongoDB".to_string())
+                    ),
+                },
+                Err(e) => DbTestResult {
+                    ok: false,
+                    latency_ms: ms,
+                    server_version: None,
+                    message: e.to_string(),
+                },
+            }
+        }
+        Err(e) => DbTestResult {
+            ok: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            server_version: None,
+            message: e.to_string(),
+        },
+    }
+}
+
+pub async fn mongo_server_version(client: &mongodb::Client) -> Option<String> {
+    client
+        .database("admin")
+        .run_command(doc! { "buildInfo": 1 })
+        .await
+        .ok()
+        .and_then(|d| d.get_str("version").ok().map(|v| format!("MongoDB {}", v)))
+}
+
+pub async fn mongo_list_namespaces(
+    client: &mongodb::Client,
+    default_db: &str,
+) -> AppResult<Vec<DbNamespace>> {
+    match client.list_database_names().await {
+        Ok(names) => Ok(names
+            .into_iter()
+            .map(|name| DbNamespace { name, meta: None })
+            .collect()),
+        Err(_) if !default_db.trim().is_empty() => Ok(vec![DbNamespace {
+            name: default_db.trim().to_string(),
+            meta: None,
+        }]),
+        Err(e) => Err(AppError::Db(e.to_string())),
+    }
+}
+
+pub async fn mongo_list_collections(
+    client: &mongodb::Client,
+    db_name: &str,
+) -> AppResult<Vec<DbObjectItem>> {
+    let names = client
+        .database(db_name)
+        .list_collection_names()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(names
+        .into_iter()
+        .map(|name| DbObjectItem {
+            name,
+            kind: "collection".to_string(),
+            namespace: db_name.to_string(),
+            row_count: None,
+            size_bytes: None,
+            extra: None,
+        })
+        .collect())
+}
+
+pub async fn mongo_find_documents(
+    client: &mongodb::Client,
+    db_name: &str,
+    coll_name: &str,
+    filter_json: Option<&str>,
+    limit: i64,
+    skip: u64,
+) -> AppResult<DbQueryResult> {
+    let start = Instant::now();
+    let filter_doc: Document = match filter_json.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|e| AppError::InvalidInput(format!("Invalid JSON filter: {}", e)))?;
+            bson::to_document(&val)
+                .map_err(|e| AppError::InvalidInput(format!("BSON conversion failed: {}", e)))?
+        }
+        None => doc! {},
+    };
+
+    let coll = client.database(db_name).collection::<Document>(coll_name);
+    let opts = FindOptions::builder()
+        .limit(limit.clamp(1, 500))
+        .skip(skip)
+        .build();
+    let mut cursor = coll
+        .find(filter_doc)
+        .with_options(opts)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+
+    let mut docs_json: Vec<Value> = Vec::new();
+    while let Some(d) = cursor
+        .try_next()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?
+    {
+        let j = serde_json::to_value(&d).unwrap_or(Value::Null);
+        docs_json.push(j);
+    }
+
+    let columns = collect_json_columns(&docs_json);
+    let rows = json_docs_to_rows(&docs_json, &columns);
+    let count = docs_json.len() as u64;
+
+    Ok(DbQueryResult {
+        columns,
+        rows,
+        affected_rows: count,
+        execution_ms: start.elapsed().as_millis() as u64,
+        raw_json: Some(Value::Array(docs_json)),
+        message: None,
+    })
+}
+
+pub async fn mongo_insert_document(
+    client: &mongodb::Client,
+    db_name: &str,
+    coll_name: &str,
+    doc_json: &str,
+) -> AppResult<Value> {
+    let val: Value = serde_json::from_str(doc_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid JSON document: {}", e)))?;
+    let document = bson::to_document(&val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid BSON document: {}", e)))?;
+    let res = client
+        .database(db_name)
+        .collection::<Document>(coll_name)
+        .insert_one(document)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(serde_json::to_value(&res.inserted_id).unwrap_or(Value::Null))
+}
+
+pub async fn mongo_update_document(
+    client: &mongodb::Client,
+    db_name: &str,
+    coll_name: &str,
+    filter_json: &str,
+    replacement_json: &str,
+) -> AppResult<u64> {
+    let filter_val: Value = serde_json::from_str(filter_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid filter JSON: {}", e)))?;
+    let filter = bson::to_document(&filter_val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid filter BSON: {}", e)))?;
+
+    let repl_val: Value = serde_json::from_str(replacement_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid document JSON: {}", e)))?;
+    let mut repl = bson::to_document(&repl_val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid document BSON: {}", e)))?;
+    repl.remove("_id");
+
+    let res = client
+        .database(db_name)
+        .collection::<Document>(coll_name)
+        .replace_one(filter, repl)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(res.modified_count)
+}
+
+pub async fn mongo_delete_document(
+    client: &mongodb::Client,
+    db_name: &str,
+    coll_name: &str,
+    filter_json: &str,
+) -> AppResult<u64> {
+    let filter_val: Value = serde_json::from_str(filter_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid filter JSON: {}", e)))?;
+    let filter = bson::to_document(&filter_val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid filter BSON: {}", e)))?;
+    let res = client
+        .database(db_name)
+        .collection::<Document>(coll_name)
+        .delete_one(filter)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    Ok(res.deleted_count)
+}
+
+pub async fn mongo_run_query(
+    client: &mongodb::Client,
+    db_name: &str,
+    query_json: &str,
+) -> AppResult<DbQueryResult> {
+    let start = Instant::now();
+    let val: Value = serde_json::from_str(query_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid JSON command: {}", e)))?;
+    let cmd_doc = bson::to_document(&val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid BSON command: {}", e)))?;
+    let res = client
+        .database(db_name)
+        .run_command(cmd_doc)
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let json_res = serde_json::to_value(&res).unwrap_or(Value::Null);
+    Ok(DbQueryResult {
+        columns: vec!["result".to_string()],
+        rows: vec![vec![json_res.clone()]],
+        affected_rows: 1,
+        execution_ms: start.elapsed().as_millis() as u64,
+        raw_json: Some(json_res),
+        message: None,
+    })
+}
+
+// ==================== Elasticsearch / OpenSearch ====================
+
+pub fn es_base_url(conn: &DbConnection) -> String {
+    if conn.host.starts_with("http://") || conn.host.starts_with("https://") {
+        return conn.host.trim_end_matches('/').to_string();
+    }
+    let scheme = if conn.use_tls { "https" } else { "http" };
+    let port = if conn.port == 0 { 9200 } else { conn.port };
+    format!("{}://{}:{}", scheme, conn.host.trim(), port)
+}
+
+pub async fn es_send_request(
+    client: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+    password: Option<&str>,
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+) -> AppResult<DbQueryResult> {
+    let start = Instant::now();
+    let clean_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{}", path)
+    };
+    let url = format!("{}{}", base_url.trim_end_matches('/'), clean_path);
+    let http_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|_| AppError::InvalidInput(format!("Invalid HTTP method: {}", method)))?;
+
+    let mut req = client.request(http_method, &url);
+    if !username.trim().is_empty() {
+        req = req.basic_auth(username.trim(), password);
+    } else if let Some(api_key) = password.filter(|p| !p.is_empty()) {
+        req = req.header("Authorization", format!("ApiKey {}", api_key));
+    }
+    if let Some(body) = body_json.filter(|b| !b.trim().is_empty()) {
+        req = req
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::Db(format!("Elasticsearch request failed: {}", e)))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    if !status.is_success() {
+        return Err(AppError::Db(format!("HTTP {}: {}", status, text)));
+    }
+
+    let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text));
+    // If this is a standard _search response with hits.hits, also render as table rows!
+    if let Some(hits) = parsed
+        .get("hits")
+        .and_then(|h| h.get("hits"))
+        .and_then(|h| h.as_array())
+    {
+        let flat_docs: Vec<Value> = hits
+            .iter()
+            .map(|hit| {
+                let mut obj = serde_json::Map::new();
+                if let Some(id) = hit.get("_id") {
+                    obj.insert("_id".to_string(), id.clone());
+                }
+                if let Some(idx) = hit.get("_index") {
+                    obj.insert("_index".to_string(), idx.clone());
+                }
+                if let Some(src) = hit.get("_source").and_then(|s| s.as_object()) {
+                    for (k, v) in src {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        let columns = collect_json_columns(&flat_docs);
+        let rows = json_docs_to_rows(&flat_docs, &columns);
+        let count = flat_docs.len() as u64;
+        return Ok(DbQueryResult {
+            columns,
+            rows,
+            affected_rows: count,
+            execution_ms: start.elapsed().as_millis() as u64,
+            raw_json: Some(parsed),
+            message: None,
+        });
+    }
+
+    Ok(DbQueryResult {
+        columns: vec!["response".to_string()],
+        rows: vec![vec![parsed.clone()]],
+        affected_rows: 1,
+        execution_ms: start.elapsed().as_millis() as u64,
+        raw_json: Some(parsed),
+        message: None,
+    })
+}
+
+pub async fn test_es(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+    let start = Instant::now();
+    let client = match build_http_client(12) {
+        Ok(c) => c,
+        Err(e) => {
+            return DbTestResult {
+                ok: false,
+                latency_ms: 0,
+                server_version: None,
+                message: e.to_string(),
+            }
+        }
+    };
+    let base = es_base_url(conn);
+    match es_send_request(&client, &base, &conn.username, password, "GET", "/", None).await {
+        Ok(res) => {
+            let ver = res
+                .raw_json
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(|v| v.get("number"))
+                .and_then(|n| n.as_str())
+                .map(|n| format!("Elasticsearch {}", n));
+            let ms = start.elapsed().as_millis() as u64;
+            DbTestResult {
+                ok: true,
+                latency_ms: ms,
+                server_version: ver.clone(),
+                message: format!(
+                    "Connected ({} ms) — {}",
+                    ms,
+                    ver.unwrap_or_else(|| "Elasticsearch".to_string())
+                ),
+            }
+        }
+        Err(e) => DbTestResult {
+            ok: false,
+            latency_ms: start.elapsed().as_millis() as u64,
+            server_version: None,
+            message: e.to_string(),
+        },
+    }
+}
+
+pub async fn es_list_indices(
+    client: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+    password: Option<&str>,
+) -> AppResult<Vec<DbObjectItem>> {
+    let res = es_send_request(
+        client,
+        base_url,
+        username,
+        password,
+        "GET",
+        "/_cat/indices?format=json&bytes=b",
+        None,
+    )
+    .await?;
+    let arr = res
+        .raw_json
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut items: Vec<DbObjectItem> = arr
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.get("index")?.as_str()?.to_string();
+            let docs = item
+                .get("docs.count")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok());
+            let size = item
+                .get("store.size")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok());
+            let health = item.get("health").and_then(|v| v.as_str()).map(String::from);
+            Some(DbObjectItem {
+                name,
+                kind: "index".to_string(),
+                namespace: "indices".to_string(),
+                row_count: docs,
+                size_bytes: size,
+                extra: health,
+            })
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(items)
+}
+
+pub async fn es_describe_index(
+    client: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+    password: Option<&str>,
+    index: &str,
+) -> AppResult<Vec<DbColumnInfo>> {
+    let path = format!("/{}/_mapping", index);
+    let res = es_send_request(client, base_url, username, password, "GET", &path, None).await?;
+    let mut cols = Vec::new();
+    if let Some(root) = res.raw_json.as_ref().and_then(|v| v.as_object()) {
+        if let Some((_, idx_obj)) = root.iter().next() {
+            if let Some(props) = idx_obj
+                .get("mappings")
+                .and_then(|m| m.get("properties"))
+                .and_then(|p| p.as_object())
+            {
+                for (field, def) in props {
+                    let dtype = def
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("object")
+                        .to_string();
+                    cols.push(DbColumnInfo {
+                        name: field.clone(),
+                        data_type: dtype,
+                        nullable: true,
+                        key_kind: None,
+                        default_value: None,
+                        extra: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(cols)
+}
+
+// ==================== Shared JSON Table Helpers ====================
+
+fn collect_json_columns(docs: &[Value]) -> Vec<String> {
+    let mut cols = Vec::new();
+    for doc in docs.iter().take(50) {
+        if let Some(map) = doc.as_object() {
+            for k in map.keys() {
+                if !cols.contains(k) {
+                    cols.push(k.clone());
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn json_docs_to_rows(docs: &[Value], columns: &[String]) -> Vec<Vec<Value>> {
+    docs.iter()
+        .map(|doc| {
+            columns
+                .iter()
+                .map(|col| doc.get(col).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenizes_redis_cli_quotes() {
+        assert_eq!(
+            tokenize_redis_command("SET \"user:1\" 'hello world' EX 60"),
+            vec!["SET", "user:1", "hello world", "EX", "60"]
+        );
+        assert_eq!(
+            tokenize_redis_command("HSET myhash field \"a \\\"quoted\\\" val\""),
+            vec!["HSET", "myhash", "field", "a \"quoted\" val"]
+        );
+    }
+}
