@@ -312,17 +312,6 @@ export const SnippetList: React.FC = () => {
                   <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
                     <button
                       type="button"
-                      title={t("dbPanel.runNow")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRunSnippet(sn, true);
-                      }}
-                      className="rounded-sm p-1 text-success hover:bg-panel"
-                    >
-                      <Play className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
                       title={t("common.edit")}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -342,6 +331,18 @@ export const SnippetList: React.FC = () => {
                       className="hidden rounded-sm p-1 text-text-muted hover:bg-panel hover:text-error group-hover:inline-flex"
                     >
                       <Trash2 className="h-3 w-3" />
+                    </button>
+                    <span className="mx-0.5 hidden h-3 w-px bg-border group-hover:inline-block" />
+                    <button
+                      type="button"
+                      title={t("dbPanel.runNow")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRunSnippet(sn, true);
+                      }}
+                      className="rounded-sm p-1 text-success hover:bg-panel"
+                    >
+                      <Play className="h-3 w-3" />
                     </button>
                   </div>
                 </div>
@@ -392,16 +393,11 @@ export const SnippetList: React.FC = () => {
                   <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
                     <button
                       type="button"
-                      title={t("snippet.runTip")}
-                      onClick={() => handleRunSnippet(sn, true)}
-                      className="rounded-sm p-1 text-success hover:bg-panel"
-                    >
-                      <Play className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
                       title={t("common.edit")}
-                      onClick={() => openSnippetModal(sn)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSnippetModal(sn);
+                      }}
                       className="hidden rounded-sm p-1 text-text-muted hover:bg-panel hover:text-text-primary group-hover:inline-flex"
                     >
                       <Pencil className="h-3 w-3" />
@@ -409,10 +405,25 @@ export const SnippetList: React.FC = () => {
                     <button
                       type="button"
                       title={t("common.delete")}
-                      onClick={() => handleDeleteSnippet(sn)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteSnippet(sn);
+                      }}
                       className="hidden rounded-sm p-1 text-text-muted hover:bg-panel hover:text-error group-hover:inline-flex"
                     >
                       <Trash2 className="h-3 w-3" />
+                    </button>
+                    <span className="mx-0.5 hidden h-3 w-px bg-border group-hover:inline-block" />
+                    <button
+                      type="button"
+                      title={t("snippet.runTip")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRunSnippet(sn, true);
+                      }}
+                      className="rounded-sm p-1 text-success hover:bg-panel"
+                    >
+                      <Play className="h-3 w-3" />
                     </button>
                   </div>
                 </div>

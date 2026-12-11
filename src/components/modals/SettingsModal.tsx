@@ -456,42 +456,84 @@ const SettingsModalInner: React.FC<{
               </div>
             </div>
 
-            {/* Database Global Zoom */}
-            <div className="space-y-2.5 rounded-md border border-border bg-app p-3">
-              <div className="flex items-center justify-between gap-2">
+            {/* Database Workspace Font & Global Zoom */}
+            <div className="space-y-3 rounded-md border border-border bg-app p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-medium text-text-primary">
                   <Database className="h-3.5 w-3.5 text-accent" />
-                  <span>
-                    {t("settings.dbZoomTitle")} ({Math.round((draft.dbZoom ?? 1) * 100)}%)
-                  </span>
+                  <span>{t("settings.dbFontFamily")}</span>
                 </div>
-                <div className="flex items-center gap-1">
-                  {([0.85, 1.0, 1.15, 1.3] as const).map((z) => (
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      [
+                        lang === "en" ? "Default Mono" : lang === "zh-TW" ? "預設等寬" : "默认等宽",
+                        `'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, "Microsoft YaHei", monospace`,
+                      ],
+                      ["YaHei", '"Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif'],
+                      ["Consolas", 'Consolas, "Microsoft YaHei", monospace'],
+                      [
+                        lang === "en" ? "System UI" : lang === "zh-TW" ? "系統預設" : "系统默认",
+                        '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+                      ],
+                    ] as const
+                  ).map(([label, stack]) => (
                     <button
-                      key={z}
+                      key={label}
                       type="button"
-                      onClick={() => patchDraft({ dbZoom: z })}
+                      onClick={() => patchDraft({ dbFontFamily: stack })}
                       className={`rounded-sm border px-1.5 py-0.5 text-[11px] ${
-                        Math.abs((draft.dbZoom ?? 1) - z) < 0.03
+                        draft.dbFontFamily === stack
                           ? "border-accent bg-accent/15 text-accent"
                           : "border-border bg-panel text-text-muted hover:text-text-primary"
                       }`}
                     >
-                      {Math.round(z * 100)}%
+                      {label}
                     </button>
                   ))}
                 </div>
               </div>
               <input
-                type="range"
-                min={0.7}
-                max={1.8}
-                step={0.05}
-                value={draft.dbZoom ?? 1.0}
-                onChange={(e) => patchDraft({ dbZoom: Number(e.target.value) })}
-                className="w-full accent-accent"
+                type="text"
+                value={draft.dbFontFamily}
+                onChange={(e) => patchDraft({ dbFontFamily: e.target.value })}
+                placeholder={`'JetBrains Mono', Consolas, "Microsoft YaHei", monospace`}
+                className="w-full rounded-sm border border-border bg-panel px-2.5 py-1.5 font-mono text-xs text-text-primary"
               />
-              <div className="text-[11px] text-text-muted">{t("settings.dbZoomHint")}</div>
+
+              <div className="border-t border-border/60 pt-2.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="font-medium text-text-primary">
+                    {t("settings.dbZoomTitle")} ({Math.round((draft.dbZoom ?? 1) * 100)}%)
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {([0.85, 1.0, 1.15, 1.3] as const).map((z) => (
+                      <button
+                        key={z}
+                        type="button"
+                        onClick={() => patchDraft({ dbZoom: z })}
+                        className={`rounded-sm border px-1.5 py-0.5 text-[11px] ${
+                          Math.abs((draft.dbZoom ?? 1) - z) < 0.03
+                            ? "border-accent bg-accent/15 text-accent"
+                            : "border-border bg-panel text-text-muted hover:text-text-primary"
+                        }`}
+                      >
+                        {Math.round(z * 100)}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0.7}
+                  max={1.8}
+                  step={0.05}
+                  value={draft.dbZoom ?? 1.0}
+                  onChange={(e) => patchDraft({ dbZoom: Number(e.target.value) })}
+                  className="w-full accent-accent"
+                />
+                <div className="mt-1 text-[11px] text-text-muted">{t("settings.dbZoomHint")}</div>
+              </div>
             </div>
 
             {/* Animation Controls */}

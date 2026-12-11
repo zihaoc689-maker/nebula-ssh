@@ -61,6 +61,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   animationSpeed: 1.0,
   unifiedTerminalStyle: false,
   dbZoom: 1.0,
+  dbFontFamily:
+    "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, \"Microsoft YaHei\", monospace",
   rightClickAction: "paste",
   logHighlightEnabled: true,
   minimizeToTray: false,
@@ -384,6 +386,7 @@ function applyThemeToDom(settings: AppSettings) {
   const uiSize = Math.min(20, Math.max(11, settings.uiFontSize || 13));
   root.style.setProperty("--ui-font-family", settings.uiFontFamily || DEFAULT_SETTINGS.uiFontFamily);
   root.style.setProperty("--ui-font-size", `${uiSize}px`);
+  root.style.setProperty("--db-font-family", settings.dbFontFamily || DEFAULT_SETTINGS.dbFontFamily);
   // Scale root rem proportionally so all Tailwind rem typography scales harmoniously across the whole UI
   root.style.fontSize = `${((uiSize / 13) * 16).toFixed(2)}px`;
   const animMs = getAnimDurationMs(settings);

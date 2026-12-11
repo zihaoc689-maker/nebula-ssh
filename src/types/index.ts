@@ -142,6 +142,7 @@ export interface AppSettings {
   animationSpeed: number;
   unifiedTerminalStyle: boolean;
   dbZoom: number;
+  dbFontFamily: string;
   rightClickAction: "paste" | "menu";
   logHighlightEnabled: boolean;
   minimizeToTray: boolean;

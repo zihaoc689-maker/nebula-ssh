@@ -240,6 +240,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_db_zoom")]
     pub db_zoom: f32,
+    #[serde(default = "default_db_font_family")]
+    pub db_font_family: String,
     #[serde(default = "default_right_click_action")]
     pub right_click_action: String,
     #[serde(default = "default_log_highlight_enabled")]
@@ -285,6 +287,11 @@ fn default_db_zoom() -> f32 {
     1.0
 }
 
+fn default_db_font_family() -> String {
+    "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Consolas, \"Microsoft YaHei\", monospace"
+        .to_string()
+}
+
 fn default_right_click_action() -> String {
     "paste".to_string()
 }
@@ -321,6 +328,7 @@ impl Default for AppSettings {
             language: default_language(),
             auto_check_updates: default_auto_check_updates(),
             db_zoom: default_db_zoom(),
+            db_font_family: default_db_font_family(),
             right_click_action: default_right_click_action(),
             log_highlight_enabled: default_log_highlight_enabled(),
             minimize_to_tray: false,

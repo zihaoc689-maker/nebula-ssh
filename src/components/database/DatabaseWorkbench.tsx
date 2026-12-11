@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   Activity,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   ArrowUpDown,
   BarChart3,
@@ -18,6 +19,7 @@ import {
   Eraser,
   ExternalLink,
   Eye,
+  EyeOff,
   FileCode2,
   FileJson,
   FileSpreadsheet,
@@ -71,6 +73,7 @@ import { SqlCodeEditor } from "./SqlCodeEditor";
 import type {
   DatabaseTabModel,
   DbColumnInfo,
+  DbEngine,
   DbForeignKeyInfo,
   DbIndexInfo,
   DbNamespace,
@@ -162,6 +165,50 @@ interface QueryResultEntry {
   sql: string;
   result?: DbQueryResult;
   error?: string;
+}
+
+interface FkNavSnapshot {
+  obj: DbObjectItem;
+  page: number;
+  serverWhere: string;
+  serverOrderBy: string;
+  serverOrderDir: "ASC" | "DESC";
+  cellSelection: CellSelection | null;
+  inspectorRowOrigIdx: number | null;
+  scrollTop: number;
+}
+
+const HIDE_SYSTEM_NS_STORAGE_KEY = "nebula_db_hide_system_ns_v1";
+
+function isSystemNamespace(engine: DbEngine, name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (engine === "mysql" || engine === "mariadb") {
+    return (
+      lower === "information_schema" ||
+      lower === "mysql" ||
+      lower === "performance_schema" ||
+      lower === "sys"
+    );
+  }
+  if (engine === "postgres") {
+    return lower === "information_schema" || lower.startsWith("pg_");
+  }
+  if (engine === "clickhouse") {
+    return lower === "system" || lower === "information_schema";
+  }
+  if (engine === "mongodb") {
+    return lower === "admin" || lower === "local" || lower === "config";
+  }
+  return false;
+}
+
+function cellMatchesValue(cell: unknown, target: unknown): boolean {
+  if (cell === target) return true;
+  if (cell === null || cell === undefined || target === null || target === undefined) return false;
+  if (String(cell) === String(target)) return true;
+  const n1 = Number(cell);
+  const n2 = Number(target);
+  return Number.isFinite(n1) && Number.isFinite(n2) && n1 === n2;
 }
 
 const SQL_DRAFTS_STORAGE_KEY = "nebula_db_sql_drafts_v1";
@@ -407,9 +454,32 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   useEffect(() => {
     setNamespaces(dbTab.namespaces);
   }, [dbTab.namespaces]);
-  const [selectedNs, setSelectedNs] = useState<string>(
-    dbTab.database || dbTab.namespaces[0]?.name || (isRedis ? "db0" : "")
+  const [hideSystemNs, setHideSystemNs] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(HIDE_SYSTEM_NS_STORAGE_KEY);
+      if (saved === "false") return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const hasSystemNamespaces = useMemo(
+    () => namespaces.some((n) => isSystemNamespace(dbTab.engine, n.name)),
+    [namespaces, dbTab.engine]
   );
+  const visibleNamespaces = useMemo(() => {
+    if (!hideSystemNs) return namespaces;
+    const filtered = namespaces.filter((n) => !isSystemNamespace(dbTab.engine, n.name));
+    return filtered.length > 0 ? filtered : namespaces;
+  }, [namespaces, hideSystemNs, dbTab.engine]);
+  const [selectedNs, setSelectedNs] = useState<string>(() => {
+    if (dbTab.database) return dbTab.database;
+    if (isRedis) return dbTab.namespaces[0]?.name || "db0";
+    const initialNonSys = dbTab.namespaces.find((n) => !isSystemNamespace(dbTab.engine, n.name));
+    return initialNonSys?.name || dbTab.namespaces[0]?.name || "";
+  });
+  const [fkBackStack, setFkBackStack] = useState<FkNavSnapshot[]>([]);
+  const [fkMatchedRowOrigIdx, setFkMatchedRowOrigIdx] = useState<number | null>(null);
   const [objects, setObjects] = useState<DbObjectItem[]>([]);
   const [routines, setRoutines] = useState<DbRoutineItem[]>([]);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -823,19 +893,23 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     }
   }, [dbTab.state, dbTab.runtimeId, namespaces]);
 
-  // Sync default namespace once connected
+  // Sync default namespace once connected (respecting hideSystemNs filter)
   useEffect(() => {
-    if (dbTab.state === "connected" && namespaces.length > 0) {
-      const hasCurrent = namespaces.some((n) => n.name === selectedNs);
+    if (dbTab.state === "connected" && visibleNamespaces.length > 0) {
+      const hasCurrent = visibleNamespaces.some((n) => n.name === selectedNs);
       if (!selectedNs || !hasCurrent) {
         const preferred =
-          namespaces.find((n) => n.name === dbTab.database)?.name ??
-          namespaces.find((n) => n.name === "public")?.name ??
-          namespaces[0]!.name;
+          visibleNamespaces.find((n) => n.name === dbTab.database)?.name ??
+          visibleNamespaces.find((n) => n.name === "public")?.name ??
+          visibleNamespaces[0]!.name;
         setSelectedNs(preferred);
+        setSelectedObj(null);
+        setPreviewResult(null);
+        setFkBackStack([]);
+        setFkMatchedRowOrigIdx(null);
       }
     }
-  }, [dbTab.state, namespaces, dbTab.database, selectedNs]);
+  }, [dbTab.state, visibleNamespaces, dbTab.database, selectedNs]);
 
   const loadObjects = useCallback(
     async (ns: string, pat?: string) => {
@@ -878,12 +952,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         sortJson?: string;
         projectionJson?: string;
       }
-    ) => {
-      if (dbTab.state !== "connected") return;
+    ): Promise<DbQueryResult | null> => {
+      if (dbTab.state !== "connected") return null;
       setLoadingData(true);
       setQueryError(null);
       setCellSelection(null);
       setInspectorRowOrigIdx(null);
+      setFkMatchedRowOrigIdx(null);
       resetPendingEdits();
       setSortCol(null);
       setGridFilter("");
@@ -908,6 +983,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               ? detail.value
               : JSON.stringify(detail.value, null, 2)
           );
+          return null;
         } else {
           const res = await api.dbPreviewObject(dbTab.runtimeId, obj.namespace, obj.name, {
             limit: effectiveLimit,
@@ -943,9 +1019,11 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             setTableIndexes([]);
             setTableForeignKeys([]);
           }
+          return res;
         }
       } catch (err) {
         pushToast("error", String(err));
+        return null;
       } finally {
         setLoadingData(false);
       }
@@ -975,6 +1053,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     setActiveView("data");
     setCellSelection(null);
     setInspectorRowOrigIdx(null);
+    setFkBackStack([]);
+    setFkMatchedRowOrigIdx(null);
     setServerWhere("");
     setServerOrderBy("");
     setServerOrderDir("ASC");
@@ -988,23 +1068,142 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     void loadObjectData(obj, 0, { whereClause: "", orderBy: "", orderDir: "ASC" });
   };
 
-  const handleJumpForeignKey = (refTable: string, refColumn: string, value: unknown) => {
+  const handleJumpForeignKey = async (refTable: string, refColumn: string, value: unknown) => {
     if (value === null || value === undefined) return;
+    // Save current table view onto navigation stack so user can jump back seamlessly
+    if (selectedObj) {
+      const snap: FkNavSnapshot = {
+        obj: selectedObj,
+        page,
+        serverWhere,
+        serverOrderBy,
+        serverOrderDir,
+        cellSelection,
+        inspectorRowOrigIdx,
+        scrollTop: gridContainerRef.current?.scrollTop ?? 0,
+      };
+      setFkBackStack((prev) => [...prev.slice(-15), snap]);
+    }
+
     const targetObj =
       objects.find((o) => o.name.toLowerCase() === refTable.toLowerCase()) ??
       ({ name: refTable, namespace: selectedNs, kind: "table" } as DbObjectItem);
-    const literal =
-      typeof value === "number" && Number.isFinite(value)
-        ? String(value)
-        : formatSqlLiteral(value);
-    const where = `${quoteSqlIdentifier(dbTab.engine, refColumn)} = ${literal}`;
+
     setSelectedObj(targetObj);
     setActiveView("data");
-    setServerWhere(where);
+    setServerWhere("");
     setServerOrderBy("");
     setServerOrderDir("ASC");
     setInspectorRowOrigIdx(null);
-    void loadObjectData(targetObj, 0, { whereClause: where, orderBy: "", orderDir: "ASC" });
+    setFkMatchedRowOrigIdx(null);
+
+    const findMatch = (res: DbQueryResult | null): number => {
+      if (!res || res.rows.length === 0) return -1;
+      const colIdx = res.columns.findIndex((c) => c.toLowerCase() === refColumn.toLowerCase());
+      if (colIdx < 0) return -1;
+      return res.rows.findIndex((r) => cellMatchesValue(r[colIdx], value));
+    };
+
+    // Load full referenced table (page 0, NO WHERE filter)
+    let loadedPage = 0;
+    let res = await loadObjectData(targetObj, 0, {
+      whereClause: "",
+      orderBy: "",
+      orderDir: "ASC",
+    });
+    let matchIdx = findMatch(res);
+
+    // If not found on page 0 and table has multiple pages, locate the exact page containing the row
+    if (matchIdx < 0 && res && (res.totalRows ?? res.rows.length) > pageSize && isSql) {
+      try {
+        const qTbl = qualifyTableName(dbTab.engine, targetObj.namespace, targetObj.name);
+        const qCol = quoteSqlIdentifier(dbTab.engine, refColumn);
+        const lit =
+          typeof value === "number" && Number.isFinite(value)
+            ? String(value)
+            : formatSqlLiteral(value);
+        const cntRes = await api.dbExecuteQuery(
+          dbTab.runtimeId,
+          `SELECT COUNT(*) FROM ${qTbl} WHERE ${qCol} < ${lit}`,
+          targetObj.namespace || null
+        );
+        const beforeCount = Number(cntRes.rows[0]?.[0] ?? 0);
+        if (Number.isFinite(beforeCount) && beforeCount >= 0) {
+          const estPage = Math.floor(beforeCount / pageSize);
+          const candidates = Array.from(
+            new Set([estPage, Math.max(0, estPage - 1), estPage + 1].filter((p) => p > 0))
+          );
+          for (const candPage of candidates) {
+            const pageRes = await loadObjectData(targetObj, candPage, {
+              whereClause: "",
+              orderBy: "",
+              orderDir: "ASC",
+            });
+            const found = findMatch(pageRes);
+            if (found >= 0) {
+              res = pageRes;
+              loadedPage = candPage;
+              matchIdx = found;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Fallback: stay on full table page 0
+      }
+    }
+
+    if (matchIdx >= 0 && res) {
+      setFkMatchedRowOrigIdx(matchIdx);
+      setCellSelection({
+        startRow: matchIdx,
+        startCol: 0,
+        endRow: matchIdx,
+        endCol: Math.max(0, res.columns.length - 1),
+      });
+      const estRowHeight = Math.max(24, Math.round(gridFontPx * 1.55 + cellPadY * 2 + 2));
+      requestAnimationFrame(() => {
+        const el = gridContainerRef.current;
+        if (el) {
+          el.scrollTop = Math.max(0, matchIdx * estRowHeight - el.clientHeight / 3);
+        }
+      });
+      pushToast(
+        "info",
+        t("db.fkLocatedRow", {
+          table: targetObj.name,
+          row: loadedPage * pageSize + matchIdx + 1,
+          col: refColumn,
+          val: String(value),
+        })
+      );
+    } else {
+      pushToast("warning", t("db.fkRowNotFound", { table: targetObj.name, col: refColumn, val: String(value) }));
+    }
+  };
+
+  const handleFkGoBack = async () => {
+    if (fkBackStack.length === 0) return;
+    const prev = fkBackStack[fkBackStack.length - 1]!;
+    setFkBackStack((s) => s.slice(0, -1));
+    setSelectedObj(prev.obj);
+    setActiveView("data");
+    setServerWhere(prev.serverWhere);
+    setServerOrderBy(prev.serverOrderBy);
+    setServerOrderDir(prev.serverOrderDir);
+    setFkMatchedRowOrigIdx(null);
+    await loadObjectData(prev.obj, prev.page, {
+      whereClause: prev.serverWhere,
+      orderBy: prev.serverOrderBy,
+      orderDir: prev.serverOrderDir,
+    });
+    setCellSelection(prev.cellSelection);
+    setInspectorRowOrigIdx(prev.inspectorRowOrigIdx);
+    requestAnimationFrame(() => {
+      if (gridContainerRef.current) {
+        gridContainerRef.current.scrollTop = prev.scrollTop;
+      }
+    });
   };
 
   const handleOpenRoutine = async (rtn: DbRoutineItem) => {
@@ -2058,13 +2257,19 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               const rowSelected =
                 normSel !== null && rIdx >= normSel.minR && rIdx <= normSel.maxR;
               const isDeleted = editable && deletedRowIdxs.includes(origIdx);
+              const isFkMatched = res === previewResult && fkMatchedRowOrigIdx === origIdx;
               return (
                 <tr
                   key={origIdx}
                   style={
                     isDeleted
                       ? { backgroundColor: "color-mix(in srgb, var(--error) 12%, transparent)" }
-                      : undefined
+                      : isFkMatched
+                        ? {
+                            backgroundColor: "color-mix(in srgb, var(--accent) 16%, transparent)",
+                            boxShadow: "inset 3px 0 0 0 var(--accent)",
+                          }
+                        : undefined
                   }
                   className={`border-b border-border/50 hover:bg-hover/40 ${
                     isDeleted ? "line-through opacity-70" : ""
@@ -2288,7 +2493,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   return (
     <div
       ref={rootRef}
-      className="relative flex h-full w-full flex-col overflow-hidden bg-app text-xs"
+      className="db-workbench relative flex h-full w-full flex-col overflow-hidden bg-app text-xs"
     >
       {/* Floating Zoom HUD (bottom-right to avoid overlapping toolbar controls) */}
       {zoomToastVisible && (
@@ -2607,6 +2812,34 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       </button>
                     </>
                   )}
+                  {hasSystemNamespaces && (
+                    <button
+                      type="button"
+                      title={hideSystemNs ? t("db.showSystemDbs") : t("db.hideSystemDbs")}
+                      onClick={() => {
+                        setHideSystemNs((prev) => {
+                          const next = !prev;
+                          try {
+                            localStorage.setItem(HIDE_SYSTEM_NS_STORAGE_KEY, String(next));
+                          } catch {
+                            // ignore
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`rounded-sm p-0.5 hover:bg-hover ${
+                        hideSystemNs
+                          ? "bg-accent/15 text-accent"
+                          : "text-text-muted hover:text-text-primary"
+                      }`}
+                    >
+                      {hideSystemNs ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     title={t("common.refresh")}
@@ -2629,12 +2862,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   setRedisDetail(null);
                   setCellSelection(null);
                   setInspectorRowOrigIdx(null);
+                  setFkBackStack([]);
+                  setFkMatchedRowOrigIdx(null);
                   setServerWhere("");
                   setServerOrderBy("");
                 }}
                 className="w-full rounded-sm border border-border bg-app px-2 py-1.5 font-mono text-[12.5px] text-text-primary"
               >
-                {namespaces.map((ns) => (
+                {visibleNamespaces.map((ns) => (
                   <option key={ns.name} value={ns.name}>
                     {ns.name}
                     {ns.meta ? ` (${ns.meta})` : ""}
@@ -3143,6 +3378,23 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
                     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-panel/50 px-3 py-1.5">
                       <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {fkBackStack.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleFkGoBack()}
+                            title={t("db.fkBackToTable", {
+                              table: fkBackStack[fkBackStack.length - 1]!.obj.name,
+                            })}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-accent/50 bg-accent/15 px-2 py-0.5 text-[11px] font-medium text-accent hover:bg-accent hover:text-white"
+                          >
+                            <ArrowLeft className="h-3 w-3" />
+                            <span>
+                              {t("db.fkBackToTable", {
+                                table: fkBackStack[fkBackStack.length - 1]!.obj.name,
+                              })}
+                            </span>
+                          </button>
+                        )}
                         <span className="truncate font-mono font-semibold text-text-primary">
                           {selectedObj ? `${selectedObj.namespace}.${selectedObj.name}` : "—"}
                         </span>
