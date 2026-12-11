@@ -212,6 +212,16 @@ export const api = {
     invoke<DbTestResult>("test_db_connection", { connection, secrets: secrets ?? null }),
   connectDb: (runtimeId: string, dbId: string) =>
     invoke<DbConnectResponse>("connect_db", { runtimeId, dbId }),
+  quickConnectDb: (
+    runtimeId: string,
+    connection: DbConnection,
+    secrets?: DbSecretInput | null
+  ) =>
+    invoke<DbConnectResponse>("quick_connect_db", {
+      runtimeId,
+      connection,
+      secrets: secrets ?? null,
+    }),
   disconnectDb: (runtimeId: string) => invoke<void>("disconnect_db", { runtimeId }),
   dbListNamespaces: (runtimeId: string) =>
     invoke<DbNamespace[]>("db_list_namespaces", { runtimeId }),

@@ -15,7 +15,7 @@ Modern, lightweight, pure-Rust desktop **SSH, Local Shell & Database** client bu
 - **Pure Rust SSH & Local Shell Core**:
   - Zero-C-dependency SSH/SFTP powered by `russh`, `russh-keys`, and `russh-sftp` on `tokio`.
   - **Built-in Local Terminal (`portable-pty`)**: launch PowerShell 7, Windows PowerShell, CMD, WSL, Git Bash, Zsh, or Bash directly inside the workspace — share split panes, themes, search, zoom, and broadcast input alongside remote SSH sessions.
-  - **Agentless Real-Time Server Monitor**: live CPU (with sparkline), Memory/Swap, root disk, load average, network RX/TX rates, and uptime sampled directly over the existing SSH session — placed in a clean, resizable bottom drawer inside the SSH right panel alongside Port Forwarding.
+  - **Agentless Real-Time Server Monitor**: compact circular ring gauges for CPU, Memory, and root Disk alongside CPU sparkline, load average, Swap, network RX/TX rates, and uptime — sampled directly over the existing SSH session inside a resizable bottom drawer of the SSH right panel.
   - **Terminal Session Recording & Log Export**: one-click timestamped `REC` logging and full scrollback buffer `.log` export.
 - **Full Database Management (SQL + NoSQL) + SSH Tunnel**:
   - Native pure-Rust drivers for **MySQL**, **MariaDB**, **PostgreSQL**, **SQLite**, **ClickHouse**, **Redis**, **MongoDB**, and **Elasticsearch**.
@@ -25,12 +25,12 @@ Modern, lightweight, pure-Rust desktop **SSH, Local Shell & Database** client bu
     - Theme-adaptive SQL syntax highlighting across all 16 themes + context-aware autocomplete (`TBL` / `COL` / `FN` / `KW` / `TYPE`, including `table.` / `alias.` dot-completion).
     - **Multi-Tab SQL Query Console**, **Execute Selected SQL (`Ctrl+Enter`)**, and one-click **SQL Formatter**.
     - **Inline Cell Editing & Row CRUD**: double-click any SQL table cell to edit inline, insert new draft rows, mark selected rows for deletion, preview generated `UPDATE / INSERT / DELETE` SQL, and commit in batch.
-    - **Interactive Data Grid**: left-click drag marquee cell selection, `Ctrl+C` (TSV) and right-click copy as **TSV / CSV / JSON**, client-side column sorting & quick row filtering, and multi-format export (**CSV / JSON / SQL INSERT / Excel `.xlsx`**).
+    - **Interactive Data Grid & Multi-Format Import/Export**: resizable object explorer sidebar, left-click drag marquee cell selection, `Ctrl+C` (TSV) and right-click copy as **TSV / CSV / JSON**, column sorting & quick filtering, unified **Export dropdown (`CSV / JSON / SQL INSERT / Excel .xlsx`)**, and full **Data Import (`JSON / CSV / XLSX / SQL`)** into existing tables (with column mapping) or auto-inferred new tables (`CREATE TABLE`).
     - **Global Persistent Zoom**: `Ctrl + Mouse Wheel` zoom (`Ctrl+0` reset) shared across all database tabs and tables in Settings.
     - **Dedicated Database Right Panel**: automatically switches to **Schema (表结构)**, **Query History (查询历史)**, and **Connection Info (连接信息)**.
 - **Safety & Unified Workflow**:
   - **Environment Tags & High-Risk Interception**: tag SSH sessions and databases as `PROD / STAGE / TEST / DEV` (top warning stripe on `PROD / STAGE` tabs), with automatic confirmation guards before destructive SQL (`DROP`, `TRUNCATE`, `DELETE`/`UPDATE` without `WHERE`, Redis `FLUSH*`) or dangerous SSH commands (`rm -rf /`, `mkfs`, `shutdown`, etc.).
-  - **Unified New Connection Modal**: single entry point (`TopBar`, tab `+`, `Ctrl+N`) to create SSH, Database, or Local Shell connections and quick-open saved entries.
+  - **Unified Quick Connect Bar**: connect directly to SSH (`user@host:port`) or any supported database (via protocol picker or auto-detected URIs such as `mysql://`, `postgres://`, `redis://`, `mongodb://`, `sqlite://`, `es://`) without pre-saving a profile.
   - **Focus-Aware Quick Commands**: bottom-left panel switches automatically between SSH snippets and context-aware Database quick templates + custom DB snippets (supporting `{{param}}` template dialogs).
   - **Consistent In-App Confirmation Modals**: theme-matched animated modals for all destructive actions (zero native OS dialogs).
 - **Session, ProxyJump, Port Forwarding & Split Panes**:

@@ -19,8 +19,9 @@ export const PortForwardPanel: React.FC = () => {
   const [targetHost, setTargetHost] = useState("127.0.0.1");
   const [targetPort, setTargetPort] = useState("80");
 
-  const connId = activePane?.connectionId ?? null;
-  const isConnected = activePane?.state === "connected";
+  const isSshPane = Boolean(activePane && !activePane.isLocal);
+  const connId = isSshPane ? activePane!.connectionId : null;
+  const isConnected = isSshPane && activePane!.state === "connected";
   const forwards = connId ? portForwardsByConn[connId] ?? [] : [];
 
   useEffect(() => {

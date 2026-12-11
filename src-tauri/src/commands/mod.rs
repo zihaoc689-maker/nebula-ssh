@@ -859,6 +859,20 @@ pub async fn connect_db(
 }
 
 #[tauri::command]
+pub async fn quick_connect_db(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    runtime_id: String,
+    connection: DbConnection,
+    secrets: Option<DbSecretInput>,
+) -> AppResult<DbConnectResponse> {
+    state
+        .databases
+        .connect_ephemeral(app, runtime_id, connection, secrets)
+        .await
+}
+
+#[tauri::command]
 pub async fn disconnect_db(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
     state.databases.disconnect(&runtime_id).await;
     Ok(())

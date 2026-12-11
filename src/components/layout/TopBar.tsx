@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowRight,
   ArrowUpCircle,
+  ChevronDown,
   Columns2,
   Command,
   Copy,
+  Database,
+  FolderOpen,
   History,
   KeyRound,
   Minus,
@@ -22,19 +25,31 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { NebulaLogo } from "../common/NebulaLogo";
-import { isTauriRuntime } from "../../lib/tauri";
+import {
+  buildQuickDbConnection,
+  DB_ENGINES,
+  getDbEngineMeta,
+  parseDbConnectionUri,
+} from "../../lib/dbEngines";
+import { api, isTauriRuntime } from "../../lib/tauri";
 import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
-import type { AuthMethod } from "../../types";
+import type { AuthMethod, DbEngine } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
+
+type QuickProtocol = "ssh" | DbEngine;
 
 export const TopBar: React.FC = () => {
   const { t } = useI18n();
+  const [quickProtocol, setQuickProtocol] = useState<QuickProtocol>("ssh");
+  const [quickProtoOpen, setQuickProtoOpen] = useState(false);
   const [quickTarget, setQuickTarget] = useState("");
   const [quickAuthOpen, setQuickAuthOpen] = useState(false);
   const [quickAuthMethod, setQuickAuthMethod] = useState<AuthMethod>("agent");
   const [quickPassword, setQuickPassword] = useState("");
+  const [quickDbTls, setQuickDbTls] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
+  const quickFormRef = useRef<HTMLFormElement>(null);
 
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const activeTab = useAppStore((s) => s.getActiveTab());
@@ -46,6 +61,7 @@ export const TopBar: React.FC = () => {
   const setRightPanel = useAppStore((s) => s.setRightPanel);
   const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const openQuickConnect = useAppStore((s) => s.openQuickConnect);
+  const openQuickDbConnect = useAppStore((s) => s.openQuickDbConnect);
   const setNewConnectionModalOpen = useAppStore((s) => s.setNewConnectionModalOpen);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
@@ -71,6 +87,47 @@ export const TopBar: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    if (!quickProtoOpen && !quickAuthOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (quickFormRef.current && !quickFormRef.current.contains(e.target as Node)) {
+        setQuickProtoOpen(false);
+        setQuickAuthOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setQuickProtoOpen(false);
+        setQuickAuthOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [quickProtoOpen, quickAuthOpen]);
+
+  // Auto-detect DB URI prefix if user pastes mysql://, postgres://, redis://, etc.
+  const detectedUriEngine = useMemo<DbEngine | null>(() => {
+    const parsed = parseDbConnectionUri(quickTarget);
+    return parsed?.engine ?? null;
+  }, [quickTarget]);
+
+  const effectiveProtocol: QuickProtocol = detectedUriEngine ?? quickProtocol;
+  const isDbProtocol = effectiveProtocol !== "ssh";
+  const activeDbMeta = isDbProtocol ? getDbEngineMeta(effectiveProtocol) : null;
+
+  const quickPlaceholder = useMemo(() => {
+    if (!isDbProtocol) return t("topbar.quickConnectPlaceholder");
+    if (effectiveProtocol === "sqlite") return t("topbar.quickSqlitePlaceholder");
+    if (effectiveProtocol === "redis") return "[:pass@]127.0.0.1:6379/0";
+    if (effectiveProtocol === "elasticsearch") return "user[:pass]@127.0.0.1:9200";
+    const meta = getDbEngineMeta(effectiveProtocol);
+    return `${meta.defaultUser || "user"}[:pass]@127.0.0.1:${meta.defaultPort}${meta.defaultDb ? `/${meta.defaultDb}` : "/db"}`;
+  }, [isDbProtocol, effectiveProtocol, t]);
+
   const handleQuickSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const target = quickTarget.trim();
@@ -78,7 +135,19 @@ export const TopBar: React.FC = () => {
     const pw = quickPassword;
     setQuickPassword("");
     setQuickAuthOpen(false);
-    await openQuickConnect(target, {
+    setQuickProtoOpen(false);
+
+    if (isDbProtocol) {
+      const { connection, password } = buildQuickDbConnection(target, effectiveProtocol, {
+        password: pw,
+        useTls: quickDbTls,
+      });
+      await openQuickDbConnect(connection, password);
+      return;
+    }
+
+    const sshTarget = target.replace(/^ssh:\/\//i, "");
+    await openQuickConnect(sshTarget, {
       authMethod: quickAuthMethod,
       password: quickAuthMethod === "password" ? pw : undefined,
     });
@@ -160,38 +229,92 @@ export const TopBar: React.FC = () => {
         className="flex min-w-0 flex-1 items-center justify-center px-2"
       >
         <form
+          ref={quickFormRef}
           data-no-drag="true"
           onSubmit={(e) => void handleQuickSubmit(e)}
-          className="relative flex w-full max-w-md items-center"
+          className="relative flex w-full max-w-lg items-center"
         >
-          <div className="flex h-7 w-full items-center rounded-md border border-border bg-app pl-2.5 pr-1 shadow-inner focus-within:border-accent focus-within:ring-1 focus-within:ring-accent/30">
-            <Zap className="mr-1.5 h-3.5 w-3.5 shrink-0 text-accent" />
+          <div className="flex h-7 w-full items-center rounded-md border border-border bg-app pl-1 pr-1 shadow-inner focus-within:border-accent focus-within:ring-1 focus-within:ring-accent/30">
+            {/* Protocol Selector Pill (SSH / DB Engines) */}
+            <button
+              type="button"
+              title={t("topbar.quickProtocolTip")}
+              onClick={() => {
+                setQuickProtoOpen((v) => !v);
+                setQuickAuthOpen(false);
+              }}
+              className="mr-1.5 inline-flex h-5 shrink-0 items-center gap-1 rounded-sm bg-panel px-1.5 text-[11px] font-medium text-text-primary ring-1 ring-border/80 hover:bg-hover"
+            >
+              {isDbProtocol && activeDbMeta ? (
+                <>
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: activeDbMeta.badgeColor }}
+                  />
+                  <span>{activeDbMeta.shortName}</span>
+                </>
+              ) : (
+                <>
+                  <Zap className="h-3 w-3 text-accent" />
+                  <span>SSH</span>
+                </>
+              )}
+              <ChevronDown
+                className={`h-2.5 w-2.5 text-text-muted transition-transform ${
+                  quickProtoOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
             <input
               type="text"
               value={quickTarget}
               onChange={(e) => setQuickTarget(e.target.value)}
-              placeholder={t("topbar.quickConnectPlaceholder")}
+              placeholder={quickPlaceholder}
               className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-text-primary placeholder:font-sans placeholder:text-text-muted focus:outline-none"
             />
-            <button
-              type="button"
-              title={t("topbar.quickAuthTip")}
-              onClick={() => setQuickAuthOpen((v) => !v)}
-              className={`mr-1 flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] ${
-                quickAuthOpen
-                  ? "bg-accent/15 text-accent"
-                  : "text-text-muted hover:bg-hover hover:text-text-primary"
-              }`}
-            >
-              <KeyRound className="h-3 w-3" />
-              <span className="hidden md:inline">
-                {quickAuthMethod === "agent"
-                  ? "Agent"
-                  : quickAuthMethod === "password"
-                    ? t("auth.passwordShort")
-                    : t("auth.publicKeyShort")}
-              </span>
-            </button>
+
+            {effectiveProtocol === "sqlite" ? (
+              <button
+                type="button"
+                title={t("topbar.quickPickSqlite")}
+                onClick={async () => {
+                  const picked = await api.pickFile(t("topbar.quickPickSqlite"));
+                  if (picked) setQuickTarget(picked);
+                }}
+                className="mr-1 flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] text-text-muted hover:bg-hover hover:text-text-primary"
+              >
+                <FolderOpen className="h-3 w-3" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                title={t("topbar.quickAuthTip")}
+                onClick={() => {
+                  setQuickAuthOpen((v) => !v);
+                  setQuickProtoOpen(false);
+                }}
+                className={`mr-1 flex h-5 items-center gap-1 rounded-sm px-1.5 text-[11px] ${
+                  quickAuthOpen || (isDbProtocol && quickPassword)
+                    ? "bg-accent/15 text-accent"
+                    : "text-text-muted hover:bg-hover hover:text-text-primary"
+                }`}
+              >
+                <KeyRound className="h-3 w-3" />
+                <span className="hidden md:inline">
+                  {isDbProtocol
+                    ? quickPassword
+                      ? "••••"
+                      : t("auth.passwordShort")
+                    : quickAuthMethod === "agent"
+                      ? "Agent"
+                      : quickAuthMethod === "password"
+                        ? t("auth.passwordShort")
+                        : t("auth.publicKeyShort")}
+                </span>
+              </button>
+            )}
+
             <button
               type="submit"
               title={t("topbar.quickConnectBtn")}
@@ -202,34 +325,120 @@ export const TopBar: React.FC = () => {
             </button>
           </div>
 
+          {/* Protocol Dropdown */}
+          <AnimatedPopover
+            open={quickProtoOpen}
+            className="absolute left-0 top-9 z-40 w-52"
+          >
+            <div className="rounded-lg border border-border bg-panel p-1.5 shadow-2xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickProtocol("ssh");
+                  setQuickProtoOpen(false);
+                }}
+                className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs ${
+                  effectiveProtocol === "ssh"
+                    ? "bg-accent/15 font-medium text-accent"
+                    : "text-text-primary hover:bg-hover"
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5 text-accent" />
+                <span>SSH Terminal</span>
+              </button>
+              <div className="my-1 border-t border-border/70" />
+              <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                <span className="inline-flex items-center gap-1">
+                  <Database className="h-2.5 w-2.5" />
+                  {t("newConn.dbTitle")}
+                </span>
+              </div>
+              {DB_ENGINES.map((eng) => (
+                <button
+                  key={eng.id}
+                  type="button"
+                  onClick={() => {
+                    setQuickProtocol(eng.id);
+                    setQuickProtoOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1 text-left text-xs ${
+                    effectiveProtocol === eng.id
+                      ? "bg-accent/15 font-medium text-accent"
+                      : "text-text-primary hover:bg-hover"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: eng.badgeColor }}
+                    />
+                    <span>{eng.name}</span>
+                  </span>
+                  {eng.defaultPort > 0 && (
+                    <span className="font-mono text-[10px] text-text-muted">:{eng.defaultPort}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </AnimatedPopover>
+
+          {/* Auth / Credentials Popover */}
           <AnimatedPopover
             open={quickAuthOpen}
             className="absolute left-0 top-9 z-40 w-full"
           >
             <div className="w-full rounded-lg border border-border bg-panel p-3 shadow-2xl">
-              <div className="mb-2 flex items-center justify-between text-xs font-medium text-text-primary">
-                <span>{t("topbar.quickAuthMethod")}</span>
-              </div>
-              <div className="flex items-center gap-2">
-                <select
-                  value={quickAuthMethod}
-                  onChange={(e) => setQuickAuthMethod(e.target.value as AuthMethod)}
-                  className="rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary"
-                >
-                  <option value="agent">{t("auth.agent")}</option>
-                  <option value="password">{t("auth.password")}</option>
-                  <option value="publicKey">{t("auth.publicKey")}</option>
-                </select>
-                {quickAuthMethod === "password" && (
+              {isDbProtocol ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs font-medium text-text-primary">
+                    <span>
+                      {activeDbMeta?.name} · {t("topbar.quickDbAuth")}
+                    </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-normal text-text-secondary">
+                      <input
+                        type="checkbox"
+                        checked={quickDbTls}
+                        onChange={(e) => setQuickDbTls(e.target.checked)}
+                        className="accent-accent"
+                      />
+                      <span>TLS / SSL</span>
+                    </label>
+                  </div>
                   <input
                     type="password"
                     value={quickPassword}
                     onChange={(e) => setQuickPassword(e.target.value)}
-                    placeholder={t("topbar.quickPasswordPlaceholder")}
-                    className="flex-1 rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary placeholder:text-text-muted"
+                    placeholder={t("topbar.quickDbPasswordPlaceholder")}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus:border-accent focus:outline-none"
                   />
-                )}
-              </div>
+                </div>
+              ) : (
+                <>
+                  <div className="mb-2 flex items-center justify-between text-xs font-medium text-text-primary">
+                    <span>{t("topbar.quickAuthMethod")}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={quickAuthMethod}
+                      onChange={(e) => setQuickAuthMethod(e.target.value as AuthMethod)}
+                      className="rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary"
+                    >
+                      <option value="agent">{t("auth.agent")}</option>
+                      <option value="password">{t("auth.password")}</option>
+                      <option value="publicKey">{t("auth.publicKey")}</option>
+                    </select>
+                    {quickAuthMethod === "password" && (
+                      <input
+                        type="password"
+                        value={quickPassword}
+                        onChange={(e) => setQuickPassword(e.target.value)}
+                        placeholder={t("topbar.quickPasswordPlaceholder")}
+                        className="flex-1 rounded-sm border border-border bg-app px-2 py-1 text-xs text-text-primary placeholder:text-text-muted"
+                      />
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </AnimatedPopover>
         </form>

@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -11,7 +12,10 @@ import {
   Database,
   Download,
   Eye,
+  FileCode2,
   FileJson,
+  FileSpreadsheet,
+  FileText,
   Filter,
   KeyRound,
   Layers,
@@ -27,6 +31,7 @@ import {
   Table2,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
@@ -42,6 +47,7 @@ import { detectDangerousDbQuery, getEnvMeta } from "../../lib/safety";
 import { formatSql } from "../../lib/sqlFormatter";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
+import { DbImportModal } from "./DbImportModal";
 import { SqlCodeEditor } from "./SqlCodeEditor";
 import type {
   DatabaseTabModel,
@@ -62,6 +68,110 @@ function formatCopyCell(val: unknown): string {
   if (typeof val === "object") return JSON.stringify(val);
   return String(val);
 }
+
+interface ExportDropdownProps {
+  label: string;
+  showSql: boolean;
+  compact?: boolean;
+  onSelect: (fmt: "csv" | "json" | "sql" | "xlsx") => void;
+}
+
+const ExportDropdown: React.FC<ExportDropdownProps> = ({
+  label,
+  showSql,
+  compact = false,
+  onSelect,
+}) => {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const items: {
+    fmt: "csv" | "json" | "sql" | "xlsx";
+    label: string;
+    ext: string;
+    icon: React.ReactNode;
+  }[] = [
+    { fmt: "csv", label: "CSV", ext: ".csv", icon: <FileText className="h-3.5 w-3.5 text-accent" /> },
+    {
+      fmt: "json",
+      label: "JSON",
+      ext: ".json",
+      icon: <FileJson className="h-3.5 w-3.5 text-warning" />,
+    },
+    ...(showSql
+      ? [
+          {
+            fmt: "sql" as const,
+            label: "SQL INSERT",
+            ext: ".sql",
+            icon: <FileCode2 className="h-3.5 w-3.5 text-accent" />,
+          },
+        ]
+      : []),
+    {
+      fmt: "xlsx",
+      label: "Excel",
+      ext: ".xlsx",
+      icon: <FileSpreadsheet className="h-3.5 w-3.5 text-success" />,
+    },
+  ];
+
+  return (
+    <div ref={wrapRef} className="relative inline-block">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className={`inline-flex items-center gap-1 rounded-sm border border-border bg-app text-text-secondary hover:bg-hover hover:text-text-primary ${
+          compact ? "px-2 py-0.5 text-[10.5px]" : "px-2 py-0.5 text-[11px]"
+        } ${open ? "border-accent/60 bg-hover text-text-primary" : ""}`}
+      >
+        <Download className="h-3 w-3" />
+        <span>{label}</span>
+        <ChevronDown className={`h-3 w-3 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+
+      {open && (
+        <div className="absolute right-0 top-full z-40 mt-1 min-w-[148px] rounded-md border border-border bg-panel p-1 shadow-xl">
+          {items.map((item) => (
+            <button
+              key={item.fmt}
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onSelect(item.fmt);
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-[11.5px] text-text-primary hover:bg-hover"
+            >
+              <span className="inline-flex items-center gap-2">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              <span className="font-mono text-[10px] text-text-muted">{item.ext}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 function escapeCsvCell(val: unknown): string {
   const s = formatCopyCell(val);
@@ -188,9 +298,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [redisValueInput, setRedisValueInput] = useState("");
   const [creatingRedisKey, setCreatingRedisKey] = useState(false);
 
-  // Mongo insert drawer
+  // Mongo insert drawer & Data Import modal
   const [mongoInsertOpen, setMongoInsertOpen] = useState(false);
   const [mongoInsertText, setMongoInsertText] = useState('{\n  "name": "example"\n}');
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   // Multi-tab Query console state
   const queryTabCounterRef = useRef(1);
@@ -280,8 +391,50 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const zoomPercent = Math.round(dbZoom * 100);
   const gridFontPx = Math.round(13 * dbZoom * 10) / 10;
   const editorFontPx = Math.round(13.5 * dbZoom * 10) / 10;
+  const explorerItemFontPx = Math.round(13 * dbZoom * 10) / 10;
   const cellPadY = Math.max(3, Math.round(5 * dbZoom));
   const cellPadX = Math.max(8, Math.round(12 * dbZoom));
+
+  // Resizable Left Object Explorer width (persisted in localStorage)
+  const [explorerWidth, setExplorerWidth] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem("nebula_db_explorer_width"));
+      if (Number.isFinite(raw) && raw >= 170 && raw <= 520) return raw;
+    } catch {
+      // ignore storage read error
+    }
+    return 248;
+  });
+  const [draggingExplorer, setDraggingExplorer] = useState(false);
+
+  const handleExplorerResizeStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setDraggingExplorer(true);
+    const startX = e.clientX;
+    const startW = explorerWidth;
+    let latestW = startW;
+    document.body.style.cursor = "col-resize";
+
+    const onMouseMove = (moveEv: MouseEvent) => {
+      latestW = Math.min(520, Math.max(170, startW + (moveEv.clientX - startX)));
+      setExplorerWidth(latestW);
+    };
+
+    const onMouseUp = () => {
+      setDraggingExplorer(false);
+      document.body.style.cursor = "";
+      try {
+        localStorage.setItem("nebula_db_explorer_width", String(latestW));
+      } catch {
+        // ignore storage write error
+      }
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
 
   const flashZoomBadge = useCallback(() => {
     setZoomToastVisible(true);
@@ -1398,9 +1551,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       ref={rootRef}
       className="relative flex h-full w-full flex-col overflow-hidden bg-app text-xs"
     >
-      {/* Floating Zoom HUD */}
+      {/* Floating Zoom HUD (bottom-right to avoid overlapping toolbar controls) */}
       {zoomToastVisible && (
-        <div className="pointer-events-none absolute right-4 top-11 z-30 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">
+        <div className="pointer-events-none absolute bottom-3 right-4 z-30 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">
           {zoomPercent}%
         </div>
       )}
@@ -1610,10 +1763,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* Left Object Explorer */}
-          <aside className="flex w-60 shrink-0 flex-col border-r border-border bg-sidebar">
+          <aside
+            style={{ width: explorerWidth }}
+            className="flex shrink-0 flex-col bg-sidebar"
+          >
             {/* Namespace Picker */}
-            <div className="space-y-1.5 border-b border-border p-2">
-              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+            <div className="space-y-1.5 border-b border-border p-2.5">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold uppercase tracking-wider text-text-muted">
                 <span>{t("db.namespaces")}</span>
                 <button
                   type="button"
@@ -1621,7 +1777,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   onClick={() => void loadObjects(selectedNs, isRedis ? redisPattern : undefined)}
                   className="rounded-sm p-0.5 hover:bg-hover hover:text-text-primary"
                 >
-                  <RefreshCw className={`h-3 w-3 ${loadingObjects ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingObjects ? "animate-spin" : ""}`} />
                 </button>
               </div>
               <select
@@ -1633,7 +1789,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   setRedisDetail(null);
                   setCellSelection(null);
                 }}
-                className="w-full rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary"
+                className="w-full rounded-sm border border-border bg-app px-2 py-1.5 font-mono text-[12.5px] text-text-primary"
               >
                 {dbTab.namespaces.map((ns) => (
                   <option key={ns.name} value={ns.name}>
@@ -1653,36 +1809,36 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       if (e.key === "Enter") void loadObjects(selectedNs, redisPattern);
                     }}
                     placeholder={t("db.keyPatternPlaceholder")}
-                    className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-app px-2 font-mono text-[11px] text-text-primary"
+                    className="h-7 min-w-0 flex-1 rounded-sm border border-border bg-app px-2 font-mono text-xs text-text-primary"
                   />
                   <button
                     type="button"
                     onClick={() => void loadObjects(selectedNs, redisPattern)}
-                    className="h-6 rounded-sm border border-border bg-panel px-2 text-[11px] text-text-primary hover:bg-hover"
+                    className="h-7 rounded-sm border border-border bg-panel px-2 text-xs text-text-primary hover:bg-hover"
                   >
                     {t("db.scanBtn")}
                   </button>
                 </div>
               ) : (
                 <div className="flex items-center rounded-sm border border-border bg-app px-2">
-                  <Search className="mr-1.5 h-3 w-3 text-text-muted" />
+                  <Search className="mr-1.5 h-3.5 w-3.5 text-text-muted" />
                   <input
                     type="text"
                     value={objectFilter}
                     onChange={(e) => setObjectFilter(e.target.value)}
                     placeholder={t("common.search")}
-                    className="h-6 w-full bg-transparent text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none"
+                    className="h-7 w-full bg-transparent text-xs text-text-primary placeholder:text-text-muted focus:outline-none"
                   />
                 </div>
               )}
             </div>
 
             {/* Object List Header */}
-            <div className="flex h-7 shrink-0 items-center justify-between border-b border-border/60 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+            <div className="flex h-8 shrink-0 items-center justify-between border-b border-border/60 px-2.5 text-[11.5px] font-semibold uppercase tracking-wider text-text-muted">
               <span>
                 {objectSectionTitle} ({filteredObjects.length})
               </span>
-              {isRedis && (
+              {isRedis ? (
                 <button
                   type="button"
                   title={t("db.newKey")}
@@ -1696,16 +1852,26 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     setRedisValueInput("");
                     setActiveView("data");
                   }}
-                  className="inline-flex items-center gap-0.5 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[10px] text-accent hover:bg-accent hover:text-white"
+                  className="inline-flex items-center gap-0.5 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent hover:text-white"
                 >
-                  <Plus className="h-2.5 w-2.5" />
+                  <Plus className="h-3 w-3" />
                   <span>{t("db.newKey")}</span>
                 </button>
-              )}
+              ) : (isSql || isMongo) ? (
+                <button
+                  type="button"
+                  title={t("db.importData")}
+                  onClick={() => setImportModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-medium normal-case tracking-normal text-accent hover:bg-accent hover:text-white"
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>{t("db.importShort")}</span>
+                </button>
+              ) : null}
             </div>
 
             {/* Object Items */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-1">
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {filteredObjects.map((obj) => {
                 const isSelected =
                   selectedObj?.name === obj.name && selectedObj?.namespace === obj.namespace;
@@ -1713,27 +1879,33 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   <button
                     key={`${obj.namespace}:${obj.name}`}
                     type="button"
+                    title={obj.name}
                     onClick={() => handleSelectObject(obj)}
-                    className={`flex w-full items-center justify-between gap-1.5 rounded-sm px-2 py-1 text-left text-xs ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left ${
                       isSelected
                         ? "bg-accent/15 font-medium text-accent"
                         : "text-text-secondary hover:bg-hover hover:text-text-primary"
                     }`}
                   >
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 items-center gap-2">
                       {isRedis ? (
-                        <KeyRound className="h-3 w-3 shrink-0 text-warning" />
+                        <KeyRound className="h-3.5 w-3.5 shrink-0 text-warning" />
                       ) : (
-                        <Table2 className="h-3 w-3 shrink-0 text-accent/80" />
+                        <Table2 className="h-3.5 w-3.5 shrink-0 text-accent/80" />
                       )}
-                      <span className="truncate font-mono text-[11px]">{obj.name}</span>
+                      <span
+                        style={{ fontSize: `${explorerItemFontPx}px` }}
+                        className="truncate font-mono leading-snug"
+                      >
+                        {obj.name}
+                      </span>
                     </div>
                     {obj.extra ? (
-                      <span className="shrink-0 rounded-sm bg-app px-1 py-0.5 font-mono text-[9px] uppercase text-text-muted">
+                      <span className="shrink-0 rounded-sm bg-app px-1.5 py-0.5 font-mono text-[10px] uppercase text-text-muted">
                         {obj.extra}
                       </span>
                     ) : obj.rowCount !== null && obj.rowCount !== undefined ? (
-                      <span className="shrink-0 font-mono text-[10px] text-text-muted">
+                      <span className="shrink-0 font-mono text-[11px] text-text-muted">
                         {obj.rowCount}
                       </span>
                     ) : null}
@@ -1742,10 +1914,20 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               })}
 
               {filteredObjects.length === 0 && !loadingObjects && (
-                <div className="py-6 text-center text-[11px] text-text-muted">{t("common.none")}</div>
+                <div className="py-6 text-center text-xs text-text-muted">{t("common.none")}</div>
               )}
             </div>
           </aside>
+
+          {/* Draggable Divider between Object Explorer & Main Area */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            onMouseDown={handleExplorerResizeStart}
+            className={`relative z-10 w-[5px] shrink-0 cursor-col-resize select-none border-l border-border transition-colors ${
+              draggingExplorer ? "bg-accent/50" : "bg-transparent hover:bg-accent/35"
+            }`}
+          />
 
           {/* Main Area */}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -2001,47 +2183,23 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             </button>
                           </div>
                         )}
+                        {(isSql || isMongo) && (
+                          <button
+                            type="button"
+                            title={t("db.importData")}
+                            onClick={() => setImportModalOpen(true)}
+                            className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>{t("db.importShort")}</span>
+                          </button>
+                        )}
                         {previewResult && (
-                          <>
-                            <button
-                              type="button"
-                              title={t("db.exportCsv")}
-                              onClick={() => handleExport(previewResult, "csv")}
-                              className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
-                            >
-                              <Download className="h-3 w-3" />
-                              CSV
-                            </button>
-                            <button
-                              type="button"
-                              title={t("db.exportJson")}
-                              onClick={() => handleExport(previewResult, "json")}
-                              className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
-                            >
-                              <Download className="h-3 w-3" />
-                              JSON
-                            </button>
-                            {isSql && (
-                              <button
-                                type="button"
-                                title={t("db.exportSql")}
-                                onClick={() => handleExport(previewResult, "sql")}
-                                className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
-                              >
-                                <Download className="h-3 w-3" />
-                                SQL
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              title={t("db.exportXlsx")}
-                              onClick={() => handleExport(previewResult, "xlsx")}
-                              className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
-                            >
-                              <Download className="h-3 w-3" />
-                              XLSX
-                            </button>
-                          </>
+                          <ExportDropdown
+                            label={t("db.exportShort")}
+                            showSql={isSql}
+                            onSelect={(fmt) => handleExport(previewResult, fmt)}
+                          />
                         )}
                       </div>
                     </div>
@@ -2483,36 +2641,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           />
                         </div>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => handleExport(queryResult, "csv")}
-                        className="rounded-sm border border-border bg-app px-2 py-0.5 text-[10px] text-text-secondary hover:bg-hover"
-                      >
-                        CSV
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleExport(queryResult, "json")}
-                        className="rounded-sm border border-border bg-app px-2 py-0.5 text-[10px] text-text-secondary hover:bg-hover"
-                      >
-                        JSON
-                      </button>
-                      {isSql && (
-                        <button
-                          type="button"
-                          onClick={() => handleExport(queryResult, "sql")}
-                          className="rounded-sm border border-border bg-app px-2 py-0.5 text-[10px] text-text-secondary hover:bg-hover"
-                        >
-                          SQL
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleExport(queryResult, "xlsx")}
-                        className="rounded-sm border border-border bg-app px-2 py-0.5 text-[10px] text-text-secondary hover:bg-hover"
-                      >
-                        XLSX
-                      </button>
+                      <ExportDropdown
+                        label={t("db.exportShort")}
+                        showSql={isSql}
+                        compact
+                        onSelect={(fmt) => handleExport(queryResult, fmt)}
+                      />
                     </div>
                   )}
                 </div>
@@ -2524,6 +2658,37 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             )}
           </div>
         </div>
+      )}
+
+      {/* Data Import Modal (JSON / CSV / XLSX / SQL) */}
+      {(isSql || isMongo) && (
+        <DbImportModal
+          open={importModalOpen}
+          onClose={() => setImportModalOpen(false)}
+          runtimeId={dbTab.runtimeId}
+          engine={dbTab.engine}
+          namespace={selectedNs}
+          objects={objects}
+          defaultTable={selectedObj?.name ?? null}
+          onImported={async (targetTable) => {
+            try {
+              const refreshed = await api.dbListObjects(dbTab.runtimeId, selectedNs);
+              setObjects(refreshed);
+              if (targetTable) {
+                const found = refreshed.find(
+                  (o) => o.name.toLowerCase() === targetTable.toLowerCase()
+                );
+                if (found) {
+                  handleSelectObject(found);
+                } else if (selectedObj && selectedObj.name.toLowerCase() === targetTable.toLowerCase()) {
+                  void loadObjectData(selectedObj, 0);
+                }
+              }
+            } catch {
+              void loadObjects(selectedNs);
+            }
+          }}
+        />
       )}
     </div>
   );

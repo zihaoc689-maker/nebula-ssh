@@ -3,7 +3,7 @@ import { normalizeLanguage, setActiveLanguage, translate } from "../lib/i18n";
 import { syncAppIconToTheme } from "../lib/logoSvg";
 import { detectDangerousSshCommand } from "../lib/safety";
 import { api, isTauriRuntime } from "../lib/tauri";
-import { clearTerminalBuffer } from "../lib/terminalBuffer";
+import { clearTerminalBuffer, getTerminalSize } from "../lib/terminalBuffer";
 import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
 import type {
   AppSettings,
@@ -91,6 +91,7 @@ function saveDbQueryHistory(items: DbQueryHistoryItem[]) {
   }
 }
 
+const quickDbConfigs = new Map<string, { conn: DbConnection; password?: string }>();
 let dbZoomPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDbQuerySeq = 0;
 
@@ -203,6 +204,7 @@ interface AppStoreState {
   toggleDbGroupCollapsed: (groupId: string) => Promise<void>;
   reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) => Promise<void>;
   openDbInTab: (conn: DbConnection) => Promise<void>;
+  openQuickDbConnect: (conn: DbConnection, password?: string) => Promise<void>;
   reconnectDbTab: (tabId: string) => Promise<void>;
   setSidebarMode: (mode: "ssh" | "database") => void;
   openDbModal: (conn?: DbConnection | null, defaultGroupId?: string | null) => void;
@@ -700,6 +702,75 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  openQuickDbConnect: async (conn, password) => {
+    const tabId = uid();
+    const runtimeId = uid();
+    quickDbConfigs.set(runtimeId, { conn, password });
+
+    const dbTab: DatabaseTabModel = {
+      runtimeId,
+      dbId: conn.id,
+      name: conn.name,
+      engine: conn.engine,
+      host: conn.host,
+      port: conn.port,
+      database: conn.database,
+      filePath: conn.filePath ?? null,
+      sshTunnelSessionId: conn.sshTunnelSessionId ?? null,
+      environment: conn.environment ?? null,
+      state: "connecting",
+      namespaces: [],
+    };
+    const tab: WorkspaceTab = {
+      id: tabId,
+      kind: "database",
+      title: conn.name,
+      panes: [],
+      splitDirection: "vertical",
+      activePaneId: "",
+      broadcastEnabled: false,
+      broadcastPaneIds: [],
+      colRatio: 50,
+      rowRatio: 50,
+      dbTab,
+    };
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tabId,
+    }));
+
+    try {
+      const secrets = password ? { password, clearPassword: false } : null;
+      const res = await api.quickConnectDb(runtimeId, conn, secrets);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "connected",
+                  serverVersion: res.serverVersion ?? null,
+                  namespaces: res.namespaces,
+                  errorMessage: null,
+                },
+              }
+            : t
+        ),
+      }));
+    } catch (err) {
+      const msg = String(err);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            : t
+        ),
+      }));
+      get().pushToast("error", translate("db.connectFailed", { err: msg }));
+    }
+  },
+
   reconnectDbTab: async (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab?.dbTab) return;
@@ -713,7 +784,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
     await api.disconnectDb(runtimeId).catch(() => {});
     try {
-      const res = await api.connectDb(runtimeId, dbId);
+      const quickCfg = quickDbConfigs.get(runtimeId);
+      const res = quickCfg
+        ? await api.quickConnectDb(
+            runtimeId,
+            quickCfg.conn,
+            quickCfg.password ? { password: quickCfg.password, clearPassword: false } : null
+          )
+        : await api.connectDb(runtimeId, dbId);
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId && t.dbTab
@@ -795,7 +873,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
 
     try {
-      const info = await api.openLocalTerminal(connectionId, shellId, null, 100, 32);
+      // Wait for TerminalPane to mount & compute exact xterm cols/rows before spawning ConPTY
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+      const measured = getTerminalSize(connectionId);
+      const info = await api.openLocalTerminal(
+        connectionId,
+        shellId,
+        null,
+        measured?.cols ?? 100,
+        measured?.rows ?? 32
+      );
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId
@@ -1178,6 +1267,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await new Promise((r) => setTimeout(r, exitMs + 25));
     }
     if (tab.kind === "database" && tab.dbTab) {
+      quickDbConfigs.delete(tab.dbTab.runtimeId);
       await api.disconnectDb(tab.dbTab.runtimeId).catch(() => {});
     } else {
       await Promise.all(
@@ -1660,7 +1750,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (!pane) return;
     if (pane.isLocal) {
       try {
-        await api.openLocalTerminal(pane.connectionId, pane.localShellId ?? null, null, 100, 32);
+        const measured = getTerminalSize(pane.connectionId);
+        await api.openLocalTerminal(
+          pane.connectionId,
+          pane.localShellId ?? null,
+          null,
+          measured?.cols ?? 100,
+          measured?.rows ?? 32
+        );
       } catch (err) {
         get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
       }

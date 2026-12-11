@@ -8,6 +8,7 @@ import {
   FolderOpen,
   FolderPlus,
   Pencil,
+  Play,
   Plus,
   Search,
   Server,
@@ -392,6 +393,17 @@ export const SessionTree: React.FC = () => {
           </div>
         </div>
         <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+          <button
+            type="button"
+            title={t("common.connect")}
+            onClick={(e) => {
+              e.stopPropagation();
+              void openSessionInTab(session);
+            }}
+            className="rounded-sm p-1 text-success hover:bg-panel"
+          >
+            <Play className="h-3 w-3" />
+          </button>
           <button
             type="button"
             title={t("sidebar.editSession")}

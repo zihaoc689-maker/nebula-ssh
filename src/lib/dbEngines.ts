@@ -1,4 +1,4 @@
-import type { DbEngine } from "../types";
+import type { DbConnection, DbEngine } from "../types";
 
 export interface DbEngineMeta {
   id: DbEngine;
@@ -136,8 +136,13 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
   let useTls = false;
   if (lower.startsWith("mysql://")) engine = "mysql";
   else if (lower.startsWith("mariadb://")) engine = "mariadb";
-  else if (lower.startsWith("postgres://") || lower.startsWith("postgresql://")) engine = "postgres";
-  else if (lower.startsWith("clickhouse://")) engine = "clickhouse";
+  else if (
+    lower.startsWith("postgres://") ||
+    lower.startsWith("postgresql://") ||
+    lower.startsWith("pg://")
+  )
+    engine = "postgres";
+  else if (lower.startsWith("clickhouse://") || lower.startsWith("ch://")) engine = "clickhouse";
   else if (lower.startsWith("rediss://")) {
     engine = "redis";
     useTls = true;
@@ -145,11 +150,14 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
   else if (lower.startsWith("mongodb+srv://")) {
     engine = "mongodb";
     useTls = true;
-  } else if (lower.startsWith("mongodb://")) engine = "mongodb";
+  } else if (lower.startsWith("mongodb://") || lower.startsWith("mongo://")) engine = "mongodb";
+  else if (lower.startsWith("es://") || lower.startsWith("elasticsearch://")) engine = "elasticsearch";
   else if (lower.startsWith("https://")) {
     engine = "elasticsearch";
     useTls = true;
   } else if (lower.startsWith("http://")) engine = "elasticsearch";
+
+  if (!engine) return null;
 
   try {
     const normalized = input.replace(/^[a-zA-Z0-9+.-]+:\/\//, "http://");
@@ -173,4 +181,80 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
   } catch {
     return null;
   }
+}
+
+export function buildQuickDbConnection(
+  rawInput: string,
+  selectedEngine: DbEngine,
+  opts?: { password?: string; useTls?: boolean }
+): { connection: DbConnection; password?: string } {
+  const input = rawInput.trim();
+  const uriParsed = parseDbConnectionUri(input);
+  const engine: DbEngine = uriParsed?.engine ?? selectedEngine;
+  const meta = getDbEngineMeta(engine);
+
+  let host = "127.0.0.1";
+  let port = meta.defaultPort;
+  let username = meta.defaultUser;
+  let password = opts?.password?.trim() ? opts.password : undefined;
+  let database = meta.defaultDb;
+  let useTls = Boolean(opts?.useTls);
+  let redisDb = 0;
+  let filePath: string | null = null;
+
+  if (engine === "sqlite") {
+    filePath = uriParsed?.filePath ?? input.replace(/^sqlite:\/\//i, "").trim();
+    database = "main";
+    host = "";
+    port = 0;
+    username = "";
+  } else if (uriParsed) {
+    host = uriParsed.host || "127.0.0.1";
+    port = uriParsed.port ?? meta.defaultPort;
+    if (uriParsed.username !== undefined) username = uriParsed.username;
+    if (uriParsed.password !== undefined) password = uriParsed.password;
+    if (uriParsed.database !== undefined) database = uriParsed.database;
+    if (uriParsed.useTls !== undefined) useTls = uriParsed.useTls || useTls;
+    if (uriParsed.redisDb !== undefined) redisDb = uriParsed.redisDb;
+  } else {
+    // Parse shorthand: [user[:pass]@]host[:port][/db]
+    const fakeUrl = `${engine}://${input}`;
+    const parsedShorthand = parseDbConnectionUri(fakeUrl);
+    if (parsedShorthand) {
+      host = parsedShorthand.host || "127.0.0.1";
+      port = parsedShorthand.port ?? meta.defaultPort;
+      if (parsedShorthand.username !== undefined) username = parsedShorthand.username;
+      if (parsedShorthand.password !== undefined) password = parsedShorthand.password;
+      if (parsedShorthand.database !== undefined) database = parsedShorthand.database;
+      if (parsedShorthand.redisDb !== undefined) redisDb = parsedShorthand.redisDb;
+    } else {
+      host = input || "127.0.0.1";
+    }
+  }
+
+  const shortFile = filePath ? filePath.split(/[\\/]/).pop() || filePath : "";
+  const displayName =
+    engine === "sqlite"
+      ? `SQLite (${shortFile || "memory"})`
+      : `${meta.name} (${host}:${port}${database ? `/${database}` : ""})`;
+
+  const nowIso = new Date().toISOString();
+  const connection: DbConnection = {
+    id: `quick-${Date.now().toString(36)}`,
+    name: displayName,
+    engine,
+    host,
+    port,
+    username,
+    database,
+    useTls,
+    hasPassword: Boolean(password),
+    filePath,
+    redisDb,
+    sortOrder: 0,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  return { connection, password };
 }

@@ -15,6 +15,7 @@ struct LocalPtySession {
     master: StdMutex<Box<dyn MasterPty + Send>>,
     writer: StdMutex<Box<dyn Write + Send>>,
     child: StdMutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    last_size: StdMutex<(u16, u16)>,
 }
 
 pub struct LocalPtyManager {
@@ -121,11 +122,13 @@ impl LocalPtyManager {
             .or_else(|| available.into_iter().next())
             .ok_or_else(|| AppError::Other("No local shell found on this system".into()))?;
 
+        let init_rows = rows.max(5);
+        let init_cols = cols.max(20);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: rows.max(5),
-                cols: cols.max(20),
+                rows: init_rows,
+                cols: init_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -167,6 +170,7 @@ impl LocalPtyManager {
             master: StdMutex::new(pair.master),
             writer: StdMutex::new(writer),
             child: StdMutex::new(child),
+            last_size: StdMutex::new((init_cols, init_rows)),
         });
 
         {
@@ -244,13 +248,28 @@ impl LocalPtyManager {
             map.get(connection_id).cloned()
         };
         if let Some(sess) = sess {
-            if let Ok(master) = sess.master.lock() {
-                let _ = master.resize(PtySize {
-                    rows: rows.max(5),
-                    cols: cols.max(20),
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+            let next_cols = cols.max(20);
+            let next_rows = rows.max(5);
+            let changed = match sess.last_size.lock() {
+                Ok(mut prev) => {
+                    if *prev == (next_cols, next_rows) {
+                        false
+                    } else {
+                        *prev = (next_cols, next_rows);
+                        true
+                    }
+                }
+                Err(_) => true,
+            };
+            if changed {
+                if let Ok(master) = sess.master.lock() {
+                    let _ = master.resize(PtySize {
+                        rows: next_rows,
+                        cols: next_cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
             }
         }
         Ok(())

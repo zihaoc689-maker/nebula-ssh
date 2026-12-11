@@ -119,6 +119,7 @@ pub fn run() {
             commands::delete_db_connection,
             commands::test_db_connection,
             commands::connect_db,
+            commands::quick_connect_db,
             commands::disconnect_db,
             commands::db_list_namespaces,
             commands::db_list_objects,

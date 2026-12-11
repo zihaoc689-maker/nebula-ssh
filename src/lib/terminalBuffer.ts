@@ -12,7 +12,18 @@ interface ConnectionBuffer {
 }
 
 const buffers = new Map<string, ConnectionBuffer>();
+const measuredSizes = new Map<string, { cols: number; rows: number }>();
 let globalListenerStarted = false;
+
+export function recordTerminalSize(connectionId: string, cols: number, rows: number): void {
+  if (cols > 0 && rows > 0) {
+    measuredSizes.set(connectionId, { cols, rows });
+  }
+}
+
+export function getTerminalSize(connectionId: string): { cols: number; rows: number } | null {
+  return measuredSizes.get(connectionId) ?? null;
+}
 
 function getOrCreate(connectionId: string): ConnectionBuffer {
   let entry = buffers.get(connectionId);
@@ -58,5 +69,6 @@ export function subscribeTerminalOutput(
 
 export function clearTerminalBuffer(connectionId: string): void {
   buffers.delete(connectionId);
+  measuredSizes.delete(connectionId);
   clearTerminalLog(connectionId);
 }

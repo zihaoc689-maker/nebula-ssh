@@ -159,7 +159,28 @@ impl DbManager {
             .store
             .get_db_connection(db_config_id)?
             .ok_or_else(|| AppError::NotFound(format!("Database connection {}", db_config_id)))?;
-        let password = Self::resolve_password(&raw_conn, None)?;
+        self.connect_with_config(app, runtime_id, raw_conn, None).await
+    }
+
+    pub async fn connect_ephemeral(
+        &self,
+        app: AppHandle,
+        runtime_id: String,
+        raw_conn: DbConnection,
+        secrets: Option<DbSecretInput>,
+    ) -> AppResult<DbConnectResponse> {
+        self.connect_with_config(app, runtime_id, raw_conn, secrets.as_ref())
+            .await
+    }
+
+    async fn connect_with_config(
+        &self,
+        app: AppHandle,
+        runtime_id: String,
+        raw_conn: DbConnection,
+        override_secret: Option<&DbSecretInput>,
+    ) -> AppResult<DbConnectResponse> {
+        let password = Self::resolve_password(&raw_conn, override_secret)?;
         let pw = password.as_deref();
         let (conn, tunnel) = self.prepare_effective_conn(app, &raw_conn).await?;
 

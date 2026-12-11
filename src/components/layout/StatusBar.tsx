@@ -67,7 +67,9 @@ export const StatusBar: React.FC = () => {
               </span>
             </div>
             <span className="truncate text-text-muted">
-              {activePane.username}@{activePane.host}:{activePane.port}
+              {activePane.isLocal
+                ? activePane.localShellName ?? activePane.title
+                : `${activePane.username}@${activePane.host}:${activePane.port}`}
             </span>
             {activePane.proxyJumps.length > 0 && (
               <span className="rounded-sm bg-hover px-1.5 py-0.5 text-[10px] text-accent">

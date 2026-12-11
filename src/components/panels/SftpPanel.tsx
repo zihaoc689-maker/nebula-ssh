@@ -110,8 +110,9 @@ export const SftpPanel: React.FC = () => {
   const [creatingDir, setCreatingDir] = useState(false);
   const [newDirName, setNewDirName] = useState("");
 
-  const connId = activePane?.connectionId ?? null;
-  const isConnected = activePane?.state === "connected";
+  const isSshPane = Boolean(activePane && !activePane.isLocal);
+  const connId = isSshPane ? activePane!.connectionId : null;
+  const isConnected = isSshPane && activePane!.state === "connected";
 
   const loadLocal = useCallback(
     async (targetPath?: string) => {
@@ -162,7 +163,7 @@ export const SftpPanel: React.FC = () => {
   }, [loadLocal]);
 
   // Unified atomic effect for connection switch + follow-terminal sync (eliminates race between loadRemote(".") and loadRemote(activeCwd))
-  const activeCwd = activePane?.currentCwd ?? null;
+  const activeCwd = isSshPane ? activePane?.currentCwd ?? null : null;
   useEffect(() => {
     if (!connId || !isConnected) {
       reqSeqRef.current += 1;

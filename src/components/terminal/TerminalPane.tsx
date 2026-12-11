@@ -23,7 +23,7 @@ import {
 import { useI18n } from "../../hooks/useI18n";
 import { getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
-import { subscribeTerminalOutput } from "../../lib/terminalBuffer";
+import { recordTerminalSize, subscribeTerminalOutput } from "../../lib/terminalBuffer";
 import {
   getTerminalLogContent,
   isTerminalRecording,
@@ -93,6 +93,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!el) return;
 
     const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
+    const isWindowsHost =
+      typeof navigator !== "undefined" && /windows|win32|win64/i.test(navigator.userAgent);
     const term = new Terminal({
       allowProposedApi: true,
       fontFamily: settings.fontFamily,
@@ -105,6 +107,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       minimumContrastRatio: 4.5,
       convertEol: false,
       allowTransparency: settings.opacity < 1,
+      ...(pane.isLocal && isWindowsHost ? { windowsPty: { backend: "conpty" as const } } : {}),
     });
 
     const fit = new FitAddon();
@@ -118,6 +121,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     term.open(el);
     fit.fit();
+    recordTerminalSize(pane.connectionId, term.cols, term.rows);
 
     if (settings.webglEnabled) {
       try {
@@ -158,8 +162,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     });
 
-    // Send initial terminal dimensions
-    void api.resizeTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+    // Send initial terminal dimensions (only if backend session is already registered)
+    if (pane.isLocal) {
+      void api.resizeLocalTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+    } else {
+      void api.resizeTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+    }
 
     // Handle keyboard input & broadcast fan-out (always read fresh pane state from store!)
     const onDataDisp = term.onData((data) => {
@@ -226,6 +234,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     // Forward PTY SIGWINCH on resize
     const onResizeDisp = term.onResize(({ cols, rows }) => {
+      recordTerminalSize(pane.connectionId, cols, rows);
       if (pane.isLocal) {
         void api.resizeLocalTerminal(pane.connectionId, cols, rows).catch(() => {});
       } else {
@@ -233,14 +242,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     });
 
+    let resizeRafId: number | null = null;
     const resizeObserver = new ResizeObserver(() => {
-      if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+      if (el.offsetWidth <= 0 || el.offsetHeight <= 0) return;
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
         try {
           fit.fit();
+          recordTerminalSize(pane.connectionId, term.cols, term.rows);
         } catch {
           // ignore fit race during teardown
         }
-      }
+      });
     });
     resizeObserver.observe(el);
 
@@ -273,6 +287,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => {
       unsubscribeOutput();
       if (promptScanTimerRef.current) clearTimeout(promptScanTimerRef.current);
+      if (resizeRafId !== null) cancelAnimationFrame(resizeRafId);
       resizeObserver.disconnect();
       osc7Disp.dispose();
       titleDisp.dispose();
@@ -372,27 +387,52 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     try {
       fitRef.current?.fit();
+      recordTerminalSize(pane.connectionId, term.cols, term.rows);
+      if (pane.state === "connected") {
+        if (pane.isLocal) {
+          void api.resizeLocalTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+        } else {
+          void api.resizeTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+        }
+      }
     } catch {
       // ignore
     }
-  }, [settings, pane.themeOverride, effectiveFontSize]);
+  }, [settings, pane.themeOverride, effectiveFontSize, pane.connectionId, pane.isLocal, pane.state]);
 
-  // Re-fit & focus when pane becomes active, connected, or tab becomes visible
+  // Re-fit, explicitly sync PTY dimensions, and focus when pane becomes active, connected, or visible
   useEffect(() => {
-    if (isTabVisible && fitRef.current) {
-      const id = requestAnimationFrame(() => {
-        try {
-          fitRef.current?.fit();
-          if (isActive) {
-            termRef.current?.focus();
+    if (!isTabVisible || !fitRef.current) return;
+    const syncAndFit = (shouldFocus: boolean) => {
+      const el = containerRef.current;
+      const term = termRef.current;
+      const fit = fitRef.current;
+      if (!el || !term || !fit || el.offsetWidth <= 0 || el.offsetHeight <= 0) return;
+      try {
+        fit.fit();
+        recordTerminalSize(pane.connectionId, term.cols, term.rows);
+        if (pane.state === "connected") {
+          if (pane.isLocal) {
+            void api.resizeLocalTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
+          } else {
+            void api.resizeTerminal(pane.connectionId, term.cols, term.rows).catch(() => {});
           }
-        } catch {
-          // ignore
         }
-      });
-      return () => cancelAnimationFrame(id);
-    }
-  }, [isActive, isTabVisible, pane.state]);
+        if (shouldFocus) {
+          term.focus();
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const rafId = requestAnimationFrame(() => syncAndFit(isActive));
+    const settleTimer = setTimeout(() => syncAndFit(false), 180);
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(settleTimer);
+    };
+  }, [isActive, isTabVisible, pane.state, pane.connectionId, pane.isLocal]);
 
   // Right-click paste (always read fresh pane state from store!)
   const handleContextMenu = async (e: React.MouseEvent) => {
@@ -750,7 +790,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div ref={containerRef} className="h-full w-full" />
 
         {zoomToastVisible && (
-          <div className="pointer-events-none absolute right-3 top-2 z-20 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">
+          <div className="pointer-events-none absolute bottom-3 right-4 z-20 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">
             {effectiveFontSize}px ({zoomPercent}%)
           </div>
         )}

@@ -1,5 +1,5 @@
 import React from "react";
-import { KeyRound, RefreshCw, Route, Server, ShieldCheck, Unplug } from "lucide-react";
+import { KeyRound, RefreshCw, Route, Server, ShieldCheck, Terminal, Unplug } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { useAppStore } from "../../store/useAppStore";
 import { ConnectionDot } from "../terminal/TerminalPane";
@@ -21,7 +21,11 @@ export const ConnectionInfoPanel: React.FC = () => {
       <div className="rounded-md border border-border bg-app p-3 space-y-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 font-semibold text-text-primary">
-            <Server className="h-4 w-4 text-accent" />
+            {activePane.isLocal ? (
+              <Terminal className="h-4 w-4 text-accent" />
+            ) : (
+              <Server className="h-4 w-4 text-accent" />
+            )}
             <span>{activePane.title}</span>
           </div>
           <div className="flex items-center gap-1.5">
@@ -38,21 +42,32 @@ export const ConnectionInfoPanel: React.FC = () => {
         </div>
 
         <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[11px]">
-          <dt className="text-text-muted">{t("connInfo.host")}</dt>
-          <dd className="col-span-2 font-mono text-text-primary">
-            {activePane.host}:{activePane.port}
-          </dd>
-          <dt className="text-text-muted">{t("connInfo.username")}</dt>
-          <dd className="col-span-2 font-mono text-text-primary">{activePane.username}</dd>
-          <dt className="text-text-muted">{t("connInfo.authMethod")}</dt>
-          <dd className="col-span-2 flex items-center gap-1 text-text-primary">
-            <KeyRound className="h-3 w-3 text-accent" />
-            {activePane.authMethod === "password"
-              ? t("auth.password")
-              : activePane.authMethod === "publicKey"
-                ? t("auth.publicKey")
-                : t("auth.agent")}
-          </dd>
+          {activePane.isLocal ? (
+            <>
+              <dt className="text-text-muted">{t("local.terminal")}</dt>
+              <dd className="col-span-2 font-mono text-text-primary">
+                {activePane.localShellName ?? activePane.title}
+              </dd>
+            </>
+          ) : (
+            <>
+              <dt className="text-text-muted">{t("connInfo.host")}</dt>
+              <dd className="col-span-2 font-mono text-text-primary">
+                {activePane.host}:{activePane.port}
+              </dd>
+              <dt className="text-text-muted">{t("connInfo.username")}</dt>
+              <dd className="col-span-2 font-mono text-text-primary">{activePane.username}</dd>
+              <dt className="text-text-muted">{t("connInfo.authMethod")}</dt>
+              <dd className="col-span-2 flex items-center gap-1 text-text-primary">
+                <KeyRound className="h-3 w-3 text-accent" />
+                {activePane.authMethod === "password"
+                  ? t("auth.password")
+                  : activePane.authMethod === "publicKey"
+                    ? t("auth.publicKey")
+                    : t("auth.agent")}
+              </dd>
+            </>
+          )}
           {activePane.connectedAt && (
             <>
               <dt className="text-text-muted">{t("connInfo.connectedAt")}</dt>
@@ -70,39 +85,41 @@ export const ConnectionInfoPanel: React.FC = () => {
         )}
       </div>
 
-      {/* ProxyJump Chain */}
-      <div className="rounded-md border border-border bg-app p-3 space-y-2">
-        <div className="flex items-center gap-1.5 font-semibold text-text-primary">
-          <Route className="h-3.5 w-3.5 text-accent" />
-          <span>{t("connInfo.proxyJumps")}</span>
-        </div>
-        {activePane.proxyJumps.length === 0 ? (
-          <div className="text-[11px] text-text-muted">{t("connInfo.direct")}</div>
-        ) : (
-          <ol className="space-y-1.5 text-[11px]">
-            {activePane.proxyJumps.map((hop, idx) => (
-              <li
-                key={`${hop}-${idx}`}
-                className="flex items-center gap-2 rounded-sm bg-panel px-2 py-1 font-mono text-text-primary"
-              >
-                <span className="rounded-sm bg-accent/20 px-1 text-[10px] text-accent">
-                  #{idx + 1}
+      {/* ProxyJump Chain (SSH only) */}
+      {!activePane.isLocal && (
+        <div className="rounded-md border border-border bg-app p-3 space-y-2">
+          <div className="flex items-center gap-1.5 font-semibold text-text-primary">
+            <Route className="h-3.5 w-3.5 text-accent" />
+            <span>{t("connInfo.proxyJumps")}</span>
+          </div>
+          {activePane.proxyJumps.length === 0 ? (
+            <div className="text-[11px] text-text-muted">{t("connInfo.direct")}</div>
+          ) : (
+            <ol className="space-y-1.5 text-[11px]">
+              {activePane.proxyJumps.map((hop, idx) => (
+                <li
+                  key={`${hop}-${idx}`}
+                  className="flex items-center gap-2 rounded-sm bg-panel px-2 py-1 font-mono text-text-primary"
+                >
+                  <span className="rounded-sm bg-accent/20 px-1 text-[10px] text-accent">
+                    #{idx + 1}
+                  </span>
+                  <span className="truncate">{hop}</span>
+                  <ShieldCheck className="ml-auto h-3 w-3 shrink-0 text-success" />
+                </li>
+              ))}
+              <li className="flex items-center gap-2 rounded-sm border border-accent/40 bg-panel px-2 py-1 font-mono text-text-primary">
+                <span className="rounded-sm bg-success/20 px-1 text-[10px] text-success">
+                  →
                 </span>
-                <span className="truncate">{hop}</span>
-                <ShieldCheck className="ml-auto h-3 w-3 shrink-0 text-success" />
+                <span className="truncate">
+                  {activePane.username}@{activePane.host}:{activePane.port}
+                </span>
               </li>
-            ))}
-            <li className="flex items-center gap-2 rounded-sm border border-accent/40 bg-panel px-2 py-1 font-mono text-text-primary">
-              <span className="rounded-sm bg-success/20 px-1 text-[10px] text-success">
-                →
-              </span>
-              <span className="truncate">
-                {activePane.username}@{activePane.host}:{activePane.port}
-              </span>
-            </li>
-          </ol>
-        )}
-      </div>
+            </ol>
+          )}
+        </div>
+      )}
 
       {/* Actions */}
       <div className="flex items-center gap-2">
