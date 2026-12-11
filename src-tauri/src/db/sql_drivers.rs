@@ -352,6 +352,7 @@ pub async fn mysql_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: None,
+            total_rows: None,
         })
     } else {
         let done = sqlx::query(sql)
@@ -365,6 +366,7 @@ pub async fn mysql_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: Some(format!("Query OK, {} row(s) affected", done.rows_affected())),
+            total_rows: None,
         })
     }
 }
@@ -672,6 +674,7 @@ pub async fn pg_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: None,
+            total_rows: None,
         })
     } else {
         let done = sqlx::query(sql)
@@ -685,6 +688,7 @@ pub async fn pg_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: Some(format!("Query OK, {} row(s) affected", done.rows_affected())),
+            total_rows: None,
         })
     }
 }
@@ -852,6 +856,7 @@ pub async fn sqlite_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: None,
+            total_rows: None,
         })
     } else {
         let affected = guard
@@ -864,6 +869,7 @@ pub async fn sqlite_execute_query(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: None,
             message: Some(format!("Query OK, {} row(s) affected", affected)),
+            total_rows: None,
         })
     }
 }
@@ -967,6 +973,7 @@ pub async fn clickhouse_execute_query(
                 execution_ms: start.elapsed().as_millis() as u64,
                 raw_json: None,
                 message: None,
+                total_rows: None,
             });
         }
     }
@@ -982,6 +989,7 @@ pub async fn clickhouse_execute_query(
         } else {
             text.trim().to_string()
         }),
+        total_rows: None,
     })
 }
 

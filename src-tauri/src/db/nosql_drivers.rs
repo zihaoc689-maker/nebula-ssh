@@ -619,6 +619,7 @@ pub async fn redis_exec_command(
         execution_ms: start.elapsed().as_millis() as u64,
         raw_json: Some(json_val),
         message: None,
+        total_rows: None,
     })
 }
 
@@ -803,6 +804,7 @@ pub async fn mongo_find_documents(
         execution_ms: start.elapsed().as_millis() as u64,
         raw_json: Some(Value::Array(docs_json)),
         message: None,
+        total_rows: None,
     })
 }
 
@@ -894,6 +896,7 @@ pub async fn mongo_run_query(
         execution_ms: start.elapsed().as_millis() as u64,
         raw_json: Some(json_res),
         message: None,
+        total_rows: None,
     })
 }
 
@@ -987,6 +990,7 @@ pub async fn es_send_request(
             execution_ms: start.elapsed().as_millis() as u64,
             raw_json: Some(parsed),
             message: None,
+            total_rows: None,
         });
     }
 
@@ -997,6 +1001,7 @@ pub async fn es_send_request(
         execution_ms: start.elapsed().as_millis() as u64,
         raw_json: Some(parsed),
         message: None,
+        total_rows: None,
     })
 }
 

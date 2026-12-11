@@ -1,10 +1,11 @@
 use std::time::Duration;
 
+use base64::Engine;
 use chrono::Utc;
 use russh::ChannelMsg;
 
 use crate::error::{AppError, AppResult};
-use crate::models::ServerMetrics;
+use crate::models::{DiskMountInfo, ProcessInfo, ServerMetrics};
 use crate::ssh::client::SharedSshHandle;
 
 const METRICS_CMD: &str = concat!(
@@ -21,9 +22,12 @@ const METRICS_CMD: &str = concat!(
     "awk \"/^MemTotal:|^MemAvailable:|^MemFree:|^Buffers:|^Cached:|^SwapTotal:|^SwapFree:/ {print \\\"MEM:\\\"\\$1\\\" \\\"\\$2}\" /proc/meminfo; ",
     "fi; ",
     "DF=$(df -P -k / 2>/dev/null | tail -n1 | awk \"{print \\$2,\\$3,\\$5}\"); echo \"DISK:$DF\"; ",
+    "df -P -k 2>/dev/null | awk \"NR>1 && \\$1 !~ /^(tmpfs|devtmpfs|udev|overlay|squashfs|none|proc|sysfs|cgroup|efivarfs)$/ && \\$2+0 > 0 {print \\\"MNT:\\\"\\$6\\\"|\\\"\\$2\\\"|\\\"\\$3\\\"|\\\"\\$5}\" | head -n 10; ",
     "if [ -r /proc/net/dev ]; then ",
     "awk -F\"[: ]+\" \"NR>2 && \\$2!=\\\"lo\\\" && \\$2!=\\\"\\\" {rx+=\\$3; tx+=\\$11} END {printf \\\"NET:%.0f %.0f\\n\\\", rx, tx}\" /proc/net/dev; ",
-    "fi'"
+    "fi; ",
+    "(ps -eo pid=,user=,%cpu=,%mem=,comm= --sort=-%cpu 2>/dev/null || ps -eo pid=,user=,%cpu=,%mem=,comm= 2>/dev/null) | head -n 5 | awk \"{print \\\"PROC:\\\"\\$1\\\"|\\\"\\$2\\\"|\\\"\\$3\\\"|\\\"\\$4\\\"|\\\"\\$5}\"",
+    "'"
 );
 
 pub async fn fetch_server_metrics(handle: SharedSshHandle) -> AppResult<ServerMetrics> {
@@ -59,6 +63,88 @@ pub async fn fetch_server_metrics(handle: SharedSshHandle) -> AppResult<ServerMe
     Ok(parse_metrics_output(&text))
 }
 
+async fn exec_short_ssh_cmd(handle: SharedSshHandle, cmd: &str) -> AppResult<String> {
+    let mut channel = {
+        let guard = handle.read().await;
+        guard
+            .channel_open_session()
+            .await
+            .map_err(|e| AppError::Ssh(format!("SSH exec channel failed: {}", e)))?
+    };
+    channel
+        .exec(true, cmd.as_bytes())
+        .await
+        .map_err(|e| AppError::Ssh(format!("SSH exec failed: {}", e)))?;
+
+    let mut out = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut exit_code: Option<u32> = None;
+
+    let collect = async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => err_buf.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), collect)
+        .await
+        .map_err(|_| AppError::Ssh("Remote command timed out".into()))?;
+
+    if let Some(code) = exit_code {
+        if code != 0 {
+            let err_text = String::from_utf8_lossy(&err_buf).trim().to_string();
+            return Err(AppError::Ssh(if err_text.is_empty() {
+                format!("Remote command exited with status {}", code)
+            } else {
+                err_text
+            }));
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+pub async fn kill_remote_process(
+    handle: SharedSshHandle,
+    pid: u32,
+    signal: &str,
+) -> AppResult<()> {
+    if pid <= 1 {
+        return Err(AppError::InvalidInput("Refusing to signal PID <= 1".into()));
+    }
+    let sig = match signal.to_uppercase().as_str() {
+        "KILL" | "9" => "KILL",
+        "HUP" | "1" => "HUP",
+        "INT" | "2" => "INT",
+        _ => "TERM",
+    };
+    let cmd = format!("kill -{} {}", sig, pid);
+    exec_short_ssh_cmd(handle, &cmd).await?;
+    Ok(())
+}
+
+pub async fn deploy_public_key_on_host(
+    handle: SharedSshHandle,
+    public_key: &str,
+) -> AppResult<String> {
+    let trimmed = public_key.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(AppError::InvalidInput("Invalid single-line SSH public key".into()));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(trimmed.as_bytes());
+    let cmd = format!(
+        "sh -c 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && KEY=$(printf \"%s\" \"{}\" | base64 -d) && if grep -Fqx \"$KEY\" ~/.ssh/authorized_keys 2>/dev/null; then echo EXISTS; else printf \"%s\\n\" \"$KEY\" >> ~/.ssh/authorized_keys && echo ADDED; fi'",
+        b64
+    );
+    let out = exec_short_ssh_cmd(handle, &cmd).await?;
+    Ok(out.trim().to_string())
+}
+
 fn parse_cpu_line(line: &str) -> Option<(u64, u64)> {
     let nums: Vec<u64> = line
         .split_whitespace()
@@ -92,6 +178,8 @@ pub fn parse_metrics_output(output: &str) -> ServerMetrics {
     let mut disk_percent = 0f32;
     let mut net_rx = 0u64;
     let mut net_tx = 0u64;
+    let mut disks: Vec<DiskMountInfo> = Vec::new();
+    let mut top_processes: Vec<ProcessInfo> = Vec::new();
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -153,6 +241,43 @@ pub fn parse_metrics_output(output: &str) -> ServerMetrics {
                 net_rx = parts[0];
                 net_tx = parts[1];
             }
+        } else if let Some(rest) = line.strip_prefix("MNT:") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 4 {
+                let mount = parts[0].trim().to_string();
+                let total_kb = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+                let used_kb = parts[2].trim().parse::<f64>().unwrap_or(0.0);
+                let pct = parts[3]
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse::<f32>()
+                    .unwrap_or(if total_kb > 0.0 {
+                        (used_kb / total_kb * 100.0) as f32
+                    } else {
+                        0.0
+                    });
+                if !mount.is_empty() && !disks.iter().any(|d| d.mount == mount) {
+                    disks.push(DiskMountInfo {
+                        mount,
+                        used_gb: (used_kb / 1_048_576.0 * 100.0).round() / 100.0,
+                        total_gb: (total_kb / 1_048_576.0 * 100.0).round() / 100.0,
+                        percent: pct,
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("PROC:") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 5 {
+                if let Ok(pid) = parts[0].trim().parse::<u32>() {
+                    top_processes.push(ProcessInfo {
+                        pid,
+                        user: parts[1].trim().to_string(),
+                        cpu_percent: parts[2].trim().parse::<f32>().unwrap_or(0.0),
+                        mem_percent: parts[3].trim().parse::<f32>().unwrap_or(0.0),
+                        command: parts[4].trim().to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -187,6 +312,8 @@ pub fn parse_metrics_output(output: &str) -> ServerMetrics {
         net_rx_bytes: net_rx,
         net_tx_bytes: net_tx,
         sampled_at_ms: Utc::now().timestamp_millis(),
+        disks,
+        top_processes,
     }
 }
 

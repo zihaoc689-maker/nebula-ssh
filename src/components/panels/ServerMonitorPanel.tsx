@@ -3,6 +3,8 @@ import {
   Activity,
   ArrowDownToLine,
   ArrowUpFromLine,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   HardDrive,
   MemoryStick,
@@ -10,6 +12,7 @@ import {
   Play,
   RefreshCw,
   Server,
+  Skull,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { api } from "../../lib/tauri";
@@ -133,12 +136,16 @@ const RingGauge: React.FC<RingGaugeProps> = ({
 export const ServerMonitorPanel: React.FC = () => {
   const { t } = useI18n();
   const activePane = useAppStore((s) => s.getActivePane());
+  const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
+  const pushToast = useAppStore((s) => s.pushToast);
   const [metrics, setMetrics] = useState<ServerMetrics | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [netRate, setNetRate] = useState<{ rx: number; tx: number }>({ rx: 0, tx: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [showDisks, setShowDisks] = useState(false);
+  const [showProcs, setShowProcs] = useState(false);
 
   const prevNetRef = useRef<{ rx: number; tx: number; ts: number } | null>(null);
   const inFlightRef = useRef(false);
@@ -395,6 +402,127 @@ export const ServerMonitorPanel: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* Collapsible Disk Partitions */}
+        {metrics && metrics.disks && metrics.disks.length > 0 && (
+          <div className="rounded-md border border-border bg-app">
+            <button
+              type="button"
+              onClick={() => setShowDisks((v) => !v)}
+              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-text-primary hover:bg-hover/50"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <HardDrive className="h-3 w-3 text-accent" />
+                <span>
+                  {t("monitor.partitions")} ({metrics.disks.length})
+                </span>
+              </span>
+              {showDisks ? (
+                <ChevronDown className="h-3.5 w-3.5 text-text-muted" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-text-muted" />
+              )}
+            </button>
+            {showDisks && (
+              <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
+                {metrics.disks.map((d) => (
+                  <div key={d.mount} className="space-y-0.5">
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                      <span className="truncate text-text-primary" title={d.mount}>
+                        {d.mount}
+                      </span>
+                      <span className="shrink-0 text-text-muted">
+                        {formatGbCompact(d.usedGb)}/{formatGbCompact(d.totalGb)} ({d.percent.toFixed(0)}%)
+                      </span>
+                    </div>
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-panel">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.min(100, d.percent)}%`,
+                          backgroundColor: gaugeColor(d.percent),
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Top Processes with Kill */}
+        {metrics && metrics.topProcesses && metrics.topProcesses.length > 0 && (
+          <div className="rounded-md border border-border bg-app">
+            <button
+              type="button"
+              onClick={() => setShowProcs((v) => !v)}
+              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-text-primary hover:bg-hover/50"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Cpu className="h-3 w-3 text-accent" />
+                <span>
+                  {t("monitor.topProcesses")} ({metrics.topProcesses.length})
+                </span>
+              </span>
+              {showProcs ? (
+                <ChevronDown className="h-3.5 w-3.5 text-text-muted" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 text-text-muted" />
+              )}
+            </button>
+            {showProcs && (
+              <div className="divide-y divide-border/50 border-t border-border/60">
+                {metrics.topProcesses.map((p) => (
+                  <div
+                    key={p.pid}
+                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1 font-mono text-[10px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-text-primary" title={p.command}>
+                        {p.command}
+                      </div>
+                      <div className="text-[9.5px] text-text-muted">
+                        PID {p.pid} · {p.user}
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <div className="text-accent">{p.cpuPercent.toFixed(1)}% CPU</div>
+                      <div className="text-[9.5px] text-text-muted">{p.memPercent.toFixed(1)}% MEM</div>
+                    </div>
+                    {connId && p.pid > 1 && (
+                      <button
+                        type="button"
+                        title={t("monitor.killProcess")}
+                        onClick={() =>
+                          openConfirmDialog({
+                            title: t("monitor.killProcess"),
+                            message: t("monitor.killConfirm", { cmd: p.command, pid: p.pid }),
+                            detail: `kill -TERM ${p.pid} (${p.user})`,
+                            confirmLabel: "SIGTERM",
+                            tone: "danger",
+                            onConfirm: async () => {
+                              try {
+                                await api.killRemoteProcess(connId, p.pid, "TERM");
+                                pushToast("success", t("monitor.killed", { pid: p.pid }));
+                                void sample();
+                              } catch (err) {
+                                pushToast("error", String(err));
+                              }
+                            },
+                          })
+                        }
+                        className="rounded-sm p-1 text-text-muted opacity-70 hover:bg-hover hover:text-error hover:opacity-100"
+                      >
+                        <Skull className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

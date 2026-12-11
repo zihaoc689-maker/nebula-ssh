@@ -5,6 +5,7 @@ import {
   Database,
   FileCode2,
   FolderSync,
+  KeyRound,
   Moon,
   Network,
   Play,
@@ -15,6 +16,7 @@ import {
   Server,
   Settings,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { extractTemplateParams } from "../../lib/shortcuts";
@@ -37,12 +39,15 @@ export const CommandPaletteModal: React.FC = () => {
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const sessions = useAppStore((s) => s.sessions);
   const dbConnections = useAppStore((s) => s.dbConnections);
+  const localShells = useAppStore((s) => s.localShells);
   const snippets = useAppStore((s) => s.snippets);
   const settings = useAppStore((s) => s.settings);
   const openSessionInTab = useAppStore((s) => s.openSessionInTab);
   const openSessionModal = useAppStore((s) => s.openSessionModal);
   const openDbInTab = useAppStore((s) => s.openDbInTab);
   const openDbModal = useAppStore((s) => s.openDbModal);
+  const openLocalTerminalInTab = useAppStore((s) => s.openLocalTerminalInTab);
+  const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
@@ -172,6 +177,13 @@ export const CommandPaletteModal: React.FC = () => {
         run: () => setUpdateModalOpen(true),
       },
       {
+        id: "act:key-manager",
+        label: t("keys.title"),
+        category: t("palette.catAction"),
+        icon: <KeyRound className="h-3.5 w-3.5 text-accent" />,
+        run: () => setKeyManagerModalOpen(true),
+      },
+      {
         id: "act:settings",
         label: t("palette.actSettings"),
         category: t("palette.catAction"),
@@ -213,26 +225,37 @@ export const CommandPaletteModal: React.FC = () => {
       run: () => void openDbInTab(d),
     }));
 
-    const all = [...sessionItems, ...dbItems, ...snippetItems, ...actions];
+    const localItems: PaletteItem[] = localShells.map((sh) => ({
+      id: `local:${sh.id}`,
+      label: `${t("local.terminal")}: ${sh.name}`,
+      sublabel: sh.program,
+      category: t("local.terminal"),
+      icon: <Terminal className="h-3.5 w-3.5 text-success" />,
+      run: () => void openLocalTerminalInTab(sh.id),
+    }));
+
+    const all = [...sessionItems, ...dbItems, ...localItems, ...snippetItems, ...actions];
     const q = query.trim().toLowerCase();
-    if (!q) return all.slice(0, 20);
-    return all.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        (item.sublabel?.toLowerCase().includes(q) ?? false) ||
-        item.category.toLowerCase().includes(q)
-    );
+    if (!q) return all.slice(0, 24);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return all.filter((item) => {
+      const hay = `${item.label} ${item.sublabel ?? ""} ${item.category}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
   }, [
     t,
     query,
     sessions,
     dbConnections,
+    localShells,
     snippets,
     settings.theme,
     openSessionInTab,
     openSessionModal,
     openDbInTab,
     openDbModal,
+    openLocalTerminalInTab,
+    setKeyManagerModalOpen,
     splitActiveTab,
     toggleSidebar,
     toggleBroadcast,

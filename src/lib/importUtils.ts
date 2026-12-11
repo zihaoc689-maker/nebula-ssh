@@ -628,7 +628,7 @@ export function inferImportColumns(
   rows: unknown[][],
   engine: DbEngine
 ): ImportColumnSpec[] {
-  const sample = rows.slice(0, 200);
+  const isMysqlLike = engine === "mysql" || engine === "mariadb";
 
   return columns.map((colName, idx) => {
     let hasNull = false;
@@ -641,9 +641,14 @@ export function inferImportColumns(
     let maxLen = 0;
     let hasNewline = false;
 
-    for (const row of sample) {
-      const val = row[idx];
-      if (val === null || val === undefined || val === "") {
+    // Scan ALL rows (not just first 200) so late-row nulls, longer strings, or mixed types never break INSERT
+    for (let r = 0; r < rows.length; r++) {
+      const val = rows[r]![idx];
+      if (
+        val === null ||
+        val === undefined ||
+        (typeof val === "string" && val.trim() === "")
+      ) {
         hasNull = true;
         continue;
       }
@@ -667,22 +672,25 @@ export function inferImportColumns(
       }
 
       const str = typeof val === "object" ? JSON.stringify(val) : String(val);
-      maxLen = Math.max(maxLen, str.length);
-      if (str.includes("\n")) hasNewline = true;
+      if (str.length > maxLen) maxLen = str.length;
+      if (!hasNewline && str.includes("\n")) hasNewline = true;
 
-      const lower = str.trim().toLowerCase();
-      if (lower !== "true" && lower !== "false") {
+      const trimmed = str.trim();
+      const lower = trimmed.toLowerCase();
+      if (allBool && lower !== "true" && lower !== "false") {
         allBool = false;
       }
-      if (!/^-?\d+$/.test(str.trim())) {
-        allInt = false;
-      } else if (Math.abs(Number(str.trim())) > 2147483647) {
-        needsBigInt = true;
+      if (allInt) {
+        if (!/^-?\d+$/.test(trimmed)) {
+          allInt = false;
+        } else if (Math.abs(Number(trimmed)) > 2147483647) {
+          needsBigInt = true;
+        }
       }
-      if (!/^-?\d+(\.\d+)?$/.test(str.trim())) {
+      if (allFloat && !/^-?\d+(\.\d+)?$/.test(trimmed)) {
         allFloat = false;
       }
-      if (!ISO_DATE_RE.test(str.trim())) {
+      if (allDate && !ISO_DATE_RE.test(trimmed)) {
         allDate = false;
       }
     }
@@ -691,7 +699,7 @@ export function inferImportColumns(
     if (nonNullCount === 0) {
       sqlType = engine === "sqlite" ? "TEXT" : "VARCHAR(255)";
     } else if (allBool) {
-      sqlType = engine === "mysql" ? "TINYINT(1)" : engine === "postgres" ? "BOOLEAN" : "INTEGER";
+      sqlType = isMysqlLike ? "TINYINT(1)" : engine === "postgres" ? "BOOLEAN" : "INTEGER";
     } else if (allInt) {
       sqlType =
         engine === "sqlite" ? "INTEGER" : needsBigInt ? "BIGINT" : "INTEGER";
@@ -699,7 +707,7 @@ export function inferImportColumns(
       sqlType =
         engine === "postgres" ? "DOUBLE PRECISION" : engine === "sqlite" ? "REAL" : "DOUBLE";
     } else if (allDate) {
-      sqlType = engine === "mysql" ? "DATETIME" : engine === "postgres" ? "TIMESTAMP" : "TEXT";
+      sqlType = isMysqlLike ? "DATETIME" : engine === "postgres" ? "TIMESTAMP" : "TEXT";
     } else if (maxLen > 180 || hasNewline || engine === "sqlite") {
       sqlType = "TEXT";
     } else {
@@ -707,14 +715,16 @@ export function inferImportColumns(
     }
 
     const sanitizedName = colName.trim() || `col_${idx + 1}`;
-    const isLikelyId = idx === 0 && sanitizedName.toLowerCase() === "id" && !hasNull && allInt;
+    const isLikelyId =
+      idx === 0 && sanitizedName.toLowerCase() === "id" && !hasNull && nonNullCount > 0 && allInt;
 
     return {
       sourceIndex: idx,
       sourceName: colName,
       targetName: sanitizedName,
       sqlType,
-      nullable: !isLikelyId && (hasNull || nonNullCount === 0),
+      // Default non-PK columns to NULLable so file imports don't unexpectedly fail NOT NULL constraints
+      nullable: !isLikelyId,
       primaryKey: isLikelyId,
       included: true,
     };

@@ -34,15 +34,43 @@ import {
 import { api, isTauriRuntime } from "../../lib/tauri";
 import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
-import type { AuthMethod, DbEngine } from "../../types";
+import type { AuthMethod, DbEngine, QuickConnectHistoryItem } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
 
 type QuickProtocol = "ssh" | DbEngine;
+
+const QUICK_HISTORY_KEY = "nebula-ssh:quick-connect-history-v1";
+
+function sanitizeTargetForHistory(raw: string): string {
+  // Never store inline passwords in localStorage history
+  return raw.replace(/(^|:\/\/)([^:@/\s]+):[^@/\s]+@/, "$1$2@");
+}
+
+function loadQuickHistory(): QuickConnectHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(QUICK_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QuickConnectHistoryItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveQuickHistory(items: QuickConnectHistoryItem[]): void {
+  try {
+    localStorage.setItem(QUICK_HISTORY_KEY, JSON.stringify(items.slice(0, 15)));
+  } catch {
+    // ignore
+  }
+}
 
 export const TopBar: React.FC = () => {
   const { t } = useI18n();
   const [quickProtocol, setQuickProtocol] = useState<QuickProtocol>("ssh");
   const [quickProtoOpen, setQuickProtoOpen] = useState(false);
+  const [quickHistoryOpen, setQuickHistoryOpen] = useState(false);
+  const [quickHistory, setQuickHistory] = useState<QuickConnectHistoryItem[]>(() => loadQuickHistory());
   const [quickTarget, setQuickTarget] = useState("");
   const [quickAuthOpen, setQuickAuthOpen] = useState(false);
   const [quickAuthMethod, setQuickAuthMethod] = useState<AuthMethod>("agent");
@@ -62,6 +90,7 @@ export const TopBar: React.FC = () => {
   const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const openQuickConnect = useAppStore((s) => s.openQuickConnect);
   const openQuickDbConnect = useAppStore((s) => s.openQuickDbConnect);
+  const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
   const setNewConnectionModalOpen = useAppStore((s) => s.setNewConnectionModalOpen);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
@@ -88,17 +117,19 @@ export const TopBar: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!quickProtoOpen && !quickAuthOpen) return;
+    if (!quickProtoOpen && !quickAuthOpen && !quickHistoryOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       if (quickFormRef.current && !quickFormRef.current.contains(e.target as Node)) {
         setQuickProtoOpen(false);
         setQuickAuthOpen(false);
+        setQuickHistoryOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setQuickProtoOpen(false);
         setQuickAuthOpen(false);
+        setQuickHistoryOpen(false);
       }
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -107,7 +138,7 @@ export const TopBar: React.FC = () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [quickProtoOpen, quickAuthOpen]);
+  }, [quickProtoOpen, quickAuthOpen, quickHistoryOpen]);
 
   // Auto-detect DB URI prefix if user pastes mysql://, postgres://, redis://, etc.
   const detectedUriEngine = useMemo<DbEngine | null>(() => {
@@ -128,6 +159,27 @@ export const TopBar: React.FC = () => {
     return `${meta.defaultUser || "user"}[:pass]@127.0.0.1:${meta.defaultPort}${meta.defaultDb ? `/${meta.defaultDb}` : "/db"}`;
   }, [isDbProtocol, effectiveProtocol, t]);
 
+  const recordQuickHistory = (proto: QuickProtocol, rawTarget: string) => {
+    const safeTarget = sanitizeTargetForHistory(rawTarget.trim());
+    if (!safeTarget) return;
+    const label =
+      proto === "ssh"
+        ? safeTarget
+        : `${getDbEngineMeta(proto).shortName} · ${safeTarget}`;
+    const nextItem: QuickConnectHistoryItem = {
+      id: `${proto}:${safeTarget}`,
+      protocol: proto,
+      target: safeTarget,
+      label,
+      usedAt: new Date().toISOString(),
+    };
+    setQuickHistory((prev) => {
+      const next = [nextItem, ...prev.filter((x) => x.id !== nextItem.id)].slice(0, 15);
+      saveQuickHistory(next);
+      return next;
+    });
+  };
+
   const handleQuickSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const target = quickTarget.trim();
@@ -136,6 +188,8 @@ export const TopBar: React.FC = () => {
     setQuickPassword("");
     setQuickAuthOpen(false);
     setQuickProtoOpen(false);
+    setQuickHistoryOpen(false);
+    recordQuickHistory(effectiveProtocol, target);
 
     if (isDbProtocol) {
       const { connection, password } = buildQuickDbConnection(target, effectiveProtocol, {
@@ -269,6 +323,11 @@ export const TopBar: React.FC = () => {
             <input
               type="text"
               value={quickTarget}
+              onFocus={() => {
+                if (quickHistory.length > 0 && !quickProtoOpen && !quickAuthOpen) {
+                  setQuickHistoryOpen(true);
+                }
+              }}
               onChange={(e) => setQuickTarget(e.target.value)}
               placeholder={quickPlaceholder}
               className="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-text-primary placeholder:font-sans placeholder:text-text-muted focus:outline-none"
@@ -382,6 +441,83 @@ export const TopBar: React.FC = () => {
             </div>
           </AnimatedPopover>
 
+          {/* Recent Quick Connect History Dropdown */}
+          <AnimatedPopover
+            open={quickHistoryOpen && !quickProtoOpen && !quickAuthOpen && quickHistory.length > 0}
+            className="absolute left-0 top-9 z-40 w-full"
+          >
+            <div className="rounded-lg border border-border bg-panel p-1.5 shadow-2xl">
+              <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-semibold text-text-muted">
+                <span>{t("topbar.recentQuickConnect")}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickHistory([]);
+                    saveQuickHistory([]);
+                    setQuickHistoryOpen(false);
+                  }}
+                  className="text-[10px] font-normal hover:text-error"
+                >
+                  {t("common.clear")}
+                </button>
+              </div>
+              <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                {quickHistory
+                  .filter((h) =>
+                    quickTarget.trim()
+                      ? h.target.toLowerCase().includes(quickTarget.trim().toLowerCase()) ||
+                        h.label.toLowerCase().includes(quickTarget.trim().toLowerCase())
+                      : true
+                  )
+                  .map((h) => {
+                    const dbMeta = h.protocol !== "ssh" ? getDbEngineMeta(h.protocol) : null;
+                    return (
+                      <div
+                        key={h.id}
+                        className="group flex items-center justify-between gap-1.5 rounded-sm px-2 py-1 hover:bg-hover"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickProtocol(h.protocol);
+                            setQuickTarget(h.target);
+                            setQuickHistoryOpen(false);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs"
+                        >
+                          {dbMeta ? (
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: dbMeta.badgeColor }}
+                            />
+                          ) : (
+                            <Zap className="h-3 w-3 shrink-0 text-accent" />
+                          )}
+                          <span className="truncate font-mono text-text-primary">{h.target}</span>
+                          {dbMeta && (
+                            <span className="shrink-0 rounded-sm bg-app px-1 py-0.5 text-[9.5px] text-text-muted">
+                              {dbMeta.shortName}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = quickHistory.filter((x) => x.id !== h.id);
+                            setQuickHistory(next);
+                            saveQuickHistory(next);
+                          }}
+                          className="hidden rounded-sm p-0.5 text-text-muted hover:text-error group-hover:block"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          </AnimatedPopover>
+
           {/* Auth / Credentials Popover */}
           <AnimatedPopover
             open={quickAuthOpen}
@@ -487,6 +623,14 @@ export const TopBar: React.FC = () => {
             <span className="hidden lg:inline">
               {activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
             </span>
+          </button>
+          <button
+            type="button"
+            title={t("keys.title")}
+            onClick={() => setKeyManagerModalOpen(true)}
+            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-accent"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"

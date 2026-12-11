@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { Suspense, lazy, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   ArrowUpRight,
@@ -16,12 +16,15 @@ import { getEnvMeta } from "../../lib/safety";
 import { NebulaLogo } from "../common/NebulaLogo";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel, WorkspaceTab } from "../../types";
-import { DatabaseWorkbench } from "../database/DatabaseWorkbench";
 import { ConnectionDot, TerminalPane } from "../terminal/TerminalPane";
 import { SplitPickerPane } from "../terminal/SplitPickerPane";
 
+const DatabaseWorkbench = lazy(() =>
+  import("../database/DatabaseWorkbench").then((m) => ({ default: m.DatabaseWorkbench }))
+);
+
 interface SplitDropPreview {
-  mode: "pick" | "merge";
+  mode: "pick" | "merge" | "self";
   targetTabId: string;
   preferredTabId: string | null;
   placement: "right" | "bottom" | "left";
@@ -47,6 +50,7 @@ export const Workspace: React.FC = () => {
   const closeTab = useAppStore((s) => s.closeTab);
   const reorderTabs = useAppStore((s) => s.reorderTabs);
   const mergeTabIntoSplit = useAppStore((s) => s.mergeTabIntoSplit);
+  const splitTabWithSelf = useAppStore((s) => s.splitTabWithSelf);
   const startPendingSplitFromTab = useAppStore((s) => s.startPendingSplitFromTab);
   const swapPanes = useAppStore((s) => s.swapPanes);
   const rearrangeTwoPaneSplit = useAppStore((s) => s.rearrangeTwoPaneSplit);
@@ -269,9 +273,10 @@ export const Workspace: React.FC = () => {
             placement = "right";
           }
 
-          // Direct merge when:
-          // (a) exactly 2 SSH tabs exist (unambiguous — no need to ask user which tab to assign), OR
-          // (b) dragging an inactive SSH tab onto an ALREADY multi-pane screen.
+          // Direct split/merge when:
+          // (a) only 1 SSH tab exists -> directly split with itself (no terminal picker popup),
+          // (b) exactly 2 SSH tabs exist -> directly merge them (unambiguous), OR
+          // (c) dragging an inactive SSH tab onto an ALREADY multi-pane screen.
           const sshTabs = currentTabs.filter((t) => t.kind !== "database" && t.panes.length > 0);
           const otherTabWhenTwo =
             sshTabs.length === 2 ? sshTabs.find((t) => t.id !== sourceTab.id) ?? null : null;
@@ -284,26 +289,35 @@ export const Workspace: React.FC = () => {
               ? currentActive
               : null);
 
-          const preview: SplitDropPreview = directTarget
-            ? {
-                mode: "merge",
-                targetTabId: directTarget.id,
-                preferredTabId: null,
-                placement,
-                exceedsLimit: sourceTab.panes.length + directTarget.panes.length > 4,
-              }
-            : {
-                mode: "pick",
-                targetTabId: sourceTab.id,
-                preferredTabId:
-                  currentActive &&
-                  currentActive.kind !== "database" &&
-                  currentActive.id !== sourceTab.id
-                    ? currentActive.id
-                    : sshTabs.find((t) => t.id !== sourceTab.id)?.id ?? null,
-                placement,
-                exceedsLimit: sourceTab.panes.length >= 4,
-              };
+          const preview: SplitDropPreview =
+            sshTabs.length === 1
+              ? {
+                  mode: "self",
+                  targetTabId: sourceTab.id,
+                  preferredTabId: null,
+                  placement,
+                  exceedsLimit: sourceTab.panes.length >= 4,
+                }
+              : directTarget
+                ? {
+                    mode: "merge",
+                    targetTabId: directTarget.id,
+                    preferredTabId: null,
+                    placement,
+                    exceedsLimit: sourceTab.panes.length + directTarget.panes.length > 4,
+                  }
+                : {
+                    mode: "pick",
+                    targetTabId: sourceTab.id,
+                    preferredTabId:
+                      currentActive &&
+                      currentActive.kind !== "database" &&
+                      currentActive.id !== sourceTab.id
+                        ? currentActive.id
+                        : sshTabs.find((t) => t.id !== sourceTab.id)?.id ?? null,
+                    placement,
+                    exceedsLimit: sourceTab.panes.length >= 4,
+                  };
           latestSplitTarget = preview;
           latestTabTarget = null;
           setSplitPreview(preview);
@@ -354,7 +368,9 @@ export const Workspace: React.FC = () => {
 
       if (startedDrag) {
         if (latestSplitTarget && !latestSplitTarget.exceedsLimit) {
-          if (latestSplitTarget.mode === "merge") {
+          if (latestSplitTarget.mode === "self") {
+            void splitTabWithSelf(tabId, latestSplitTarget.placement);
+          } else if (latestSplitTarget.mode === "merge") {
             mergeTabIntoSplit(tabId, latestSplitTarget.targetTabId, latestSplitTarget.placement);
           } else {
             startPendingSplitFromTab(
@@ -572,7 +588,15 @@ export const Workspace: React.FC = () => {
                 key={tab.id}
                 className={tab.id === activeTabId ? "h-full w-full" : "hidden"}
               >
-                <DatabaseWorkbench tabId={tab.id} dbTab={tab.dbTab} />
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center text-xs text-text-muted">
+                      {t("common.loading")}
+                    </div>
+                  }
+                >
+                  <DatabaseWorkbench tabId={tab.id} dbTab={tab.dbTab} />
+                </Suspense>
               </div>
             ) : (
               <ResizableTabPanes

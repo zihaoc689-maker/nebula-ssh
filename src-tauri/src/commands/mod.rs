@@ -11,19 +11,23 @@ use crate::db::DbManager;
 use crate::error::{AppError, AppResult};
 use crate::local_pty::LocalPtyManager;
 use crate::models::{
-    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbGroup,
-    DbNamespace, DbObjectItem, DbQueryResult, DbSecretInput, DbTestResult, HistoryEntry,
-    KnownHostEntry, LocalShellInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState,
+    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbErDiagram,
+    DbGroup, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem, DbSecretInput,
+    DbTableMetadata, DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry,
+    LocalShellInfo, MongoIndexInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState,
     QuickConnectRequest, RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup,
-    SessionSecretInput, SftpEntry, Snippet, TestConnectionResult, TransferTask, UpdateCheckResult,
+    SessionSecretInput, SftpEntry, Snippet, SshKeyEntry, TestConnectionResult, TransferTask,
+    UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
+use crate::ssh::keys as ssh_keys;
 use crate::ssh::manager::ConnectionManager;
 use crate::ssh::sftp::{
-    chmod_remote, list_local_dir, list_remote_dir, read_remote_text, write_remote_text,
-    TransferManager,
+    chmod_remote, delete_remote_recursive, download_dir_recursive, list_local_dir, list_remote_dir,
+    read_remote_text, upload_dir_recursive, write_remote_text, TransferManager,
 };
+use crate::storage::backup;
 use crate::storage::history_db::HistoryDb;
 use crate::storage::json_store::JsonStore;
 use crate::storage::keychain::KeychainStore;
@@ -921,6 +925,11 @@ pub async fn db_preview_object(
     limit: Option<u64>,
     offset: Option<u64>,
     filter_json: Option<String>,
+    where_clause: Option<String>,
+    order_by: Option<String>,
+    order_dir: Option<String>,
+    sort_json: Option<String>,
+    projection_json: Option<String>,
 ) -> AppResult<DbQueryResult> {
     state
         .databases
@@ -931,7 +940,200 @@ pub async fn db_preview_object(
             limit.unwrap_or(100),
             offset.unwrap_or(0),
             filter_json.as_deref(),
+            where_clause.as_deref(),
+            order_by.as_deref(),
+            order_dir.as_deref(),
+            sort_json.as_deref(),
+            projection_json.as_deref(),
         )
+        .await
+}
+
+#[tauri::command]
+pub async fn db_cancel_query(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
+    state.databases.cancel_query(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn db_tx_begin(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: Option<String>,
+) -> AppResult<()> {
+    state
+        .databases
+        .tx_begin(&runtime_id, namespace.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn db_tx_commit(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
+    state.databases.tx_commit(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn db_tx_rollback(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
+    state.databases.tx_rollback(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn db_get_table_metadata(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    table: String,
+) -> AppResult<DbTableMetadata> {
+    state
+        .databases
+        .get_table_metadata(&runtime_id, &namespace, &table)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_get_er_diagram(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+) -> AppResult<DbErDiagram> {
+    state
+        .databases
+        .get_er_diagram(&runtime_id, &namespace)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_list_routines(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+) -> AppResult<Vec<DbRoutineItem>> {
+    state
+        .databases
+        .list_routines(&runtime_id, &namespace)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_get_routine_definition(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    name: String,
+    kind: String,
+) -> AppResult<String> {
+    state
+        .databases
+        .get_routine_definition(&runtime_id, &namespace, &name, &kind)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_dump_sql(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    tables: Vec<String>,
+    include_schema: bool,
+    include_data: bool,
+) -> AppResult<String> {
+    state
+        .databases
+        .dump_sql(&runtime_id, &namespace, &tables, include_schema, include_data)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_key_memory(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    key: String,
+) -> AppResult<Option<u64>> {
+    state
+        .databases
+        .redis_key_memory(&runtime_id, &namespace, &key)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_delete_pattern(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    pattern: String,
+) -> AppResult<u64> {
+    state
+        .databases
+        .redis_delete_pattern(&runtime_id, &namespace, &pattern)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_redis_edit_collection(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    key: String,
+    key_type: String,
+    action: String,
+    field: Option<String>,
+    value: Option<String>,
+    score: Option<f64>,
+) -> AppResult<()> {
+    state
+        .databases
+        .redis_edit_collection(
+            &runtime_id,
+            &namespace,
+            &key,
+            &key_type,
+            &action,
+            field.as_deref(),
+            value.as_deref(),
+            score,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_aggregate(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+    pipeline_json: String,
+) -> AppResult<DbQueryResult> {
+    state
+        .databases
+        .mongo_aggregate(&runtime_id, &namespace, &collection, &pipeline_json)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_list_indexes(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+) -> AppResult<Vec<MongoIndexInfo>> {
+    state
+        .databases
+        .mongo_list_indexes(&runtime_id, &namespace, &collection)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_mongo_create_index(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    collection: String,
+    keys_json: String,
+    unique: bool,
+) -> AppResult<String> {
+    state
+        .databases
+        .mongo_create_index(&runtime_id, &namespace, &collection, &keys_json, unique)
         .await
 }
 
@@ -1194,4 +1396,110 @@ pub fn save_text_file(path: String, content: String) -> AppResult<String> {
     }
     fs::write(&target, content)?;
     Ok(target.to_string_lossy().to_string())
+}
+
+// ==================== SSH Key Manager, Remote Process, Recursive SFTP & Encrypted Backup ====================
+
+#[tauri::command]
+pub fn list_ssh_keys() -> AppResult<Vec<SshKeyEntry>> {
+    ssh_keys::list_ssh_keys()
+}
+
+#[tauri::command]
+pub fn generate_ssh_key(
+    name: String,
+    algorithm: String,
+    passphrase: Option<String>,
+    comment: String,
+) -> AppResult<SshKeyEntry> {
+    ssh_keys::generate_ssh_key(&name, &algorithm, passphrase.as_deref(), &comment)
+}
+
+#[tauri::command]
+pub fn delete_ssh_key(path: String) -> AppResult<()> {
+    ssh_keys::delete_ssh_key(&path)
+}
+
+#[tauri::command]
+pub async fn deploy_public_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    public_key: String,
+) -> AppResult<String> {
+    state
+        .connections
+        .deploy_public_key(&connection_id, &public_key)
+        .await
+}
+
+#[tauri::command]
+pub async fn kill_remote_process(
+    state: State<'_, AppState>,
+    connection_id: String,
+    pid: u32,
+    signal: String,
+) -> AppResult<()> {
+    state
+        .connections
+        .kill_remote_process(&connection_id, pid, &signal)
+        .await
+}
+
+#[tauri::command]
+pub async fn sftp_upload_dir(
+    state: State<'_, AppState>,
+    connection_id: String,
+    local_dir: String,
+    remote_dir: String,
+) -> AppResult<u64> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    upload_dir_recursive(&sftp, std::path::Path::new(&local_dir), &remote_dir).await
+}
+
+#[tauri::command]
+pub async fn sftp_download_dir(
+    state: State<'_, AppState>,
+    connection_id: String,
+    remote_dir: String,
+    local_dir: String,
+) -> AppResult<u64> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    download_dir_recursive(&sftp, &remote_dir, std::path::Path::new(&local_dir)).await
+}
+
+#[tauri::command]
+pub async fn sftp_delete_remote_recursive(
+    state: State<'_, AppState>,
+    connection_id: String,
+    path: String,
+    is_dir: bool,
+) -> AppResult<()> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    delete_remote_recursive(&sftp, &path, is_dir).await
+}
+
+#[tauri::command]
+pub fn export_encrypted_backup_to_file(
+    state: State<'_, AppState>,
+    file_path: String,
+    password: String,
+) -> AppResult<String> {
+    let encrypted = backup::export_encrypted_backup(&state.store, &password)?;
+    let target = std::path::PathBuf::from(file_path.trim());
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&target, encrypted)?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn import_encrypted_backup(
+    state: State<'_, AppState>,
+    content: String,
+    password: String,
+) -> AppResult<EncryptedBackupSummary> {
+    backup::import_encrypted_backup(&state.store, &content, &password)
 }

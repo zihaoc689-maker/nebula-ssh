@@ -240,6 +240,14 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_db_zoom")]
     pub db_zoom: f32,
+    #[serde(default = "default_right_click_action")]
+    pub right_click_action: String,
+    #[serde(default = "default_log_highlight_enabled")]
+    pub log_highlight_enabled: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_restore_workspace")]
+    pub restore_workspace_on_startup: bool,
     pub default_reconnect_attempts: u32,
     pub default_reconnect_interval_ms: u64,
 }
@@ -277,6 +285,18 @@ fn default_db_zoom() -> f32 {
     1.0
 }
 
+fn default_right_click_action() -> String {
+    "paste".to_string()
+}
+
+fn default_log_highlight_enabled() -> bool {
+    true
+}
+
+fn default_restore_workspace() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -301,6 +321,10 @@ impl Default for AppSettings {
             language: default_language(),
             auto_check_updates: default_auto_check_updates(),
             db_zoom: default_db_zoom(),
+            right_click_action: default_right_click_action(),
+            log_highlight_enabled: default_log_highlight_enabled(),
+            minimize_to_tray: false,
+            restore_workspace_on_startup: default_restore_workspace(),
             default_reconnect_attempts: 3,
             default_reconnect_interval_ms: 2000,
         }
@@ -602,6 +626,68 @@ pub struct DbQueryResult {
     pub execution_ms: u64,
     pub raw_json: Option<serde_json::Value>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub total_rows: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbIndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+    pub index_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbForeignKeyInfo {
+    pub name: String,
+    pub table: String,
+    pub column: String,
+    pub ref_table: String,
+    pub ref_column: String,
+    pub on_delete: Option<String>,
+    pub on_update: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbTableMetadata {
+    pub columns: Vec<DbColumnInfo>,
+    pub indexes: Vec<DbIndexInfo>,
+    pub foreign_keys: Vec<DbForeignKeyInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbErTableNode {
+    pub name: String,
+    pub columns: Vec<DbColumnInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbErDiagram {
+    pub tables: Vec<DbErTableNode>,
+    pub relations: Vec<DbForeignKeyInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbRoutineItem {
+    pub name: String,
+    pub kind: String,
+    pub definition: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoIndexInfo {
+    pub name: String,
+    pub keys_json: String,
+    pub unique: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,6 +722,25 @@ pub struct LocalShellInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DiskMountInfo {
+    pub mount: String,
+    pub used_gb: f64,
+    pub total_gb: f64,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub user: String,
+    pub cpu_percent: f32,
+    pub mem_percent: f32,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerMetrics {
     pub hostname: String,
     pub os_info: String,
@@ -654,4 +759,30 @@ pub struct ServerMetrics {
     pub net_rx_bytes: u64,
     pub net_tx_bytes: u64,
     pub sampled_at_ms: i64,
+    #[serde(default)]
+    pub disks: Vec<DiskMountInfo>,
+    #[serde(default)]
+    pub top_processes: Vec<ProcessInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyEntry {
+    pub name: String,
+    pub path: String,
+    pub pub_path: Option<String>,
+    pub algorithm: String,
+    pub public_key: Option<String>,
+    pub has_public_key: bool,
+    pub modified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedBackupSummary {
+    pub sessions: usize,
+    pub groups: usize,
+    pub db_connections: usize,
+    pub db_groups: usize,
+    pub snippets: usize,
 }

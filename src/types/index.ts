@@ -142,6 +142,10 @@ export interface AppSettings {
   animationSpeed: number;
   unifiedTerminalStyle: boolean;
   dbZoom: number;
+  rightClickAction: "paste" | "menu";
+  logHighlightEnabled: boolean;
+  minimizeToTray: boolean;
+  restoreWorkspaceOnStartup: boolean;
   defaultReconnectAttempts: number;
   defaultReconnectIntervalMs: number;
 }
@@ -419,6 +423,53 @@ export interface DbQueryResult {
   executionMs: number;
   rawJson?: unknown;
   message?: string | null;
+  totalRows?: number | null;
+}
+
+export interface DbIndexInfo {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  primary: boolean;
+  indexType?: string | null;
+}
+
+export interface DbForeignKeyInfo {
+  name: string;
+  table: string;
+  column: string;
+  refTable: string;
+  refColumn: string;
+  onDelete?: string | null;
+  onUpdate?: string | null;
+}
+
+export interface DbTableMetadata {
+  columns: DbColumnInfo[];
+  indexes: DbIndexInfo[];
+  foreignKeys: DbForeignKeyInfo[];
+}
+
+export interface DbErTableNode {
+  name: string;
+  columns: DbColumnInfo[];
+}
+
+export interface DbErDiagram {
+  tables: DbErTableNode[];
+  relations: DbForeignKeyInfo[];
+}
+
+export interface DbRoutineItem {
+  name: string;
+  kind: "view" | "function" | "procedure" | "trigger" | string;
+  definition?: string | null;
+}
+
+export interface MongoIndexInfo {
+  name: string;
+  keysJson: string;
+  unique: boolean;
 }
 
 export interface RedisKeyDetail {
@@ -460,6 +511,21 @@ export interface LocalShellInfo {
   program: string;
 }
 
+export interface DiskMountInfo {
+  mount: string;
+  usedGb: number;
+  totalGb: number;
+  percent: number;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  user: string;
+  cpuPercent: number;
+  memPercent: number;
+  command: string;
+}
+
 export interface ServerMetrics {
   hostname: string;
   osInfo: string;
@@ -478,6 +544,43 @@ export interface ServerMetrics {
   netRxBytes: number;
   netTxBytes: number;
   sampledAtMs: number;
+  disks: DiskMountInfo[];
+  topProcesses: ProcessInfo[];
+}
+
+export interface SshKeyEntry {
+  name: string;
+  path: string;
+  pubPath?: string | null;
+  algorithm: string;
+  publicKey?: string | null;
+  hasPublicKey: boolean;
+  modifiedAt?: string | null;
+}
+
+export interface EncryptedBackupSummary {
+  sessions: number;
+  groups: number;
+  dbConnections: number;
+  dbGroups: number;
+  snippets: number;
+}
+
+export interface SavedSqlQuery {
+  id: string;
+  name: string;
+  sql: string;
+  dbId?: string | null;
+  engine?: DbEngine | null;
+  createdAt: string;
+}
+
+export interface QuickConnectHistoryItem {
+  id: string;
+  protocol: "ssh" | DbEngine;
+  target: string;
+  label: string;
+  usedAt: string;
 }
 
 export type RightPanelTab = "sftp" | "history" | "connectionInfo";

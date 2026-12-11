@@ -61,11 +61,34 @@ const DEFAULT_SETTINGS: AppSettings = {
   animationSpeed: 1.0,
   unifiedTerminalStyle: false,
   dbZoom: 1.0,
+  rightClickAction: "paste",
+  logHighlightEnabled: true,
+  minimizeToTray: false,
+  restoreWorkspaceOnStartup: true,
   defaultReconnectAttempts: 3,
   defaultReconnectIntervalMs: 2000,
 };
 
 const DB_HISTORY_STORAGE_KEY = "nebula-ssh:db-query-history";
+const WORKSPACE_SNAPSHOT_KEY = "nebula-ssh:workspace-snapshot-v1";
+
+interface WorkspaceTabSnapshot {
+  kind: "ssh" | "database" | "local";
+  sessionId?: string;
+  dbId?: string;
+  shellId?: string | null;
+}
+
+function loadWorkspaceSnapshot(): WorkspaceTabSnapshot[] {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_SNAPSHOT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as WorkspaceTabSnapshot[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 function clampDbZoom(v: number | undefined): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return 1.0;
@@ -164,6 +187,7 @@ interface AppStoreState {
   editingSnippet: Snippet | null;
   snippetParamModal: Snippet | null;
   settingsModalOpen: boolean;
+  keyManagerModalOpen: boolean;
   updateModalOpen: boolean;
   commandPaletteOpen: boolean;
   sshConfigImportOpen: boolean;
@@ -258,6 +282,10 @@ interface AppStoreState {
     targetTabId: string,
     placement: "right" | "bottom" | "left"
   ) => void;
+  splitTabWithSelf: (
+    tabId: string,
+    placement: "right" | "bottom" | "left"
+  ) => Promise<void>;
   startPendingSplitFromTab: (
     tabId: string,
     placement: "right" | "bottom" | "left",
@@ -315,6 +343,7 @@ interface AppStoreState {
   closeSnippetModal: () => void;
   setSnippetParamModal: (snippet: Snippet | null) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  setKeyManagerModalOpen: (open: boolean) => void;
   setUpdateModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSshConfigImportOpen: (open: boolean) => void;
@@ -412,6 +441,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   editingSnippet: null,
   snippetParamModal: null,
   settingsModalOpen: false,
+  keyManagerModalOpen: false,
   updateModalOpen: false,
   commandPaletteOpen: false,
   sshConfigImportOpen: false,
@@ -465,6 +495,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         transfers,
         appVersion,
       });
+
+      // Restore previous workspace tabs on startup if enabled
+      if (mergedSettings.restoreWorkspaceOnStartup && get().tabs.length === 0) {
+        const snap = loadWorkspaceSnapshot();
+        for (const item of snap.slice(0, 6)) {
+          if (item.kind === "ssh" && item.sessionId) {
+            const sess = sg.sessions.find((x) => x.id === item.sessionId);
+            if (sess) void get().openSessionInTab(sess);
+          } else if (item.kind === "database" && item.dbId) {
+            const db = dbConnections.find((x) => x.id === item.dbId);
+            if (db) void get().openDbInTab(db);
+          } else if (item.kind === "local") {
+            void get().openLocalTerminalInTab(item.shellId ?? null);
+          }
+        }
+      }
 
       if (mergedSettings.autoCheckUpdates) {
         setTimeout(() => {
@@ -1355,6 +1401,123 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
   },
 
+  splitTabWithSelf: async (tabId, placement) => {
+    const tab = get().tabs.find((t) => t.id === tabId);
+    if (!tab || tab.kind === "database" || tab.panes.length === 0) return;
+    if (tab.panes.length >= 4) {
+      get().pushToast("warning", translate("toast.maxSplits"));
+      return;
+    }
+
+    const activePane = tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0]!;
+    const sourceSession = activePane.sessionId
+      ? get().sessions.find((s) => s.id === activePane.sessionId)
+      : undefined;
+
+    const direction: SplitDirection = placement === "bottom" ? "horizontal" : "vertical";
+    const paneId = uid();
+    const connectionId = uid();
+
+    const newPane: TerminalPaneModel = activePane.isLocal
+      ? {
+          id: paneId,
+          connectionId,
+          sessionId: null,
+          isLocal: true,
+          localShellId: activePane.localShellId ?? null,
+          localShellName: activePane.localShellName ?? null,
+          currentCwd: activePane.currentCwd ?? null,
+          title: activePane.title,
+          host: activePane.host,
+          port: 0,
+          username: activePane.username,
+          authMethod: "agent",
+          proxyJumps: [],
+          state: "connecting",
+          searchOpen: false,
+        }
+      : sourceSession
+        ? {
+            id: paneId,
+            connectionId,
+            sessionId: sourceSession.id,
+            title: sourceSession.name,
+            host: sourceSession.host,
+            port: sourceSession.port,
+            username: sourceSession.username,
+            authMethod: sourceSession.authMethod,
+            proxyJumps: sourceSession.proxyJumps.map(
+              (j) => `${j.username}@${j.host}:${j.port}`
+            ),
+            state: "connecting",
+            searchOpen: false,
+            environment: sourceSession.environment ?? null,
+          }
+        : {
+            id: paneId,
+            connectionId,
+            sessionId: null,
+            title: activePane.title,
+            host: activePane.host,
+            port: activePane.port,
+            username: activePane.username,
+            authMethod: activePane.authMethod,
+            proxyJumps: [],
+            state: "connecting",
+            searchOpen: false,
+            environment: activePane.environment ?? null,
+          };
+
+    const nextPanes =
+      placement === "left" ? [newPane, ...tab.panes] : [...tab.panes, newPane];
+
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tab.id
+          ? {
+              ...t,
+              splitDirection: direction,
+              panes: nextPanes,
+              activePaneId: paneId,
+              broadcastPaneIds: [...t.broadcastPaneIds, paneId],
+              colRatio: 50,
+              rowRatio: 50,
+              pendingSplit: null,
+            }
+          : t
+      ),
+      activeTabId: tab.id,
+    }));
+
+    try {
+      if (activePane.isLocal) {
+        await api.openLocalTerminal(
+          connectionId,
+          activePane.localShellId ?? null,
+          activePane.currentCwd ?? null,
+          80,
+          24
+        );
+      } else if (sourceSession) {
+        await api.connectSession(connectionId, sourceSession.id, 80, 24);
+      } else {
+        await api.connectQuick({
+          connectionId,
+          target: `${activePane.username}@${activePane.host}:${activePane.port}`,
+          authMethod: activePane.authMethod,
+          cols: 80,
+          rows: 24,
+        });
+      }
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+    }
+  },
+
   startPendingSplitFromTab: (tabId, placement, preferredTabId = null) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
@@ -1978,6 +2141,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setSnippetParamModal: (snippet) => set({ snippetParamModal: snippet }),
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setKeyManagerModalOpen: (open) => set({ keyManagerModalOpen: open }),
   setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setSshConfigImportOpen: (open) => set({ sshConfigImportOpen: open }),

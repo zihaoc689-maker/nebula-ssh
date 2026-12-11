@@ -15,30 +15,34 @@ Modern, lightweight, pure-Rust desktop **SSH, Local Shell & Database** client bu
 - **Pure Rust SSH & Local Shell Core**:
   - Zero-C-dependency SSH/SFTP powered by `russh`, `russh-keys`, and `russh-sftp` on `tokio`.
   - **Built-in Local Terminal (`portable-pty`)**: launch PowerShell 7, Windows PowerShell, CMD, WSL, Git Bash, Zsh, or Bash directly inside the workspace — share split panes, themes, search, zoom, and broadcast input alongside remote SSH sessions.
-  - **Agentless Real-Time Server Monitor**: compact circular ring gauges for CPU, Memory, and root Disk alongside CPU sparkline, load average, Swap, network RX/TX rates, and uptime — sampled directly over the existing SSH session inside a resizable bottom drawer of the SSH right panel.
-  - **Terminal Session Recording & Log Export**: one-click timestamped `REC` logging and full scrollback buffer `.log` export.
-- **Full Database Management (SQL + NoSQL) + SSH Tunnel**:
+  - **Agentless Real-Time Server Monitor**: compact circular ring gauges for CPU, Memory, and root Disk alongside CPU sparkline, load average, Swap, disk partitions, Top 5 processes (with one-click `kill`), network RX/TX rates, and uptime — sampled directly over the existing SSH session inside a resizable bottom drawer of the SSH right panel.
+  - **Terminal Power Tools**: clickable web-links (`Ctrl+Click`), configurable right-click menu (copy / paste / clear / record), plain-text log keyword highlighting (`ERROR / WARN / INFO / SUCCESS`), timestamped `REC` session recording, and full scrollback `.log` export.
+  - **SSH Key Generator & `known_hosts` Manager**: generate `ED25519 / RSA` keypairs in-app with one-click public key copy, and inspect or remove saved host fingerprints.
+- **Full Database IDE (SQL + NoSQL) + SSH Tunnel**:
   - Native pure-Rust drivers for **MySQL**, **MariaDB**, **PostgreSQL**, **SQLite**, **ClickHouse**, **Redis**, **MongoDB**, and **Elasticsearch**.
   - **Database over SSH Tunnel**: bind any saved SSH session (including multi-hop ProxyJump chains) directly in the database connection config to access private/intranet databases automatically.
   - **Nested Database Groups**: organize databases with nested folders, collapse states, and drag-and-drop reordering — plus URI quick-parsing, Connection Test, TLS/SSL toggle, and OS Keychain password storage.
-  - **SQL Workbench**:
+  - **SQL IDE & Data Browser**:
     - Theme-adaptive SQL syntax highlighting across all 16 themes + context-aware autocomplete (`TBL` / `COL` / `FN` / `KW` / `TYPE`, including `table.` / `alias.` dot-completion).
-    - **Multi-Tab SQL Query Console**, **Execute Selected SQL (`Ctrl+Enter`)**, and one-click **SQL Formatter**.
-    - **Inline Cell Editing & Row CRUD**: double-click any SQL table cell to edit inline, insert new draft rows, mark selected rows for deletion, preview generated `UPDATE / INSERT / DELETE` SQL, and commit in batch.
-    - **Interactive Data Grid & Multi-Format Import/Export**: resizable object explorer sidebar, left-click drag marquee cell selection, `Ctrl+C` (TSV) and right-click copy as **TSV / CSV / JSON**, column sorting & quick filtering, unified **Export dropdown (`CSV / JSON / SQL INSERT / Excel .xlsx`)**, and full **Data Import (`JSON / CSV / XLSX / SQL`)** into existing tables (with column mapping) or auto-inferred new tables (`CREATE TABLE`).
-    - **Global Persistent Zoom**: `Ctrl + Mouse Wheel` zoom (`Ctrl+0` reset) shared across all database tabs and tables in Settings.
-    - **Dedicated Database Right Panel**: automatically switches to **Schema (表结构)**, **Query History (查询历史)**, and **Connection Info (连接信息)**.
-- **Safety & Unified Workflow**:
+    - **Multi-Tab SQL Query Console**, **Multi-Result-Set Sub-Tabs (`Result 1 / Result 2`)**, **Smart Cursor Execution (`Ctrl+Enter` runs statement at cursor; `Ctrl+Shift+Enter` runs all)**, **`EXPLAIN` plan analysis**, **Parameterized SQL Variables (`:param` / `{{param}}`)**, **Manual Transaction Mode (`Auto-Commit` / `BEGIN / COMMIT / ROLLBACK`)**, **Cancel Running Query**, **Saved SQL Favorites**, and idempotent **SQL Formatter**.
+    - **Server-Side Visual `WHERE` Filter & `ORDER BY`**, exact **Total Rows / Total Pages & Quick Page Jump**, **Row & Large-Cell Inspector Drawer** (with JSON pretty-print and **Foreign Key Jump `FK → refTable.refColumn`**), **Live Selection Aggregation Bar (`Count / Non-Null / Sum / Avg / Min / Max`)**, and **Quick Chart Visualization (`Bar / Line / Pie` SVG + export)**.
+    - **Full Object Tree, Schema Designer, ER Diagram & SQL Dump**: grouped object tree (**Tables / Views / Functions / Procedures / Triggers**), **Visual Create Table** & **Alter Table / Modify Column / Indexes / Foreign Keys**, **Interactive Draggable ER Diagram** (Mermaid copy & SVG export), **Create / Drop Database**, and **Logical SQL Dump (`.sql`)**.
+    - **Inline Cell Editing & Atomic Multi-Format Import/Export**: double-click any SQL table cell to edit inline, insert draft rows, mark deletions, preview & batch-commit SQL; virtual scrolling for large result sets; unified **Export dropdown (`CSV / JSON / SQL INSERT / Excel .xlsx`)**; **Atomic Data Import (`JSON / CSV / XLSX / SQL`)** with full-dataset schema inference and automatic transaction rollback & table cleanup on failure/cancel.
+  - **Professional Redis, MongoDB & Elasticsearch Workspaces**:
+    - **Redis**: colon-delimited `:` **Prefix Tree View** with batch delete by prefix (`prefix:*`), live TTL countdown/editor, `MEMORY USAGE` display, and structured CRUD tables for `Hash / List / Set / ZSet / Stream`.
+    - **MongoDB**: filter + `Sort` + `Projection` query bar, multi-stage **Aggregation Pipeline** builder, and **Index** list/create manager.
+    - **Elasticsearch**: live **Cluster Health** bar (`green / yellow / red`, nodes, shards) and one-click `Mapping / Settings / Aliases / Indices` inspection.
+- **Safety, Backup & Unified Workflow**:
   - **Environment Tags & High-Risk Interception**: tag SSH sessions and databases as `PROD / STAGE / TEST / DEV` (top warning stripe on `PROD / STAGE` tabs), with automatic confirmation guards before destructive SQL (`DROP`, `TRUNCATE`, `DELETE`/`UPDATE` without `WHERE`, Redis `FLUSH*`) or dangerous SSH commands (`rm -rf /`, `mkfs`, `shutdown`, etc.).
-  - **Unified Quick Connect Bar**: connect directly to SSH (`user@host:port`) or any supported database (via protocol picker or auto-detected URIs such as `mysql://`, `postgres://`, `redis://`, `mongodb://`, `sqlite://`, `es://`) without pre-saving a profile.
-  - **Focus-Aware Quick Commands**: bottom-left panel switches automatically between SSH snippets and context-aware Database quick templates + custom DB snippets (supporting `{{param}}` template dialogs).
-  - **Consistent In-App Confirmation Modals**: theme-matched animated modals for all destructive actions (zero native OS dialogs).
+  - **Unified Quick Connect Bar + Recent History**: connect directly to SSH (`user@host:port`) or any supported database (via protocol picker or auto-detected URIs) with persistent recent history.
+  - **System Tray, Workspace Restore & AES-256-GCM Encrypted Backup**: minimize to tray to keep tunnels/forwards alive, automatically restore saved tabs on startup, and export/import password-encrypted full config backups for cross-machine migration.
+  - **Focus-Aware Quick Commands & Consistent Modals**: bottom-left panel switches automatically between SSH snippets and context-aware DB templates; theme-matched animated modals for every action (zero native OS dialogs).
 - **Session, ProxyJump, Port Forwarding & Split Panes**:
   - Nested SSH group tree with drag-and-drop reordering, Password / Public Key (RSA / ECDSA / ED25519) / SSH Agent auth, OS Keychain storage, `~/.ssh/config` import, JSON import/export, and Quick Connect (`user@host:port`).
   - Multi-hop ProxyJump with independent per-hop auth & host key verification; Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) port forwarding.
-  - Up to 4 resizable split panes with drag-to-split, drag-to-swap, drag-to-reorient, drag-back-to-tab, and dedicated bottom Broadcast Input control.
+  - Up to 4 resizable split panes with single-tab drag-to-self-split, two-tab direct drag-to-split, drag-to-swap, drag-to-reorient, drag-back-to-tab, and dedicated bottom Broadcast Input control.
 - **Enhanced Dual-Pane SFTP & Syntax-Highlighted Remote Editor**:
-  - **OS File Drag-and-Drop Upload**, **Remote Directory Bookmarks**, editable path jump bars, **Follow Focused Terminal CWD**, upload/download/delete/rename/`chmod`, and chunked transfer queue with pause/resume/cancel.
+  - **OS File Drag-and-Drop Upload**, **Batch & Recursive Directory Upload/Download**, **Drag Remote Path to Terminal**, **Remote Directory Bookmarks**, editable path jump bars, **Follow Focused Terminal CWD**, and chunked transfer queue with pause/resume/cancel.
   - **Multi-Language Syntax-Highlighted Remote Editor** (`JSON`, `YAML`, `Shell`, `Conf/Nginx`, `SQL`, `JS/TS`, `Python`, `XML/HTML`) with line numbers, `Ctrl+F` find, and `Ctrl+S` save.
   - SQLite-backed SSH **Command History** integrated into the right panel (captures full Tab-completed & history-recalled commands).
 - **16 Paired Themes, Multi-Language UI & Built-in Updater**:

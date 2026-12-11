@@ -3,13 +3,17 @@ import {
   ArrowUpCircle,
   Check,
   Database,
+  Download,
   Globe,
+  KeyRound,
+  Lock,
   Palette,
   RefreshCw,
   Shield,
   Sliders,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
@@ -52,10 +56,15 @@ const SettingsModalInner: React.FC<{
   const checkingUpdate = useAppStore((s) => s.checkingUpdate);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const bootstrap = useAppStore((s) => s.bootstrap);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [tab, setTab] = useState<"appearance" | "terminal" | "knownHosts" | "updates">(
     "appearance"
   );
+  const [backupPassword, setBackupPassword] = useState("");
+  const [backupBusy, setBackupBusy] = useState(false);
   const [uiThemeFilter, setUiThemeFilter] = useState<"all" | "dark" | "light">("all");
   const [schemeFilter, setSchemeFilter] = useState<"all" | "dark" | "light">("all");
   const [linkTerminalToUi, setLinkTerminalToUi] = useState(true);
@@ -700,6 +709,72 @@ const SettingsModalInner: React.FC<{
                   className="h-4 w-4 shrink-0 accent-accent"
                 />
               </label>
+
+              <label className="flex items-center justify-between border-t border-border pt-2">
+                <div className="pr-3">
+                  <div className="font-medium text-text-primary">{t("settings.rightClickAction")}</div>
+                  <div className="text-[11px] text-text-muted">
+                    {t("settings.rightClickActionDesc")}
+                  </div>
+                </div>
+                <select
+                  value={draft.rightClickAction}
+                  onChange={(e) =>
+                    patchDraft({ rightClickAction: e.target.value as "paste" | "menu" })
+                  }
+                  className="rounded-sm border border-border bg-panel px-2 py-1 text-xs text-text-primary"
+                >
+                  <option value="paste">{t("settings.rightClickPaste")}</option>
+                  <option value="menu">{t("settings.rightClickMenu")}</option>
+                </select>
+              </label>
+
+              <label className="flex items-center justify-between border-t border-border pt-2">
+                <div className="pr-3">
+                  <div className="font-medium text-text-primary">{t("settings.logHighlight")}</div>
+                  <div className="text-[11px] text-text-muted">
+                    {t("settings.logHighlightDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.logHighlightEnabled}
+                  onChange={(e) => patchDraft({ logHighlightEnabled: e.target.checked })}
+                  className="h-4 w-4 shrink-0 accent-accent"
+                />
+              </label>
+
+              <label className="flex items-center justify-between border-t border-border pt-2">
+                <div className="pr-3">
+                  <div className="font-medium text-text-primary">{t("settings.minimizeToTray")}</div>
+                  <div className="text-[11px] text-text-muted">
+                    {t("settings.minimizeToTrayDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.minimizeToTray}
+                  onChange={(e) => patchDraft({ minimizeToTray: e.target.checked })}
+                  className="h-4 w-4 shrink-0 accent-accent"
+                />
+              </label>
+
+              <label className="flex items-center justify-between border-t border-border pt-2">
+                <div className="pr-3">
+                  <div className="font-medium text-text-primary">
+                    {t("settings.restoreWorkspace")}
+                  </div>
+                  <div className="text-[11px] text-text-muted">
+                    {t("settings.restoreWorkspaceDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.restoreWorkspaceOnStartup}
+                  onChange={(e) => patchDraft({ restoreWorkspaceOnStartup: e.target.checked })}
+                  className="h-4 w-4 shrink-0 accent-accent"
+                />
+              </label>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -835,6 +910,104 @@ const SettingsModalInner: React.FC<{
                   className="h-4 w-4 shrink-0 accent-accent"
                 />
               </label>
+            </div>
+
+            <div className="rounded-md border border-border bg-app p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-medium text-text-primary">
+                  <Lock className="h-3.5 w-3.5 text-accent" />
+                  <span>{t("settings.encryptedBackupTitle")}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    setKeyManagerModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-sm border border-border bg-panel px-2 py-1 text-[11px] text-accent hover:bg-hover"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  <span>{t("keys.title")}</span>
+                </button>
+              </div>
+              <div className="text-[11px] text-text-muted">{t("settings.encryptedBackupDesc")}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="password"
+                  value={backupPassword}
+                  onChange={(e) => setBackupPassword(e.target.value)}
+                  placeholder={t("settings.backupPasswordPlaceholder")}
+                  className="min-w-[180px] flex-1 rounded-sm border border-border bg-panel px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted"
+                />
+                <button
+                  type="button"
+                  disabled={backupBusy || backupPassword.length < 4}
+                  onClick={async () => {
+                    setBackupBusy(true);
+                    try {
+                      const defName = `nebula-ssh-backup-${new Date().toISOString().slice(0, 10)}.nebula.json`;
+                      const savePath = await api.pickSavePath(
+                        t("settings.exportEncryptedBackup"),
+                        defName
+                      );
+                      if (!savePath) return;
+                      const saved = await api.exportEncryptedBackupToFile(savePath, backupPassword);
+                      pushToast("success", t("settings.backupExportSuccess"), {
+                        detail: saved,
+                        actionLabel: t("sidebar.openFileLocation"),
+                        durationMs: 8000,
+                        onClick: () => void api.revealInFolder(saved),
+                      });
+                    } catch (err) {
+                      pushToast("error", String(err));
+                    } finally {
+                      setBackupBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-sm bg-accent px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-accent-hover disabled:opacity-40"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>{t("settings.exportEncryptedBackup")}</span>
+                </button>
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-sm border border-border bg-panel px-2.5 py-1.5 text-[11px] font-medium text-text-primary hover:bg-hover">
+                  <Upload className="h-3 w-3" />
+                  <span>{t("settings.importEncryptedBackup")}</span>
+                  <input
+                    type="file"
+                    accept=".json"
+                    disabled={backupBusy}
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      if (backupPassword.length < 4) {
+                        pushToast("warning", t("settings.backupPasswordRequired"));
+                        return;
+                      }
+                      setBackupBusy(true);
+                      try {
+                        const raw = await f.text();
+                        const summary = await api.importEncryptedBackup(raw, backupPassword);
+                        await bootstrap();
+                        pushToast(
+                          "success",
+                          t("settings.backupImportSuccess", {
+                            sessions: summary.sessions,
+                            dbs: summary.dbConnections,
+                            snippets: summary.snippets,
+                          })
+                        );
+                        onClose();
+                      } catch (err) {
+                        pushToast("error", String(err));
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
             </div>
           </div>
         )}

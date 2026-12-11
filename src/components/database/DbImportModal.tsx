@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { isSqlEngine } from "../../lib/dbEngines";
 import {
   buildBatchInsertSqls,
   buildCreateTableSql,
@@ -92,10 +93,12 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
   const { t } = useI18n();
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const isSql = engine === "mysql" || engine === "postgres" || engine === "sqlite";
+  const isSql = isSqlEngine(engine);
   const isMongo = engine === "mongodb";
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cancelRequestedRef = useRef(false);
+  const wasOpenRef = useRef(false);
   const [rawFile, setRawFile] = useState<File | null>(null);
   const [parsed, setParsed] = useState<ParsedImportFile | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -127,9 +130,12 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
     [objects]
   );
 
-  // Reset modal state whenever opened fresh
+  // Reset modal state ONLY when transitioning from closed -> open
+  // (never wipe file/config/error when parent refreshes `objects` or `defaultTable` while modal is open!)
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
     setRawFile(null);
     setParsed(null);
     setParseError(null);
@@ -282,8 +288,25 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
 
   const handleExecuteImport = async () => {
     if (!parsed || !canRunImport) return;
+    cancelRequestedRef.current = false;
     setImporting(true);
     setImportError(null);
+
+    let createdTableQualified: string | null = null;
+    let txActive = false;
+
+    const cleanupFailedSqlImport = async () => {
+      if (txActive) {
+        await api.dbTxRollback(runtimeId).catch(() => {});
+        txActive = false;
+      }
+      if (createdTableQualified) {
+        await api
+          .dbExecuteQuery(runtimeId, `DROP TABLE IF EXISTS ${createdTableQualified};`, namespace)
+          .catch(() => {});
+        createdTableQualified = null;
+      }
+    };
 
     try {
       // 1) SQL script execution
@@ -294,6 +317,9 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
         let failCount = 0;
         let firstErr: string | null = null;
         for (let i = 0; i < stmts.length; i++) {
+          if (cancelRequestedRef.current) {
+            throw new Error(t("db.importCancelled"));
+          }
           try {
             await api.dbExecuteQuery(runtimeId, stmts[i]!, namespace);
             okCount++;
@@ -305,6 +331,9 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
             }
           }
           setProgress({ done: i + 1, total: stmts.length });
+        }
+        if (failCount > 0 && okCount === 0 && firstErr) {
+          throw new Error(firstErr);
         }
         pushToast(
           failCount > 0 ? "warning" : "success",
@@ -326,6 +355,9 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
         const total = activeSheet.rows.length;
         setProgress({ done: 0, total });
         for (let i = 0; i < total; i++) {
+          if (cancelRequestedRef.current) {
+            throw new Error(t("db.importCancelled"));
+          }
           const row = activeSheet.rows[i]!;
           const doc: Record<string, unknown> = {};
           for (const col of activeCols) {
@@ -342,7 +374,7 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
         return;
       }
 
-      // 3) SQL Engines (MySQL / PostgreSQL / SQLite)
+      // 3) SQL Engines (MySQL / MariaDB / PostgreSQL / SQLite) with Atomic Rollback & Cleanup
       const batchSqls = buildBatchInsertSqls(
         engine,
         namespace,
@@ -358,23 +390,38 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
       let doneSteps = 0;
       setProgress({ done: 0, total: Math.max(1, totalSteps) });
 
+      const qualified = qualifyTableName(engine, namespace, targetTable);
+
       if (targetMode === "create") {
         const ddl = buildCreateTableSql(engine, namespace, targetTable, colSpecs);
         await api.dbExecuteQuery(runtimeId, ddl, namespace);
+        createdTableQualified = qualified;
         doneSteps++;
         setProgress({ done: doneSteps, total: Math.max(1, totalSteps) });
-      } else if (truncateBefore) {
-        const qualified = qualifyTableName(engine, namespace, targetTable);
+      }
+
+      // Wrap DELETE (if truncateBefore) + all INSERT batches inside a transaction
+      await api.dbTxBegin(runtimeId, namespace || null);
+      txActive = true;
+
+      if (targetMode === "existing" && truncateBefore) {
         await api.dbExecuteQuery(runtimeId, `DELETE FROM ${qualified};`, namespace);
         doneSteps++;
         setProgress({ done: doneSteps, total: Math.max(1, totalSteps) });
       }
 
       for (const sql of batchSqls) {
+        if (cancelRequestedRef.current) {
+          throw new Error(t("db.importCancelled"));
+        }
         await api.dbExecuteQuery(runtimeId, sql, namespace);
         doneSteps++;
         setProgress({ done: doneSteps, total: Math.max(1, totalSteps) });
       }
+
+      await api.dbTxCommit(runtimeId);
+      txActive = false;
+      createdTableQualified = null;
 
       pushToast(
         "success",
@@ -383,13 +430,27 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
       await onImported(targetTable);
       onClose();
     } catch (err) {
-      setImportError(String(err));
+      const hadSqlChanges = txActive || Boolean(createdTableQualified);
+      await cleanupFailedSqlImport();
+      const baseMsg = String(err);
+      const displayErr = hadSqlChanges ? `${baseMsg}\n(${t("db.importRolledBack")})` : baseMsg;
+      setImportError(displayErr);
+      pushToast("error", baseMsg);
+      if (hadSqlChanges) {
+        // Refresh table list in case the workspace needs to stay consistent (non-blocking, safe)
+        try {
+          await onImported();
+        } catch {
+          // ignore refresh errors so error banner stays visible
+        }
+      }
     } finally {
       setImporting(false);
     }
   };
 
-  const typeOptions = SQL_TYPE_SUGGESTIONS[engine] ?? SQL_TYPE_SUGGESTIONS.mysql!;
+  const typeOptions =
+    SQL_TYPE_SUGGESTIONS[engine === "mariadb" ? "mysql" : engine] ?? SQL_TYPE_SUGGESTIONS.mysql!;
 
   const formatIcon = (fmt: ParsedImportFile["format"]) => {
     switch (fmt) {
@@ -405,7 +466,10 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
   };
 
   return (
-    <AnimatedModal open={open} onBackdropClick={importing ? undefined : onClose}>
+    <AnimatedModal
+      open={open}
+      onBackdropClick={importing || importError ? undefined : onClose}
+    >
       <div
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-border bg-panel text-xs shadow-2xl"
@@ -899,45 +963,56 @@ export const DbImportModal: React.FC<DbImportModalProps> = ({
             </>
           )}
 
-          {/* Import Error */}
-          {importError && (
-            <div className="flex items-start gap-2 rounded-md border border-error/40 bg-error/10 p-2.5 text-[11px] text-error">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="select-text break-all font-mono">{importError}</span>
-            </div>
-          )}
-
-          {/* Progress Bar */}
-          {importing && progress && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-text-secondary">
-                <span className="inline-flex items-center gap-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin text-accent" />
-                  {t("db.importingProgress")}
-                </span>
-                <span className="font-mono">
-                  {progress.done} / {progress.total}
-                </span>
-              </div>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-app">
-                <div
-                  className="h-full rounded-full bg-accent transition-all duration-150"
-                  style={{
-                    width: `${Math.min(100, Math.round((progress.done / Math.max(1, progress.total)) * 100))}%`,
-                  }}
-                />
-              </div>
-            </div>
-          )}
         </div>
+
+        {/* Sticky Import Error & Progress Bar (always visible above footer without scrolling) */}
+        {(importError || (importing && progress)) && (
+          <div className="shrink-0 space-y-2 border-t border-border bg-sidebar/60 px-4 py-2.5">
+            {importError && (
+              <div className="flex max-h-28 items-start gap-2 overflow-y-auto rounded-md border border-error/40 bg-error/10 p-2.5 text-[11px] text-error">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span className="select-text whitespace-pre-wrap break-all font-mono">
+                  {importError}
+                </span>
+              </div>
+            )}
+            {importing && progress && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-text-secondary">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                    {t("db.importingProgress")}
+                  </span>
+                  <span className="font-mono">
+                    {progress.done} / {progress.total}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-app">
+                  <div
+                    className="h-full rounded-full bg-accent transition-all duration-150"
+                    style={{
+                      width: `${Math.min(100, Math.round((progress.done / Math.max(1, progress.total)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Footer */}
         <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-2.5">
           <button
             type="button"
-            disabled={importing}
-            onClick={onClose}
-            className="rounded-sm border border-border bg-app px-3 py-1.5 text-xs text-text-secondary hover:bg-hover hover:text-text-primary disabled:opacity-40"
+            onClick={() => {
+              if (importing) {
+                cancelRequestedRef.current = true;
+                void api.dbCancelQuery(runtimeId).catch(() => {});
+              } else {
+                onClose();
+              }
+            }}
+            className="rounded-sm border border-border bg-app px-3 py-1.5 text-xs text-text-secondary hover:bg-hover hover:text-text-primary"
           >
             {t("common.cancel")}
           </button>

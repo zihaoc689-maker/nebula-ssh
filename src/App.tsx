@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { Suspense, lazy, useEffect } from "react";
 import { AlertCircle, CheckCircle2, ExternalLink, Info, X } from "lucide-react";
 import { isModKey } from "./lib/shortcuts";
 import { api } from "./lib/tauri";
@@ -10,24 +10,75 @@ import { Workspace } from "./components/layout/Workspace";
 import { RightPanel } from "./components/layout/RightPanel";
 import { BottomPanel } from "./components/layout/BottomPanel";
 import { StatusBar } from "./components/layout/StatusBar";
-import { NewConnectionModal } from "./components/modals/NewConnectionModal";
-import { SessionModal } from "./components/modals/SessionModal";
-import { DatabaseModal } from "./components/modals/DatabaseModal";
 import { HostKeyModal } from "./components/modals/HostKeyModal";
-import { SnippetModal } from "./components/modals/SnippetModal";
-import { SnippetParamModal } from "./components/modals/SnippetParamModal";
-import { RemoteEditorModal } from "./components/modals/RemoteEditorModal";
-import { ChmodModal } from "./components/modals/ChmodModal";
 import { ConfirmModal } from "./components/modals/ConfirmModal";
-import { SettingsModal } from "./components/modals/SettingsModal";
-import { UpdateModal } from "./components/modals/UpdateModal";
-import { CommandPaletteModal } from "./components/modals/CommandPaletteModal";
-import { SshConfigImportModal } from "./components/modals/SshConfigImportModal";
+
+const NewConnectionModal = lazy(() =>
+  import("./components/modals/NewConnectionModal").then((m) => ({ default: m.NewConnectionModal }))
+);
+const SessionModal = lazy(() =>
+  import("./components/modals/SessionModal").then((m) => ({ default: m.SessionModal }))
+);
+const DatabaseModal = lazy(() =>
+  import("./components/modals/DatabaseModal").then((m) => ({ default: m.DatabaseModal }))
+);
+const SnippetModal = lazy(() =>
+  import("./components/modals/SnippetModal").then((m) => ({ default: m.SnippetModal }))
+);
+const SnippetParamModal = lazy(() =>
+  import("./components/modals/SnippetParamModal").then((m) => ({ default: m.SnippetParamModal }))
+);
+const RemoteEditorModal = lazy(() =>
+  import("./components/modals/RemoteEditorModal").then((m) => ({ default: m.RemoteEditorModal }))
+);
+const ChmodModal = lazy(() =>
+  import("./components/modals/ChmodModal").then((m) => ({ default: m.ChmodModal }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/modals/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const KeyManagerModal = lazy(() =>
+  import("./components/modals/KeyManagerModal").then((m) => ({ default: m.KeyManagerModal }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/modals/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
+const CommandPaletteModal = lazy(() =>
+  import("./components/modals/CommandPaletteModal").then((m) => ({ default: m.CommandPaletteModal }))
+);
+const SshConfigImportModal = lazy(() =>
+  import("./components/modals/SshConfigImportModal").then((m) => ({ default: m.SshConfigImportModal }))
+);
 
 export const App: React.FC = () => {
   const toasts = useAppStore((s) => s.toasts);
   const dismissToast = useAppStore((s) => s.dismissToast);
   const bootstrap = useAppStore((s) => s.bootstrap);
+  const keyManagerModalOpen = useAppStore((s) => s.keyManagerModalOpen);
+  const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const tabs = useAppStore((s) => s.tabs);
+
+  // Persist open saved tabs snapshot for startup workspace restoration
+  useEffect(() => {
+    const items: { kind: "ssh" | "database" | "local"; sessionId?: string; dbId?: string; shellId?: string | null }[] = [];
+    for (const t of tabs) {
+      if (t.kind === "database" && t.dbTab && !t.dbTab.dbId.startsWith("quick-")) {
+        items.push({ kind: "database", dbId: t.dbTab.dbId });
+      } else if (t.panes.length > 0) {
+        const first = t.panes[0]!;
+        if (first.isLocal) {
+          items.push({ kind: "local", shellId: first.localShellId ?? null });
+        } else if (first.sessionId) {
+          items.push({ kind: "ssh", sessionId: first.sessionId });
+        }
+      }
+    }
+    try {
+      localStorage.setItem("nebula-ssh:workspace-snapshot-v1", JSON.stringify(items.slice(0, 12)));
+    } catch {
+      // ignore storage errors
+    }
+  }, [tabs]);
 
   // Bootstrap persisted data & register Tauri backend event streams
   useEffect(() => {
@@ -122,20 +173,26 @@ export const App: React.FC = () => {
 
       <StatusBar />
 
-      {/* Modals */}
-      <NewConnectionModal />
-      <SessionModal />
-      <DatabaseModal />
+      {/* Modals (lazy-loaded chunks for fast cold start) */}
       <HostKeyModal />
-      <SnippetModal />
-      <SnippetParamModal />
-      <RemoteEditorModal />
-      <ChmodModal />
       <ConfirmModal />
-      <SettingsModal />
-      <UpdateModal />
-      <CommandPaletteModal />
-      <SshConfigImportModal />
+      <Suspense fallback={null}>
+        <NewConnectionModal />
+        <SessionModal />
+        <DatabaseModal />
+        <SnippetModal />
+        <SnippetParamModal />
+        <RemoteEditorModal />
+        <ChmodModal />
+        <SettingsModal />
+        <KeyManagerModal
+          open={keyManagerModalOpen}
+          onClose={() => setKeyManagerModalOpen(false)}
+        />
+        <UpdateModal />
+        <CommandPaletteModal />
+        <SshConfigImportModal />
+      </Suspense>
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

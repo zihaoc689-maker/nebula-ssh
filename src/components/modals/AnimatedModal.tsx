@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/useAppStore";
 
 interface AnimatedModalProps {
@@ -19,6 +19,7 @@ export const AnimatedModal: React.FC<AnimatedModalProps> = ({
   const animationsEnabled = useAppStore((s) => s.settings.animationsEnabled);
   const animationSpeed = useAppStore((s) => s.settings.animationSpeed);
   const [rendered, setRendered] = useState(open);
+  const mouseDownOnBackdropRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -40,7 +41,15 @@ export const AnimatedModal: React.FC<AnimatedModalProps> = ({
 
   return (
     <div
-      onClick={open ? onBackdropClick : undefined}
+      onMouseDown={(e) => {
+        mouseDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (open && onBackdropClick && e.target === e.currentTarget && mouseDownOnBackdropRef.current) {
+          onBackdropClick();
+        }
+        mouseDownOnBackdropRef.current = false;
+      }}
       className={`fixed inset-0 ${zIndexClass} flex justify-center bg-black/60 backdrop-blur-[1px] ${
         align === "top" ? "items-start pt-20" : "items-center p-4"
       } ${open ? "anim-backdrop-enter" : "anim-backdrop-exit pointer-events-none"}`}

@@ -8,17 +8,22 @@ import type {
   DbColumnInfo,
   DbConnectResponse,
   DbConnection,
+  DbErDiagram,
   DbGroup,
   DbNamespace,
   DbObjectItem,
   DbQueryResult,
+  DbRoutineItem,
   DbSecretInput,
+  DbTableMetadata,
   DbTestResult,
   DirListingResponse,
+  EncryptedBackupSummary,
   HistoryEntry,
   HostKeyPromptEvent,
   KnownHostEntry,
   LocalShellInfo,
+  MongoIndexInfo,
   ParsedSshConfigHost,
   PortForwardRule,
   PortForwardState,
@@ -29,6 +34,7 @@ import type {
   SessionGroup,
   SessionSecretInput,
   Snippet,
+  SshKeyEntry,
   TerminalOutputEvent,
   TestConnectionResult,
   TransferTask,
@@ -237,7 +243,16 @@ export const api = {
     runtimeId: string,
     namespace: string,
     object: string,
-    opts?: { limit?: number; offset?: number; filterJson?: string }
+    opts?: {
+      limit?: number;
+      offset?: number;
+      filterJson?: string;
+      whereClause?: string;
+      orderBy?: string;
+      orderDir?: "ASC" | "DESC";
+      sortJson?: string;
+      projectionJson?: string;
+    }
   ) =>
     invoke<DbQueryResult>("db_preview_object", {
       runtimeId,
@@ -246,12 +261,100 @@ export const api = {
       limit: opts?.limit ?? 100,
       offset: opts?.offset ?? 0,
       filterJson: opts?.filterJson ?? null,
+      whereClause: opts?.whereClause ?? null,
+      orderBy: opts?.orderBy ?? null,
+      orderDir: opts?.orderDir ?? null,
+      sortJson: opts?.sortJson ?? null,
+      projectionJson: opts?.projectionJson ?? null,
     }),
   dbExecuteQuery: (runtimeId: string, query: string, namespace?: string | null) =>
     invoke<DbQueryResult>("db_execute_query", {
       runtimeId,
       namespace: namespace ?? null,
       query,
+    }),
+  dbCancelQuery: (runtimeId: string) => invoke<void>("db_cancel_query", { runtimeId }),
+  dbTxBegin: (runtimeId: string, namespace?: string | null) =>
+    invoke<void>("db_tx_begin", { runtimeId, namespace: namespace ?? null }),
+  dbTxCommit: (runtimeId: string) => invoke<void>("db_tx_commit", { runtimeId }),
+  dbTxRollback: (runtimeId: string) => invoke<void>("db_tx_rollback", { runtimeId }),
+  dbGetTableMetadata: (runtimeId: string, namespace: string, table: string) =>
+    invoke<DbTableMetadata>("db_get_table_metadata", { runtimeId, namespace, table }),
+  dbGetErDiagram: (runtimeId: string, namespace: string) =>
+    invoke<DbErDiagram>("db_get_er_diagram", { runtimeId, namespace }),
+  dbListRoutines: (runtimeId: string, namespace: string) =>
+    invoke<DbRoutineItem[]>("db_list_routines", { runtimeId, namespace }),
+  dbGetRoutineDefinition: (
+    runtimeId: string,
+    namespace: string,
+    name: string,
+    kind: string
+  ) => invoke<string>("db_get_routine_definition", { runtimeId, namespace, name, kind }),
+  dbDumpSql: (
+    runtimeId: string,
+    namespace: string,
+    tables: string[],
+    includeSchema: boolean,
+    includeData: boolean
+  ) =>
+    invoke<string>("db_dump_sql", {
+      runtimeId,
+      namespace,
+      tables,
+      includeSchema,
+      includeData,
+    }),
+  dbRedisKeyMemory: (runtimeId: string, namespace: string, key: string) =>
+    invoke<number | null>("db_redis_key_memory", { runtimeId, namespace, key }),
+  dbRedisDeletePattern: (runtimeId: string, namespace: string, pattern: string) =>
+    invoke<number>("db_redis_delete_pattern", { runtimeId, namespace, pattern }),
+  dbRedisEditCollection: (
+    runtimeId: string,
+    namespace: string,
+    key: string,
+    keyType: string,
+    action: string,
+    field?: string | null,
+    value?: string | null,
+    score?: number | null
+  ) =>
+    invoke<void>("db_redis_edit_collection", {
+      runtimeId,
+      namespace,
+      key,
+      keyType,
+      action,
+      field: field ?? null,
+      value: value ?? null,
+      score: score ?? null,
+    }),
+  dbMongoAggregate: (
+    runtimeId: string,
+    namespace: string,
+    collection: string,
+    pipelineJson: string
+  ) =>
+    invoke<DbQueryResult>("db_mongo_aggregate", {
+      runtimeId,
+      namespace,
+      collection,
+      pipelineJson,
+    }),
+  dbMongoListIndexes: (runtimeId: string, namespace: string, collection: string) =>
+    invoke<MongoIndexInfo[]>("db_mongo_list_indexes", { runtimeId, namespace, collection }),
+  dbMongoCreateIndex: (
+    runtimeId: string,
+    namespace: string,
+    collection: string,
+    keysJson: string,
+    unique: boolean
+  ) =>
+    invoke<string>("db_mongo_create_index", {
+      runtimeId,
+      namespace,
+      collection,
+      keysJson,
+      unique,
     }),
   dbRedisGetKey: (runtimeId: string, namespace: string, key: string) =>
     invoke<RedisKeyDetail>("db_redis_get_key", { runtimeId, namespace, key }),
@@ -345,16 +448,43 @@ export const api = {
   closeLocalTerminal: (connectionId: string) =>
     invoke<void>("close_local_terminal", { connectionId }),
 
-  // Server Monitor & File Utilities
+  // Server Monitor, Process, SSH Key Manager, Recursive SFTP & Encrypted Backup
   getServerMetrics: (connectionId: string) =>
     invoke<ServerMetrics>("get_server_metrics", { connectionId }),
+  killRemoteProcess: (connectionId: string, pid: number, signal = "TERM") =>
+    invoke<void>("kill_remote_process", { connectionId, pid, signal }),
+  listSshKeys: () => invoke<SshKeyEntry[]>("list_ssh_keys"),
+  generateSshKey: (
+    name: string,
+    algorithm: "ed25519" | "rsa",
+    passphrase: string | null,
+    comment: string
+  ) => invoke<SshKeyEntry>("generate_ssh_key", { name, algorithm, passphrase, comment }),
+  deleteSshKey: (path: string) => invoke<void>("delete_ssh_key", { path }),
+  deployPublicKey: (connectionId: string, publicKey: string) =>
+    invoke<string>("deploy_public_key", { connectionId, publicKey }),
+  sftpUploadDir: (connectionId: string, localDir: string, remoteDir: string) =>
+    invoke<number>("sftp_upload_dir", { connectionId, localDir, remoteDir }),
+  sftpDownloadDir: (connectionId: string, remoteDir: string, localDir: string) =>
+    invoke<number>("sftp_download_dir", { connectionId, remoteDir, localDir }),
+  sftpDeleteRemoteRecursive: (connectionId: string, path: string, isDir: boolean) =>
+    invoke<void>("sftp_delete_remote_recursive", { connectionId, path, isDir }),
+  exportEncryptedBackupToFile: (filePath: string, password: string) =>
+    invoke<string>("export_encrypted_backup_to_file", { filePath, password }),
+  importEncryptedBackup: (content: string, password: string) =>
+    invoke<EncryptedBackupSummary>("import_encrypted_backup", { content, password }),
   saveTextFile: (path: string, content: string) =>
     invoke<string>("save_text_file", { path, content }),
 
-  // Native File Dialogs
+  // Native File & Directory Dialogs
   pickFile: async (title: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
     const selected = await openDialog({ title, multiple: false, directory: false });
+    return typeof selected === "string" ? selected : null;
+  },
+  pickDirectory: async (title: string): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const selected = await openDialog({ title, multiple: false, directory: true });
     return typeof selected === "string" ? selected : null;
   },
   pickSavePath: async (title: string, defaultPath?: string): Promise<string | null> => {

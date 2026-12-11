@@ -1,3 +1,4 @@
+pub mod advanced;
 pub mod nosql_drivers;
 pub mod sql_drivers;
 
@@ -5,16 +6,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use sqlx::{MySqlPool, PgPool};
+use sqlx::{Executor, MySqlPool, PgPool, Row};
 use tauri::AppHandle;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, RwLock};
 
+use crate::db::advanced::*;
 use crate::db::nosql_drivers::*;
 use crate::db::sql_drivers::*;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbNamespace, DbObjectItem,
-    DbQueryResult, DbSecretInput, DbTestResult, RedisKeyDetail,
+    DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbErDiagram, DbNamespace,
+    DbObjectItem, DbQueryResult, DbRoutineItem, DbSecretInput, DbTableMetadata, DbTestResult,
+    MongoIndexInfo, RedisKeyDetail,
 };
 use crate::ssh::manager::{ConnectionManager, SshTunnelHandle};
 use crate::storage::json_store::JsonStore;
@@ -50,6 +53,10 @@ enum ActiveDbClient {
 struct ActiveDbEntry {
     client: Arc<ActiveDbClient>,
     _tunnel: Option<SshTunnelHandle>,
+    tx_mysql: Arc<Mutex<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>>,
+    tx_pg: Arc<Mutex<Option<sqlx::pool::PoolConnection<sqlx::Postgres>>>>,
+    tx_sqlite_active: Arc<Mutex<bool>>,
+    cancel_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 pub struct DbManager {
@@ -353,6 +360,10 @@ impl DbManager {
             ActiveDbEntry {
                 client: Arc::new(client),
                 _tunnel: tunnel,
+                tx_mysql: Arc::new(Mutex::new(None)),
+                tx_pg: Arc::new(Mutex::new(None)),
+                tx_sqlite_active: Arc::new(Mutex::new(false)),
+                cancel_tx: Arc::new(Mutex::new(None)),
             },
         );
 
@@ -412,6 +423,7 @@ impl DbManager {
                 "Committed {} statement(s), {} row(s) affected",
                 executed, total_affected
             )),
+            total_rows: None,
         })
     }
 
@@ -613,38 +625,73 @@ impl DbManager {
         limit: u64,
         offset: u64,
         filter_json: Option<&str>,
+        where_clause: Option<&str>,
+        order_by: Option<&str>,
+        order_dir: Option<&str>,
+        sort_json: Option<&str>,
+        projection_json: Option<&str>,
     ) -> AppResult<DbQueryResult> {
-        let lim = limit.clamp(1, 500);
+        let lim = limit.clamp(1, 2000);
         let client = self.get_client(runtime_id).await?;
+        let where_sql = where_clause
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" WHERE {}", s))
+            .unwrap_or_default();
+        let dir = match order_dir.map(|s| s.to_ascii_uppercase()).as_deref() {
+            Some("DESC") => "DESC",
+            _ => "ASC",
+        };
         match client.as_ref() {
             ActiveDbClient::Mysql(pool) => {
-                let sql = format!(
-                    "SELECT * FROM {}.{} LIMIT {} OFFSET {}",
-                    quote_mysql_ident(namespace),
-                    quote_mysql_ident(object),
-                    lim,
-                    offset
-                );
-                mysql_execute_query(pool, Some(namespace), &sql).await
+                let tbl = format!("{}.{}", quote_mysql_ident(namespace), quote_mysql_ident(object));
+                let ord_sql = order_by
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!(" ORDER BY {} {}", quote_mysql_ident(c), dir))
+                    .unwrap_or_default();
+                let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
+                let mut res = mysql_execute_query(pool, Some(namespace), &sql).await?;
+                let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
+                if let Ok(row) = sqlx::query(&count_sql).fetch_one(pool).await {
+                    res.total_rows = row
+                        .try_get::<i64, _>(0)
+                        .ok()
+                        .map(|v| v.max(0) as u64)
+                        .or_else(|| row.try_get::<u64, _>(0).ok());
+                }
+                Ok(res)
             }
             ActiveDbClient::Postgres(pool) => {
-                let sql = format!(
-                    "SELECT * FROM {}.{} LIMIT {} OFFSET {}",
-                    quote_pg_ident(namespace),
-                    quote_pg_ident(object),
-                    lim,
-                    offset
-                );
-                pg_execute_query(pool, Some(namespace), &sql).await
+                let tbl = format!("{}.{}", quote_pg_ident(namespace), quote_pg_ident(object));
+                let ord_sql = order_by
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!(" ORDER BY {} {}", quote_pg_ident(c), dir))
+                    .unwrap_or_default();
+                let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
+                let mut res = pg_execute_query(pool, Some(namespace), &sql).await?;
+                let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
+                if let Ok(row) = sqlx::query(&count_sql).fetch_one(pool).await {
+                    res.total_rows = row.try_get::<i64, _>(0).ok().map(|v| v.max(0) as u64);
+                }
+                Ok(res)
             }
             ActiveDbClient::Sqlite(conn) => {
-                let sql = format!(
-                    "SELECT * FROM {} LIMIT {} OFFSET {}",
-                    quote_pg_ident(object),
-                    lim,
-                    offset
-                );
-                sqlite_execute_query(conn, &sql).await
+                let tbl = quote_pg_ident(object);
+                let ord_sql = order_by
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!(" ORDER BY {} {}", quote_pg_ident(c), dir))
+                    .unwrap_or_default();
+                let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
+                let mut res = sqlite_execute_query(conn, &sql).await?;
+                let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
+                let guard = conn.lock().await;
+                if let Ok(cnt) = guard.query_row(&count_sql, [], |r| r.get::<_, i64>(0)) {
+                    res.total_rows = Some(cnt.max(0) as u64);
+                }
+                Ok(res)
             }
             ActiveDbClient::Clickhouse {
                 client,
@@ -653,13 +700,13 @@ impl DbManager {
                 password,
                 ..
             } => {
-                let sql = format!(
-                    "SELECT * FROM {}.{} LIMIT {} OFFSET {}",
-                    quote_mysql_ident(namespace),
-                    quote_mysql_ident(object),
-                    lim,
-                    offset
-                );
+                let tbl = format!("{}.{}", quote_mysql_ident(namespace), quote_mysql_ident(object));
+                let ord_sql = order_by
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|c| format!(" ORDER BY {} {}", quote_mysql_ident(c), dir))
+                    .unwrap_or_default();
+                let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
                 clickhouse_execute_query(
                     client,
                     base_url,
@@ -671,8 +718,17 @@ impl DbManager {
                 .await
             }
             ActiveDbClient::Mongodb { client, .. } => {
-                mongo_find_documents(client, namespace, object, filter_json, lim as i64, offset)
-                    .await
+                mongo_find_advanced(
+                    client,
+                    namespace,
+                    object,
+                    filter_json,
+                    sort_json,
+                    projection_json,
+                    lim as i64,
+                    offset,
+                )
+                .await
             }
             ActiveDbClient::Elasticsearch {
                 client,
@@ -716,6 +772,7 @@ impl DbManager {
                     execution_ms: 0,
                     raw_json: Some(val),
                     message: None,
+                    total_rows: Some(1),
                 })
             }
         }
@@ -727,88 +784,505 @@ impl DbManager {
         namespace: Option<&str>,
         query: &str,
     ) -> AppResult<DbQueryResult> {
-        let client = self.get_client(runtime_id).await?;
-        match client.as_ref() {
-            ActiveDbClient::Mysql(pool) => mysql_execute_query(pool, namespace, query).await,
-            ActiveDbClient::Postgres(pool) => pg_execute_query(pool, namespace, query).await,
-            ActiveDbClient::Sqlite(conn) => sqlite_execute_query(conn, query).await,
-            ActiveDbClient::Clickhouse {
-                client,
-                base_url,
-                username,
-                password,
-                default_db,
-            } => {
-                let db = namespace.or(if default_db.is_empty() {
-                    None
-                } else {
-                    Some(default_db.as_str())
-                });
-                clickhouse_execute_query(client, base_url, username, password.as_deref(), db, query)
-                    .await
-            }
-            ActiveDbClient::Redis { client, default_db } => {
-                let ns = namespace
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("db{}", default_db));
-                redis_exec_command(client, &ns, query).await
-            }
-            ActiveDbClient::Mongodb { client, default_db } => {
-                let db = namespace
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(if default_db.is_empty() {
-                        "admin"
+        let (client, tx_mysql, tx_pg, cancel_slot) = {
+            let map = self.active.read().await;
+            let entry = map
+                .get(runtime_id)
+                .ok_or_else(|| AppError::NotFound("Database connection is not active".into()))?;
+            (
+                entry.client.clone(),
+                entry.tx_mysql.clone(),
+                entry.tx_pg.clone(),
+                entry.cancel_tx.clone(),
+            )
+        };
+
+        let (tx_cancel, rx_cancel) = oneshot::channel::<()>();
+        {
+            let mut slot = cancel_slot.lock().await;
+            *slot = Some(tx_cancel);
+        }
+
+        let exec_fut = async {
+            match client.as_ref() {
+                ActiveDbClient::Mysql(pool) => {
+                    let mut pinned = tx_mysql.lock().await;
+                    if let Some(conn) = pinned.as_mut() {
+                        mysql_exec_on_conn(conn, namespace, query).await
                     } else {
-                        default_db.as_str()
+                        drop(pinned);
+                        mysql_execute_query(pool, namespace, query).await
+                    }
+                }
+                ActiveDbClient::Postgres(pool) => {
+                    let mut pinned = tx_pg.lock().await;
+                    if let Some(conn) = pinned.as_mut() {
+                        pg_exec_on_conn(conn, namespace, query).await
+                    } else {
+                        drop(pinned);
+                        pg_execute_query(pool, namespace, query).await
+                    }
+                }
+                ActiveDbClient::Sqlite(conn) => sqlite_execute_query(conn, query).await,
+                ActiveDbClient::Clickhouse {
+                    client,
+                    base_url,
+                    username,
+                    password,
+                    default_db,
+                } => {
+                    let db = namespace.or(if default_db.is_empty() {
+                        None
+                    } else {
+                        Some(default_db.as_str())
                     });
-                mongo_run_query(client, db, query).await
-            }
-            ActiveDbClient::Elasticsearch {
-                client,
-                base_url,
-                username,
-                password,
-            } => {
-                // Allow "GET /_cat/health?v" or raw JSON on "/_search"
-                let trimmed = query.trim();
-                let mut lines = trimmed.lines();
-                let first = lines.next().unwrap_or("");
-                let parts: Vec<&str> = first.split_whitespace().collect();
-                if parts.len() >= 2
-                    && matches!(
-                        parts[0].to_ascii_uppercase().as_str(),
-                        "GET" | "POST" | "PUT" | "DELETE" | "HEAD"
-                    )
-                {
-                    let rest: String = lines.collect::<Vec<_>>().join("\n");
-                    es_send_request(
+                    clickhouse_execute_query(
                         client,
                         base_url,
                         username,
                         password.as_deref(),
-                        parts[0],
-                        parts[1],
-                        if rest.trim().is_empty() {
-                            None
-                        } else {
-                            Some(&rest)
-                        },
-                    )
-                    .await
-                } else {
-                    es_send_request(
-                        client,
-                        base_url,
-                        username,
-                        password.as_deref(),
-                        "POST",
-                        "/_search",
-                        Some(trimmed),
+                        db,
+                        query,
                     )
                     .await
                 }
+                ActiveDbClient::Redis { client, default_db } => {
+                    let ns = namespace
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("db{}", default_db));
+                    redis_exec_command(client, &ns, query).await
+                }
+                ActiveDbClient::Mongodb { client, default_db } => {
+                    let db = namespace
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(if default_db.is_empty() {
+                            "admin"
+                        } else {
+                            default_db.as_str()
+                        });
+                    mongo_run_query(client, db, query).await
+                }
+                ActiveDbClient::Elasticsearch {
+                    client,
+                    base_url,
+                    username,
+                    password,
+                } => {
+                    let trimmed = query.trim();
+                    let mut lines = trimmed.lines();
+                    let first = lines.next().unwrap_or("");
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    if parts.len() >= 2
+                        && matches!(
+                            parts[0].to_ascii_uppercase().as_str(),
+                            "GET" | "POST" | "PUT" | "DELETE" | "HEAD"
+                        )
+                    {
+                        let rest: String = lines.collect::<Vec<_>>().join("\n");
+                        es_send_request(
+                            client,
+                            base_url,
+                            username,
+                            password.as_deref(),
+                            parts[0],
+                            parts[1],
+                            if rest.trim().is_empty() {
+                                None
+                            } else {
+                                Some(&rest)
+                            },
+                        )
+                        .await
+                    } else {
+                        es_send_request(
+                            client,
+                            base_url,
+                            username,
+                            password.as_deref(),
+                            "POST",
+                            "/_search",
+                            Some(trimmed),
+                        )
+                        .await
+                    }
+                }
             }
+        };
+
+        let result = tokio::select! {
+            res = exec_fut => res,
+            _ = rx_cancel => Err(AppError::Db("Query cancelled by user".into())),
+        };
+
+        {
+            let mut slot = cancel_slot.lock().await;
+            *slot = None;
+        }
+        result
+    }
+
+    pub async fn cancel_query(&self, runtime_id: &str) -> AppResult<()> {
+        let cancel_slot = {
+            let map = self.active.read().await;
+            map.get(runtime_id).map(|e| e.cancel_tx.clone())
+        };
+        if let Some(slot) = cancel_slot {
+            if let Some(tx) = slot.lock().await.take() {
+                let _ = tx.send(());
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn tx_begin(&self, runtime_id: &str, namespace: Option<&str>) -> AppResult<()> {
+        let (client, tx_mysql, tx_pg, tx_sqlite) = {
+            let map = self.active.read().await;
+            let e = map
+                .get(runtime_id)
+                .ok_or_else(|| AppError::NotFound("Database connection is not active".into()))?;
+            (
+                e.client.clone(),
+                e.tx_mysql.clone(),
+                e.tx_pg.clone(),
+                e.tx_sqlite_active.clone(),
+            )
+        };
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => {
+                let mut pinned = tx_mysql.lock().await;
+                if pinned.is_none() {
+                    let mut conn = pool.acquire().await.map_err(|e| AppError::Db(e.to_string()))?;
+                    if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
+                        let _ = (&mut *conn)
+                            .execute(format!("USE {}", quote_mysql_ident(ns)).as_str())
+                            .await;
+                    }
+                    (&mut *conn)
+                        .execute("BEGIN")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    *pinned = Some(conn);
+                }
+                Ok(())
+            }
+            ActiveDbClient::Postgres(pool) => {
+                let mut pinned = tx_pg.lock().await;
+                if pinned.is_none() {
+                    let mut conn = pool.acquire().await.map_err(|e| AppError::Db(e.to_string()))?;
+                    if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
+                        let _ = (&mut *conn)
+                            .execute(format!("SET search_path TO {}", quote_pg_ident(ns)).as_str())
+                            .await;
+                    }
+                    (&mut *conn)
+                        .execute("BEGIN")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    *pinned = Some(conn);
+                }
+                Ok(())
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                let mut active = tx_sqlite.lock().await;
+                if !*active {
+                    conn.lock()
+                        .await
+                        .execute_batch("BEGIN TRANSACTION;")
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    *active = true;
+                }
+                Ok(())
+            }
+            _ => Err(AppError::InvalidInput(
+                "Manual transactions are supported on MySQL, PostgreSQL, and SQLite".into(),
+            )),
+        }
+    }
+
+    pub async fn tx_commit(&self, runtime_id: &str) -> AppResult<()> {
+        let (client, tx_mysql, tx_pg, tx_sqlite) = {
+            let map = self.active.read().await;
+            let e = map
+                .get(runtime_id)
+                .ok_or_else(|| AppError::NotFound("Database connection is not active".into()))?;
+            (
+                e.client.clone(),
+                e.tx_mysql.clone(),
+                e.tx_pg.clone(),
+                e.tx_sqlite_active.clone(),
+            )
+        };
+        match client.as_ref() {
+            ActiveDbClient::Mysql(_) => {
+                if let Some(mut conn) = tx_mysql.lock().await.take() {
+                    (&mut *conn)
+                        .execute("COMMIT")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                }
+                Ok(())
+            }
+            ActiveDbClient::Postgres(_) => {
+                if let Some(mut conn) = tx_pg.lock().await.take() {
+                    (&mut *conn)
+                        .execute("COMMIT")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                }
+                Ok(())
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                let mut active = tx_sqlite.lock().await;
+                if *active {
+                    conn.lock()
+                        .await
+                        .execute_batch("COMMIT;")
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    *active = false;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn tx_rollback(&self, runtime_id: &str) -> AppResult<()> {
+        let (client, tx_mysql, tx_pg, tx_sqlite) = {
+            let map = self.active.read().await;
+            let e = map
+                .get(runtime_id)
+                .ok_or_else(|| AppError::NotFound("Database connection is not active".into()))?;
+            (
+                e.client.clone(),
+                e.tx_mysql.clone(),
+                e.tx_pg.clone(),
+                e.tx_sqlite_active.clone(),
+            )
+        };
+        match client.as_ref() {
+            ActiveDbClient::Mysql(_) => {
+                if let Some(mut conn) = tx_mysql.lock().await.take() {
+                    (&mut *conn)
+                        .execute("ROLLBACK")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                }
+                Ok(())
+            }
+            ActiveDbClient::Postgres(_) => {
+                if let Some(mut conn) = tx_pg.lock().await.take() {
+                    (&mut *conn)
+                        .execute("ROLLBACK")
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                }
+                Ok(())
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                let mut active = tx_sqlite.lock().await;
+                if *active {
+                    conn.lock()
+                        .await
+                        .execute_batch("ROLLBACK;")
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    *active = false;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn get_table_metadata(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        table: &str,
+    ) -> AppResult<DbTableMetadata> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => mysql_table_metadata(pool, namespace, table).await,
+            ActiveDbClient::Postgres(pool) => pg_table_metadata(pool, namespace, table).await,
+            ActiveDbClient::Sqlite(conn) => sqlite_table_metadata(conn, table).await,
+            _ => Ok(DbTableMetadata {
+                columns: self.describe_object(runtime_id, namespace, table).await?,
+                indexes: vec![],
+                foreign_keys: vec![],
+            }),
+        }
+    }
+
+    pub async fn get_er_diagram(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+    ) -> AppResult<DbErDiagram> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => mysql_er_diagram(pool, namespace).await,
+            ActiveDbClient::Postgres(pool) => pg_er_diagram(pool, namespace).await,
+            ActiveDbClient::Sqlite(conn) => sqlite_er_diagram(conn).await,
+            _ => Ok(DbErDiagram {
+                tables: vec![],
+                relations: vec![],
+            }),
+        }
+    }
+
+    pub async fn list_routines(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+    ) -> AppResult<Vec<DbRoutineItem>> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => mysql_list_routines(pool, namespace).await,
+            ActiveDbClient::Postgres(pool) => pg_list_routines(pool, namespace).await,
+            ActiveDbClient::Sqlite(conn) => sqlite_list_routines(conn).await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    pub async fn get_routine_definition(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        name: &str,
+        kind: &str,
+    ) -> AppResult<String> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => {
+                mysql_routine_definition(pool, namespace, name, kind).await
+            }
+            ActiveDbClient::Postgres(pool) => {
+                pg_routine_definition(pool, namespace, name, kind).await
+            }
+            ActiveDbClient::Sqlite(conn) => sqlite_routine_definition(conn, name).await,
+            _ => Ok(String::new()),
+        }
+    }
+
+    pub async fn dump_sql(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        tables: &[String],
+        include_schema: bool,
+        include_data: bool,
+    ) -> AppResult<String> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => {
+                mysql_dump_sql(pool, namespace, tables, include_schema, include_data).await
+            }
+            ActiveDbClient::Postgres(pool) => {
+                pg_dump_sql(pool, namespace, tables, include_schema, include_data).await
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                sqlite_dump_sql(conn, tables, include_schema, include_data).await
+            }
+            _ => Err(AppError::InvalidInput(
+                "SQL dump is supported on MySQL, PostgreSQL, and SQLite".into(),
+            )),
+        }
+    }
+
+    pub async fn redis_key_memory(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        key: &str,
+    ) -> AppResult<Option<u64>> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Redis { client, .. } => redis_key_memory(client, namespace, key).await,
+            _ => Err(AppError::InvalidInput("Not a Redis connection".into())),
+        }
+    }
+
+    pub async fn redis_delete_pattern(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        pattern: &str,
+    ) -> AppResult<u64> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Redis { client, .. } => {
+                redis_delete_pattern(client, namespace, pattern).await
+            }
+            _ => Err(AppError::InvalidInput("Not a Redis connection".into())),
+        }
+    }
+
+    pub async fn redis_edit_collection(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        key: &str,
+        key_type: &str,
+        action: &str,
+        field: Option<&str>,
+        value: Option<&str>,
+        score: Option<f64>,
+    ) -> AppResult<()> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Redis { client, .. } => {
+                redis_edit_collection(client, namespace, key, key_type, action, field, value, score)
+                    .await
+            }
+            _ => Err(AppError::InvalidInput("Not a Redis connection".into())),
+        }
+    }
+
+    pub async fn mongo_aggregate(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        collection: &str,
+        pipeline_json: &str,
+    ) -> AppResult<DbQueryResult> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mongodb { client, .. } => {
+                mongo_aggregate(client, namespace, collection, pipeline_json).await
+            }
+            _ => Err(AppError::InvalidInput("Not a MongoDB connection".into())),
+        }
+    }
+
+    pub async fn mongo_list_indexes(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        collection: &str,
+    ) -> AppResult<Vec<MongoIndexInfo>> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mongodb { client, .. } => {
+                mongo_list_indexes(client, namespace, collection).await
+            }
+            _ => Err(AppError::InvalidInput("Not a MongoDB connection".into())),
+        }
+    }
+
+    pub async fn mongo_create_index(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        collection: &str,
+        keys_json: &str,
+        unique: bool,
+    ) -> AppResult<String> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mongodb { client, .. } => {
+                mongo_create_index(client, namespace, collection, keys_json, unique).await
+            }
+            _ => Err(AppError::InvalidInput("Not a MongoDB connection".into())),
         }
     }
 

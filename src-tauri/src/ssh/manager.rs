@@ -675,15 +675,39 @@ impl ConnectionManager {
         &self,
         connection_id: &str,
     ) -> AppResult<crate::models::ServerMetrics> {
-        let active = self.get_active(connection_id).await?;
-        let handle = {
-            let guard = active.chain.lock().await;
-            guard
-                .as_ref()
-                .map(|c| c.target_handle.clone())
-                .ok_or_else(|| AppError::Ssh("SSH session is not connected".into()))?
-        };
+        let handle = self.get_target_handle(connection_id).await?;
         fetch_server_metrics(handle).await
+    }
+
+    pub async fn kill_remote_process(
+        &self,
+        connection_id: &str,
+        pid: u32,
+        signal: &str,
+    ) -> AppResult<()> {
+        let handle = self.get_target_handle(connection_id).await?;
+        crate::ssh::monitor::kill_remote_process(handle, pid, signal).await
+    }
+
+    pub async fn deploy_public_key(
+        &self,
+        connection_id: &str,
+        public_key: &str,
+    ) -> AppResult<String> {
+        let handle = self.get_target_handle(connection_id).await?;
+        crate::ssh::monitor::deploy_public_key_on_host(handle, public_key).await
+    }
+
+    async fn get_target_handle(
+        &self,
+        connection_id: &str,
+    ) -> AppResult<crate::ssh::client::SharedSshHandle> {
+        let active = self.get_active(connection_id).await?;
+        let guard = active.chain.lock().await;
+        guard
+            .as_ref()
+            .map(|c| c.target_handle.clone())
+            .ok_or_else(|| AppError::Ssh("SSH session is not connected".into()))
     }
 
     pub async fn open_db_ssh_tunnel(

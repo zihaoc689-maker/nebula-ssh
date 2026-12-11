@@ -7,6 +7,7 @@ import {
   SQL_TYPES,
   tokenizeSql,
 } from "../../lib/sqlHighlight";
+import { extractStatementAtCursor } from "../../lib/sqlParams";
 import { useAppStore } from "../../store/useAppStore";
 import type { DbColumnInfo, DbEngine, DbObjectItem } from "../../types";
 
@@ -409,8 +410,16 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
       const ta = e.currentTarget;
       const start = ta.selectionStart ?? 0;
       const end = ta.selectionEnd ?? 0;
-      const selected = end > start ? value.slice(start, end).trim() : "";
-      onExecute(selected || undefined);
+      if (e.shiftKey) {
+        // Ctrl/Cmd+Shift+Enter runs the entire script (multi-statement)
+        onExecute(value.trim() || undefined);
+      } else if (end > start) {
+        onExecute(value.slice(start, end).trim() || undefined);
+      } else {
+        // Smart cursor statement execution: run the statement enclosing the cursor
+        const stmt = extractStatementAtCursor(value, start);
+        onExecute(stmt || undefined);
+      }
       return;
     }
 

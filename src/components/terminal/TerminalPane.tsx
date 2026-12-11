@@ -3,11 +3,16 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import {
   ArrowLeftRight,
   ArrowUpRight,
+  BookmarkPlus,
   Circle,
+  ClipboardPaste,
+  Copy,
+  Eraser,
   FileDown,
   GripVertical,
   History,
@@ -21,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { highlightLogOutputChunk, shellQuotePath } from "../../lib/logHighlighter";
 import { getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { recordTerminalSize, subscribeTerminalOutput } from "../../lib/terminalBuffer";
@@ -73,6 +79,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [zoomDelta, setZoomDelta] = useState(0);
   const [zoomToastVisible, setZoomToastVisible] = useState(false);
   const [recording, setRecording] = useState(() => isTerminalRecording(pane.connectionId));
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [sftpDragOver, setSftpDragOver] = useState(false);
 
   const settings = useAppStore((s) => s.settings);
   const setActivePane = useAppStore((s) => s.setActivePane);
@@ -85,6 +93,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const reconnectPane = useAppStore((s) => s.reconnectPane);
   const disconnectPane = useAppStore((s) => s.disconnectPane);
   const recordCommandHistory = useAppStore((s) => s.recordCommandHistory);
+  const openSessionModal = useAppStore((s) => s.openSessionModal);
   const pushToast = useAppStore((s) => s.pushToast);
 
   // Initialize xterm instance once per pane (persists buffer across reconnects!)
@@ -113,10 +122,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const fit = new FitAddon();
     const search = new SearchAddon();
     const unicode11 = new Unicode11Addon();
+    const webLinks = new WebLinksAddon((event, uri) => {
+      if (event.ctrlKey || event.metaKey) {
+        void api.openExternalUrl(uri).catch(() => window.open(uri, "_blank"));
+      }
+    });
 
     term.loadAddon(fit);
     term.loadAddon(search);
     term.loadAddon(unicode11);
+    term.loadAddon(webLinks);
     term.unicode.activeVersion = "11";
 
     term.open(el);
@@ -260,9 +275,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     // Subscribe to buffered SSH stdout stream for this connectionId (replays history cleanly on split/detach)
     const unsubscribeOutput = subscribeTerminalOutput(pane.connectionId, (bytes) => {
-      term.write(bytes);
+      const liveSettings = useAppStore.getState().settings;
+      if (liveSettings.logHighlightEnabled) {
+        const rendered = highlightLogOutputChunk(bytes, term.buffer.active.type === "alternate");
+        term.write(rendered);
+      } else {
+        term.write(bytes);
+      }
       // 3) Distro-specific prompt line scan (automatically disabled when Unified Terminal Style is enabled)
-      if (useAppStore.getState().settings.unifiedTerminalStyle) return;
+      if (liveSettings.unifiedTerminalStyle) return;
       if (promptScanTimerRef.current) clearTimeout(promptScanTimerRef.current);
       promptScanTimerRef.current = setTimeout(() => {
         if (useAppStore.getState().settings.unifiedTerminalStyle) return;
@@ -434,40 +455,95 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     };
   }, [isActive, isTabVisible, pane.state, pane.connectionId, pane.isLocal]);
 
-  // Right-click paste (always read fresh pane state from store!)
+  // Close terminal context menu on outside click / Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onClose = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCtxMenu(null);
+    };
+    window.addEventListener("mousedown", onClose);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onClose);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [ctxMenu]);
+
+  const sendTextToTarget = useCallback(
+    (text: string) => {
+      if (!text) return;
+      if (promptAnchorRef.current === null && termRef.current?.buffer.active.type === "normal") {
+        const buf = termRef.current.buffer.active;
+        promptAnchorRef.current = { row: buf.baseY + buf.cursorY, col: buf.cursorX };
+      }
+      const state = useAppStore.getState();
+      const currentTab = state.tabs.find((t) => t.id === tabId);
+      const livePane = currentTab?.panes.find((p) => p.id === pane.id);
+      if (!livePane) return;
+      const targets =
+        currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
+          ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
+          : [livePane];
+      for (const target of targets) {
+        if (target.state === "connected") {
+          if (target.isLocal) {
+            void api.sendLocalInput(target.connectionId, text).catch(() => {});
+          } else {
+            void api.sendTerminalInput(target.connectionId, text).catch(() => {});
+          }
+        }
+      }
+    },
+    [pane.id, tabId]
+  );
+
+  const pasteClipboardToTerminal = useCallback(async () => {
+    if (!navigator.clipboard) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) sendTextToTarget(text);
+    } catch {
+      pushToast("warning", "无法读取剪贴板内容");
+    }
+  }, [pushToast, sendTextToTarget]);
+
+  // Right-click paste OR themed context menu (configurable in Settings)
   const handleContextMenu = async (e: React.MouseEvent) => {
     e.preventDefault();
     setActivePane(tabId, pane.id);
     termRef.current?.focus();
-    if (!navigator.clipboard) return;
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        if (promptAnchorRef.current === null && termRef.current?.buffer.active.type === "normal") {
-          const buf = termRef.current.buffer.active;
-          promptAnchorRef.current = { row: buf.baseY + buf.cursorY, col: buf.cursorX };
-        }
-        const state = useAppStore.getState();
-        const currentTab = state.tabs.find((t) => t.id === tabId);
-        const livePane = currentTab?.panes.find((p) => p.id === pane.id);
-        if (!livePane) return;
-        const targets =
-          currentTab && currentTab.broadcastEnabled && currentTab.broadcastPaneIds.includes(livePane.id)
-            ? currentTab.panes.filter((p) => currentTab.broadcastPaneIds.includes(p.id))
-            : [livePane];
-        for (const target of targets) {
-          if (target.state === "connected") {
-            if (target.isLocal) {
-              void api.sendLocalInput(target.connectionId, text).catch(() => {});
-            } else {
-              void api.sendTerminalInput(target.connectionId, text).catch(() => {});
-            }
-          }
-        }
-      }
-    } catch {
-      pushToast("warning", "无法读取剪贴板内容");
+    if (useAppStore.getState().settings.rightClickAction === "menu") {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      const x = rect ? Math.min(Math.max(8, e.clientX - rect.left), Math.max(8, rect.width - 180)) : 12;
+      const y = rect ? Math.min(Math.max(8, e.clientY - rect.top), Math.max(8, rect.height - 220)) : 12;
+      setCtxMenu({ x, y });
+      return;
     }
+    await pasteClipboardToTerminal();
+  };
+
+  const handleSaveQuickSession = () => {
+    const now = new Date().toISOString();
+    openSessionModal({
+      id: "",
+      name: `${pane.username}@${pane.host}`,
+      host: pane.host,
+      port: pane.port,
+      username: pane.username,
+      authMethod: pane.authMethod,
+      hasPassword: false,
+      hasPassphrase: false,
+      groupId: null,
+      proxyJumps: [],
+      portForwards: [],
+      reconnectAttempts: settings.defaultReconnectAttempts,
+      reconnectIntervalMs: settings.defaultReconnectIntervalMs,
+      keepaliveIntervalSec: 30,
+      sortOrder: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
   };
 
   const handleFindNext = useCallback(
@@ -639,6 +715,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {!pane.isLocal && !pane.sessionId && (
+            <button
+              type="button"
+              title={t("terminal.saveQuickSession")}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSaveQuickSession();
+              }}
+              className="mr-0.5 inline-flex items-center gap-1 rounded-sm bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent hover:bg-accent hover:text-white"
+            >
+              <BookmarkPlus className="h-3 w-3" />
+              <span className="hidden sm:inline">{t("common.save")}</span>
+            </button>
+          )}
           {zoomDelta !== 0 && (
             <button
               type="button"
@@ -772,13 +862,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       </div>
 
-      {/* Terminal viewport */}
+      {/* Terminal viewport (supports SFTP drag-to-insert-path + configurable right-click menu) */}
       <div
         ref={viewportRef}
-        className="relative min-h-0 flex-1 overflow-hidden"
+        className={`relative min-h-0 flex-1 overflow-hidden ${
+          sftpDragOver ? "ring-2 ring-inset ring-accent" : ""
+        }`}
         onMouseDown={() => {
           setActivePane(tabId, pane.id);
+          setCtxMenu(null);
           requestAnimationFrame(() => termRef.current?.focus());
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("application/x-nebula-sftp-path")) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            setSftpDragOver(true);
+          }
+        }}
+        onDragLeave={() => setSftpDragOver(false)}
+        onDrop={(e) => {
+          const remotePath = e.dataTransfer.getData("application/x-nebula-sftp-path");
+          setSftpDragOver(false);
+          if (remotePath) {
+            e.preventDefault();
+            e.stopPropagation();
+            setActivePane(tabId, pane.id);
+            sendTextToTarget(`${shellQuotePath(remotePath)} `);
+            termRef.current?.focus();
+          }
         }}
         onContextMenu={handleContextMenu}
         style={{
@@ -788,6 +900,99 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }}
       >
         <div ref={containerRef} className="h-full w-full" />
+
+        {/* Terminal Right-Click Context Menu */}
+        {ctxMenu && (
+          <div
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute z-30 min-w-[168px] rounded-md border border-border bg-panel p-1 text-xs shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const sel = termRef.current?.getSelection();
+                if (sel && navigator.clipboard) {
+                  void navigator.clipboard.writeText(sel).catch(() => {});
+                }
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <Copy className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("terminal.ctxCopy")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                void pasteClipboardToTerminal();
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("terminal.ctxPaste")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                termRef.current?.selectAll();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <Search className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("db.selectAll")}</span>
+            </button>
+            <div className="my-1 border-t border-border/70" />
+            <button
+              type="button"
+              onClick={() => {
+                termRef.current?.clear();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <Eraser className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("terminal.ctxClear")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                togglePaneSearch(pane.id);
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <Search className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("terminal.searchTip")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                handleToggleRecording();
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <Circle
+                className={`h-3.5 w-3.5 ${recording ? "fill-error text-error" : "text-text-muted"}`}
+              />
+              <span>{recording ? t("terminal.stopRecTip") : t("terminal.startRecTip")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                void handleExportLog();
+              }}
+              className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+            >
+              <FileDown className="h-3.5 w-3.5 text-text-muted" />
+              <span>{t("terminal.exportLog")}</span>
+            </button>
+          </div>
+        )}
 
         {zoomToastVisible && (
           <div className="pointer-events-none absolute bottom-3 right-4 z-20 rounded-md border border-border bg-panel/95 px-2.5 py-1 font-mono text-[11px] font-medium text-text-primary shadow-lg">

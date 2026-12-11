@@ -2,6 +2,69 @@ import { SQL_KEYWORDS } from "./sqlHighlight";
 
 const KEYWORD_SET = new Set(SQL_KEYWORDS);
 
+/** Keywords that can be directly followed by `(` with no space (types & SQL functions) */
+const TIGHT_PAREN_WORDS = new Set([
+  "VARCHAR",
+  "NVARCHAR",
+  "CHAR",
+  "NCHAR",
+  "VARBINARY",
+  "BINARY",
+  "INT",
+  "INTEGER",
+  "TINYINT",
+  "SMALLINT",
+  "MEDIUMINT",
+  "BIGINT",
+  "DECIMAL",
+  "NUMERIC",
+  "FLOAT",
+  "DOUBLE",
+  "REAL",
+  "BIT",
+  "ENUM",
+  "SET",
+  "DATETIME",
+  "TIMESTAMP",
+  "TIME",
+  "YEAR",
+  "COUNT",
+  "SUM",
+  "AVG",
+  "MIN",
+  "MAX",
+  "COALESCE",
+  "IFNULL",
+  "NULLIF",
+  "IF",
+  "CAST",
+  "CONVERT",
+  "CONCAT",
+  "SUBSTRING",
+  "SUBSTR",
+  "TRIM",
+  "UPPER",
+  "LOWER",
+  "LENGTH",
+  "CHAR_LENGTH",
+  "ROUND",
+  "FLOOR",
+  "CEIL",
+  "ABS",
+  "NOW",
+  "DATE_FORMAT",
+  "JSON_EXTRACT",
+  "JSON_OBJECT",
+  "JSON_ARRAY",
+  "ROW_NUMBER",
+  "RANK",
+  "DENSE_RANK",
+  "GROUP_CONCAT",
+  "STRING_AGG",
+  "ARRAY_AGG",
+  "EXISTS",
+]);
+
 const NEWLINE_BEFORE_MULTI = [
   "LEFT OUTER JOIN",
   "RIGHT OUTER JOIN",
@@ -37,13 +100,69 @@ const NEWLINE_BEFORE_SINGLE = new Set([
 
 const INDENT_NEWLINE_SINGLE = new Set(["AND", "OR", "ON"]);
 
-/** Lightweight SQL formatter preserving string literals, quoted identifiers, and comments */
-export function formatSql(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return input;
+const MULTI_CHAR_OPS = ["<=", ">=", "<>", "!=", ":=", "||", "&&", "::", "->>", "->"];
 
-  // Tokenize while keeping strings, quoted idents, comments intact
-  const rawTokens: { kind: "protected" | "word" | "symbol" | "ws"; text: string }[] = [];
+const EXPLAINABLE_KEYWORDS = new Set([
+  "SELECT",
+  "WITH",
+  "INSERT",
+  "REPLACE",
+  "UPDATE",
+  "DELETE",
+  "TABLE",
+  "VALUES",
+]);
+
+export type SqlToken = {
+  kind: "protected" | "word" | "number" | "operator" | "symbol" | "ws";
+  text: string;
+};
+
+/** Extract the first meaningful SQL keyword (skipping leading whitespace and comments) */
+export function extractFirstSqlKeyword(sql: string): string | null {
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i]!;
+    const next = i + 1 < len ? sql[i + 1]! : "";
+    if (/\s/.test(ch) || ch === "(") {
+      i++;
+      continue;
+    }
+    if ((ch === "-" && next === "-") || ch === "#") {
+      i += ch === "#" ? 1 : 2;
+      while (i < len && sql[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_]/.test(sql[j]!)) j++;
+      return sql.slice(i, j).toUpperCase();
+    }
+    return null;
+  }
+  return null;
+}
+
+export function validateExplainSql(sql: string): {
+  ok: boolean;
+  alreadyExplain?: boolean;
+  firstKeyword: string | null;
+} {
+  const kw = extractFirstSqlKeyword(sql);
+  if (!kw) return { ok: false, firstKeyword: null };
+  if (kw === "EXPLAIN") return { ok: true, alreadyExplain: true, firstKeyword: kw };
+  return { ok: EXPLAINABLE_KEYWORDS.has(kw), firstKeyword: kw };
+}
+
+function tokenizeSql(trimmed: string): SqlToken[] {
+  const rawTokens: SqlToken[] = [];
   let i = 0;
   const len = trimmed.length;
 
@@ -59,6 +178,7 @@ export function formatSql(input: string): string {
       continue;
     }
 
+    // Line comments
     if ((ch === "-" && next === "-") || ch === "#") {
       let j = i + (ch === "#" ? 1 : 2);
       while (j < len && trimmed[j] !== "\n") j++;
@@ -67,6 +187,7 @@ export function formatSql(input: string): string {
       continue;
     }
 
+    // Block comments
     if (ch === "/" && next === "*") {
       let j = i + 2;
       while (j + 1 < len && !(trimmed[j] === "*" && trimmed[j + 1] === "/")) j++;
@@ -76,6 +197,7 @@ export function formatSql(input: string): string {
       continue;
     }
 
+    // Quoted strings & identifiers
     if (ch === "'" || ch === '"' || ch === "`") {
       const q = ch;
       let j = i + 1;
@@ -99,6 +221,33 @@ export function formatSql(input: string): string {
       continue;
     }
 
+    // Numbers (integers, decimals, scientific notation, hex literals)
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      if (ch === "0" && (next === "x" || next === "X")) {
+        j += 1;
+        while (j < len && /[0-9A-Fa-f]/.test(trimmed[j]!)) j++;
+      } else {
+        while (j < len && /[0-9]/.test(trimmed[j]!)) j++;
+        if (j < len && trimmed[j] === "." && j + 1 < len && /[0-9]/.test(trimmed[j + 1]!)) {
+          j++;
+          while (j < len && /[0-9]/.test(trimmed[j]!)) j++;
+        }
+        if (j < len && (trimmed[j] === "e" || trimmed[j] === "E")) {
+          let k = j + 1;
+          if (k < len && (trimmed[k] === "+" || trimmed[k] === "-")) k++;
+          if (k < len && /[0-9]/.test(trimmed[k]!)) {
+            j = k + 1;
+            while (j < len && /[0-9]/.test(trimmed[j]!)) j++;
+          }
+        }
+      }
+      rawTokens.push({ kind: "number", text: trimmed.slice(i, j) });
+      i = j;
+      continue;
+    }
+
+    // Words / identifiers / keywords
     if (/[A-Za-z_]/.test(ch)) {
       let j = i + 1;
       while (j < len && /[A-Za-z0-9_$]/.test(trimmed[j]!)) j++;
@@ -112,40 +261,138 @@ export function formatSql(input: string): string {
       continue;
     }
 
+    // Multi-char operators
+    const matchedOp = MULTI_CHAR_OPS.find((op) => trimmed.startsWith(op, i));
+    if (matchedOp) {
+      rawTokens.push({ kind: "operator", text: matchedOp });
+      i += matchedOp.length;
+      continue;
+    }
+
     rawTokens.push({ kind: "symbol", text: ch });
     i++;
   }
 
-  // Collapse whitespace tokens and rebuild formatted output
-  const tokens = rawTokens.filter((t) => t.kind !== "ws");
+  return rawTokens;
+}
+
+/** Detect whether an opening `(` at `idx` starts a CREATE TABLE (...) definition block */
+function isCreateTableBlockStart(tokens: SqlToken[], idx: number): boolean {
+  // Scan backwards within the current statement for CREATE [TEMPORARY] TABLE before any '(' or ';'
+  let sawTable = false;
+  for (let k = idx - 1; k >= 0; k--) {
+    const t = tokens[k]!;
+    if (t.kind === "symbol" && (t.text === ";" || t.text === "(" || t.text === ")")) {
+      return false;
+    }
+    if (t.kind === "word") {
+      if (t.text === "TABLE") {
+        sawTable = true;
+      } else if (t.text === "CREATE" && sawTable) {
+        return true;
+      } else if (
+        sawTable &&
+        t.text !== "TEMPORARY" &&
+        t.text !== "TEMP" &&
+        t.text !== "OR" &&
+        t.text !== "REPLACE"
+      ) {
+        // Still scanning header tokens like IF NOT EXISTS or schema.table
+      }
+    }
+  }
+  return false;
+}
+
+/** Check if we are in the table-options tail after `CREATE TABLE (...)` (e.g. ENGINE=InnoDB) */
+const TABLE_OPTION_KEYS = new Set([
+  "ENGINE",
+  "AUTO_INCREMENT",
+  "CHARSET",
+  "COLLATE",
+  "ROW_FORMAT",
+  "COMMENT",
+  "KEY_BLOCK_SIZE",
+  "PACK_KEYS",
+  "STATS_PERSISTENT",
+]);
+
+/** Lightweight SQL formatter preserving strings, quoted identifiers, numbers, comments & DDL blocks */
+export function formatSql(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return input;
+
+  const tokens = tokenizeSql(trimmed).filter((t) => t.kind !== "ws");
   let out = "";
-  let parenDepth = 0;
+  const parenStack: ("ddlBlock" | "inline")[] = [];
 
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx]!;
     const prev = idx > 0 ? tokens[idx - 1] : null;
     const next = idx + 1 < tokens.length ? tokens[idx + 1] : null;
+    const parenDepth = parenStack.length;
+    const inDirectDdlBlock = parenDepth === 1 && parenStack[0] === "ddlBlock";
 
     if (tok.kind === "symbol") {
       if (tok.text === "(") {
-        parenDepth++;
-        if (prev && prev.kind === "word" && !KEYWORD_SET.has(prev.text)) {
-          out += "(";
+        if (parenDepth === 0 && isCreateTableBlockStart(tokens, idx)) {
+          parenStack.push("ddlBlock");
+          out = out.trimEnd() + " (\n  ";
         } else {
-          out += out.endsWith("\n") || out.endsWith(" ") || !out ? "(" : " (";
+          parenStack.push("inline");
+          const tightBefore =
+            prev &&
+            prev.kind === "word" &&
+            (!KEYWORD_SET.has(prev.text) || TIGHT_PAREN_WORDS.has(prev.text));
+          if (tightBefore) {
+            out += "(";
+          } else {
+            out += out.endsWith("\n") || out.endsWith(" ") || !out ? "(" : " (";
+          }
         }
       } else if (tok.text === ")") {
-        parenDepth = Math.max(0, parenDepth - 1);
-        out = out.trimEnd() + ")";
+        const popped = parenStack.pop();
+        if (popped === "ddlBlock") {
+          out = out.trimEnd() + "\n)";
+        } else {
+          out = out.trimEnd() + ")";
+        }
       } else if (tok.text === ",") {
-        out = out.trimEnd() + (parenDepth === 0 ? ",\n  " : ", ");
+        if (parenDepth === 0 || inDirectDdlBlock) {
+          out = out.trimEnd() + ",\n  ";
+        } else {
+          out = out.trimEnd() + ", ";
+        }
       } else if (tok.text === ";") {
+        parenStack.length = 0;
         out = out.trimEnd() + ";\n\n";
       } else if (tok.text === ".") {
         out = out.trimEnd() + ".";
+      } else if (
+        tok.text === "=" &&
+        parenDepth === 0 &&
+        prev?.kind === "word" &&
+        TABLE_OPTION_KEYS.has(prev.text.toUpperCase())
+      ) {
+        // Keep MySQL table options compact: ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4
+        out = out.trimEnd() + "=";
       } else {
-        const noSpaceBefore = prev?.kind === "symbol" && (prev.text === "(" || prev.text === ".");
-        out += noSpaceBefore || !out || out.endsWith("\n") ? tok.text : ` ${tok.text}`;
+        const noSpaceBefore =
+          (prev?.kind === "symbol" && (prev.text === "(" || prev.text === ".")) ||
+          !out ||
+          out.endsWith("\n") ||
+          out.endsWith("  ");
+        out += noSpaceBefore ? tok.text : ` ${tok.text}`;
+      }
+      continue;
+    }
+
+    if (tok.kind === "operator") {
+      if (tok.text === "::") {
+        out = out.trimEnd() + "::";
+      } else {
+        const noSpaceBefore = !out || out.endsWith("\n") || out.endsWith("  ") || out.endsWith("(");
+        out += noSpaceBefore ? tok.text : ` ${tok.text}`;
       }
       continue;
     }
@@ -203,7 +450,12 @@ export function formatSql(input: string): string {
       out.endsWith("\n") ||
       out.endsWith("  ") ||
       out.endsWith("(") ||
-      out.endsWith(".");
+      out.endsWith(".") ||
+      out.endsWith("::") ||
+      (prev?.kind === "symbol" &&
+        prev.text === "=" &&
+        out.endsWith("=") &&
+        parenDepth === 0);
     out += gluePrev ? tok.text : ` ${tok.text}`;
 
     if (tok.kind === "protected" && (tok.text.startsWith("--") || tok.text.startsWith("#"))) {

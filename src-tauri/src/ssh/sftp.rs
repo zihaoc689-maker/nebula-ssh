@@ -575,3 +575,137 @@ fn format_permissions(mode: u32, is_dir: bool, is_symlink: bool) -> String {
 fn clean_windows_verbatim(path: &str) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
 }
+
+pub async fn upload_dir_recursive(
+    sftp: &SftpSession,
+    local_dir: &Path,
+    remote_dir: &str,
+) -> AppResult<u64> {
+    let _ = sftp.create_dir(remote_dir).await;
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(local_dir.to_path_buf(), remote_dir.to_string())];
+    let mut count = 0u64;
+
+    while let Some((cur_local, cur_remote)) = stack.pop() {
+        let rd = fs::read_dir(&cur_local)?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let next_remote = format!("{}/{}", cur_remote.trim_end_matches('/'), name);
+            if path.is_dir() {
+                let _ = sftp.create_dir(&next_remote).await;
+                stack.push((path, next_remote));
+            } else if path.is_file() {
+                let mut src = tokio::fs::File::open(&path).await?;
+                let mut dst = sftp
+                    .open_with_flags(
+                        &next_remote,
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    )
+                    .await
+                    .map_err(|e| AppError::Sftp(format!("Failed to open {}: {}", next_remote, e)))?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = src.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])
+                        .await
+                        .map_err(|e| AppError::Sftp(format!("Write error {}: {}", next_remote, e)))?;
+                }
+                let _ = dst.shutdown().await;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+pub async fn download_dir_recursive(
+    sftp: &SftpSession,
+    remote_dir: &str,
+    local_dir: &Path,
+) -> AppResult<u64> {
+    fs::create_dir_all(local_dir)?;
+    let mut stack: Vec<(String, std::path::PathBuf)> = vec![(remote_dir.to_string(), local_dir.to_path_buf())];
+    let mut count = 0u64;
+
+    while let Some((cur_remote, cur_local)) = stack.pop() {
+        let dir = sftp
+            .read_dir(&cur_remote)
+            .await
+            .map_err(|e| AppError::Sftp(format!("Failed to list {}: {}", cur_remote, e)))?;
+        for entry in dir {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let next_remote = format!("{}/{}", cur_remote.trim_end_matches('/'), name);
+            let next_local = cur_local.join(&name);
+            let is_dir = entry.file_type().is_dir();
+            if is_dir {
+                fs::create_dir_all(&next_local)?;
+                stack.push((next_remote, next_local));
+            } else {
+                let mut src = sftp
+                    .open_with_flags(&next_remote, OpenFlags::READ)
+                    .await
+                    .map_err(|e| AppError::Sftp(format!("Failed to open {}: {}", next_remote, e)))?;
+                let mut dst = tokio::fs::File::create(&next_local).await?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = src
+                        .read(&mut buf)
+                        .await
+                        .map_err(|e| AppError::Sftp(format!("Read error {}: {}", next_remote, e)))?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n]).await?;
+                }
+                let _ = dst.flush().await;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+pub async fn delete_remote_recursive(sftp: &SftpSession, remote_path: &str, is_dir: bool) -> AppResult<()> {
+    if !is_dir {
+        sftp.remove_file(remote_path)
+            .await
+            .map_err(|e| AppError::Sftp(format!("Delete failed {}: {}", remote_path, e)))?;
+        return Ok(());
+    }
+    // Post-order traversal to remove files before parent dirs
+    let mut walk: Vec<String> = vec![remote_path.to_string()];
+    let mut dirs_to_remove: Vec<String> = Vec::new();
+    while let Some(cur) = walk.pop() {
+        dirs_to_remove.push(cur.clone());
+        if let Ok(entries) = sftp.read_dir(&cur).await {
+            for entry in entries {
+                let name = entry.file_name();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = format!("{}/{}", cur.trim_end_matches('/'), name);
+                if entry.file_type().is_dir() {
+                    walk.push(child);
+                } else {
+                    sftp.remove_file(&child)
+                        .await
+                        .map_err(|e| AppError::Sftp(format!("Delete failed {}: {}", child, e)))?;
+                }
+            }
+        }
+    }
+    for d in dirs_to_remove.into_iter().rev() {
+        sftp.remove_dir(&d)
+            .await
+            .map_err(|e| AppError::Sftp(format!("Remove dir failed {}: {}", d, e)))?;
+    }
+    Ok(())
+}

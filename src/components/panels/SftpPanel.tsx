@@ -14,6 +14,7 @@ import {
   Pencil,
   Play,
   RefreshCw,
+  Search,
   Shield,
   Star,
   Trash2,
@@ -109,6 +110,10 @@ export const SftpPanel: React.FC = () => {
   const [renameValue, setRenameValue] = useState("");
   const [creatingDir, setCreatingDir] = useState(false);
   const [newDirName, setNewDirName] = useState("");
+  const [remoteFilter, setRemoteFilter] = useState("");
+  const [selectedRemotePaths, setSelectedRemotePaths] = useState<string[]>([]);
+  const [selectedLocalPaths, setSelectedLocalPaths] = useState<string[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const isSshPane = Boolean(activePane && !activePane.isLocal);
   const connId = isSshPane ? activePane!.connectionId : null;
@@ -227,26 +232,123 @@ export const SftpPanel: React.FC = () => {
   }, [connId, isConnected, sftpFollowTerminal, activeCwd, loadRemote]);
 
   const handleUpload = async (entry: SftpEntry) => {
-    if (!connId || !isConnected || entry.isDir) return;
+    if (!connId || !isConnected) return;
     const dest = joinRemotePath(remotePath || "/", entry.name);
     try {
-      await api.sftpUpload(connId, entry.path, dest);
-      pushToast("info", t("sftp.uploadStarted", { name: entry.name }));
-      setTimeout(() => void loadRemote(remotePath), 800);
+      if (entry.isDir) {
+        const count = await api.sftpUploadDir(connId, entry.path, dest);
+        pushToast("success", t("sftp.dirUploadDone", { name: entry.name, count }));
+        void loadRemote(remotePath);
+      } else {
+        await api.sftpUpload(connId, entry.path, dest);
+        pushToast("info", t("sftp.uploadStarted", { name: entry.name }));
+        setTimeout(() => void loadRemote(remotePath), 800);
+      }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
   const handleDownload = async (entry: SftpEntry) => {
-    if (!connId || !isConnected || entry.isDir) return;
+    if (!connId || !isConnected) return;
     const dest = joinLocalPath(localPath, entry.name);
     try {
-      await api.sftpDownload(connId, entry.path, dest);
-      pushToast("info", t("sftp.downloadStarted", { name: entry.name }));
-      setTimeout(() => void loadLocal(localPath), 800);
+      if (entry.isDir) {
+        const count = await api.sftpDownloadDir(connId, entry.path, dest);
+        pushToast("success", t("sftp.dirDownloadDone", { name: entry.name, count }));
+        void loadLocal(localPath);
+      } else {
+        await api.sftpDownload(connId, entry.path, dest);
+        pushToast("info", t("sftp.downloadStarted", { name: entry.name }));
+        setTimeout(() => void loadLocal(localPath), 800);
+      }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
+    }
+  };
+
+  const toggleRemoteSelect = (path: string) => {
+    setSelectedRemotePaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    );
+  };
+
+  const toggleLocalSelect = (path: string) => {
+    setSelectedLocalPaths((prev) =>
+      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
+    );
+  };
+
+  const handleBatchDownload = async () => {
+    if (!connId || !isConnected || selectedRemotePaths.length === 0) return;
+    const targets = remoteEntries.filter((e) => selectedRemotePaths.includes(e.path));
+    setBatchBusy(true);
+    try {
+      for (const entry of targets) {
+        const dest = joinLocalPath(localPath, entry.name);
+        if (entry.isDir) {
+          await api.sftpDownloadDir(connId, entry.path, dest);
+        } else {
+          await api.sftpDownload(connId, entry.path, dest);
+        }
+      }
+      pushToast("success", t("sftp.batchDownloadDone", { count: targets.length }));
+      setSelectedRemotePaths([]);
+      setTimeout(() => void loadLocal(localPath), 600);
+    } catch (err) {
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDeleteRemote = () => {
+    if (!connId || selectedRemotePaths.length === 0) return;
+    const targets = remoteEntries.filter((e) => selectedRemotePaths.includes(e.path));
+    openConfirmDialog({
+      title: t("sftp.batchDeleteTitle"),
+      message: t("sftp.batchDeleteConfirm", { count: targets.length }),
+      detail: targets.map((x) => x.name).slice(0, 6).join(", "),
+      confirmLabel: t("common.delete"),
+      tone: "danger",
+      onConfirm: async () => {
+        setBatchBusy(true);
+        try {
+          for (const entry of targets) {
+            await api.sftpDeleteRemoteRecursive(connId, entry.path, entry.isDir);
+          }
+          setSelectedRemotePaths([]);
+          await loadRemote(remotePath);
+          pushToast("success", t("sftp.batchDeleteDone", { count: targets.length }));
+        } catch (err) {
+          pushToast("error", t("sftp.opFailed", { err: String(err) }));
+        } finally {
+          setBatchBusy(false);
+        }
+      },
+    });
+  };
+
+  const handleBatchUpload = async () => {
+    if (!connId || !isConnected || selectedLocalPaths.length === 0) return;
+    const targets = localEntries.filter((e) => selectedLocalPaths.includes(e.path));
+    setBatchBusy(true);
+    try {
+      for (const entry of targets) {
+        const dest = joinRemotePath(remotePath || "/", entry.name);
+        if (entry.isDir) {
+          await api.sftpUploadDir(connId, entry.path, dest);
+        } else {
+          await api.sftpUpload(connId, entry.path, dest);
+        }
+      }
+      pushToast("success", t("sftp.batchUploadDone", { count: targets.length }));
+      setSelectedLocalPaths([]);
+      setTimeout(() => void loadRemote(remotePath), 600);
+    } catch (err) {
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -275,7 +377,7 @@ export const SftpPanel: React.FC = () => {
       tone: "danger",
       onConfirm: async () => {
         try {
-          await api.sftpDeleteRemote(connId, entry.path, entry.isDir);
+          await api.sftpDeleteRemoteRecursive(connId, entry.path, entry.isDir);
           await loadRemote(remotePath);
           pushToast("success", t("sftp.deleted", { name: entry.name }));
         } catch (err) {
@@ -563,22 +665,104 @@ export const SftpPanel: React.FC = () => {
           </div>
         )}
 
+        {/* Remote quick filter + batch selection bar */}
+        {isConnected && (
+          <div className="flex shrink-0 items-center gap-1 border-b border-border/60 bg-sidebar/60 px-2 py-1">
+            <Search className="h-3 w-3 shrink-0 text-text-muted" />
+            <input
+              type="text"
+              value={remoteFilter}
+              onChange={(e) => setRemoteFilter(e.target.value)}
+              placeholder={t("sftp.filterPlaceholder")}
+              className="min-w-0 flex-1 bg-transparent text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none"
+            />
+            {remoteFilter && (
+              <button
+                type="button"
+                onClick={() => setRemoteFilter("")}
+                className="text-text-muted hover:text-text-primary"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {selectedRemotePaths.length > 0 && isConnected && (
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[10.5px]">
+            <span className="font-medium text-accent">
+              {t("sftp.selectedCount", { count: selectedRemotePaths.length })}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => void handleBatchDownload()}
+                className="inline-flex items-center gap-0.5 rounded-sm bg-panel px-1.5 py-0.5 text-success hover:bg-hover disabled:opacity-40"
+              >
+                <Download className="h-2.5 w-2.5" />
+                <span>{t("sftp.batchDownload")}</span>
+              </button>
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => handleBatchDeleteRemote()}
+                className="inline-flex items-center gap-0.5 rounded-sm bg-panel px-1.5 py-0.5 text-error hover:bg-hover disabled:opacity-40"
+              >
+                <Trash2 className="h-2.5 w-2.5" />
+                <span>{t("common.delete")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedRemotePaths([])}
+                className="rounded-sm p-0.5 text-text-muted hover:text-text-primary"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="min-h-0 flex-1 overflow-y-auto">
           {!isConnected ? (
             <div className="p-4 text-center text-text-muted">{t("sftp.noConnection")}</div>
           ) : (
-            remoteEntries.map((entry) => (
+            remoteEntries
+              .filter((e) =>
+                remoteFilter.trim()
+                  ? e.name.toLowerCase().includes(remoteFilter.trim().toLowerCase())
+                  : true
+              )
+              .map((entry) => {
+                const isSelected = selectedRemotePaths.includes(entry.path);
+                return (
               <div
                 key={entry.path}
+                draggable
+                title={t("sftp.dragToTerminalTip")}
+                onDragStart={(e) => {
+                  e.dataTransfer.setData("application/x-nebula-sftp-path", entry.path);
+                  e.dataTransfer.effectAllowed = "copy";
+                }}
                 onDoubleClick={() => {
                   if (entry.isDir) {
+                    setSelectedRemotePaths([]);
                     void loadRemote(entry.path);
                   } else {
                     void handleEditRemote(entry);
                   }
                 }}
-                className="group flex h-7 cursor-pointer items-center gap-1.5 px-2 hover:bg-hover"
+                className={`group flex h-7 cursor-pointer items-center gap-1.5 px-2 hover:bg-hover ${
+                  isSelected ? "bg-accent/10" : ""
+                }`}
               >
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleRemoteSelect(entry.path)}
+                  className="h-3 w-3 shrink-0 accent-accent opacity-60 group-hover:opacity-100"
+                />
                 {entry.isDir ? (
                   <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
                 ) : (
@@ -604,25 +788,23 @@ export const SftpPanel: React.FC = () => {
                 </span>
                 <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
                   {!entry.isDir && (
-                    <>
-                      <button
-                        type="button"
-                        title={t("sftp.editText")}
-                        onClick={() => void handleEditRemote(entry)}
-                        className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-accent"
-                      >
-                        <FileEdit className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title={t("sftp.downloadToLocal")}
-                        onClick={() => void handleDownload(entry)}
-                        className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-success"
-                      >
-                        <Download className="h-3 w-3" />
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      title={t("sftp.editText")}
+                      onClick={() => void handleEditRemote(entry)}
+                      className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-accent"
+                    >
+                      <FileEdit className="h-3 w-3" />
+                    </button>
                   )}
+                  <button
+                    type="button"
+                    title={t("sftp.downloadToLocal")}
+                    onClick={() => void handleDownload(entry)}
+                    className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-success"
+                  >
+                    <Download className="h-3 w-3" />
+                  </button>
                   <button
                     type="button"
                     title={t("sftp.chmod")}
@@ -660,7 +842,8 @@ export const SftpPanel: React.FC = () => {
                   </button>
                 </div>
               </div>
-            ))
+                );
+              })
           )}
         </div>
       </div>
@@ -713,13 +896,54 @@ export const SftpPanel: React.FC = () => {
             <CornerDownLeft className="h-3 w-3" />
           </button>
         </form>
+        {selectedLocalPaths.length > 0 && isConnected && (
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[10.5px]">
+            <span className="font-medium text-accent">
+              {t("sftp.selectedCount", { count: selectedLocalPaths.length })}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => void handleBatchUpload()}
+                className="inline-flex items-center gap-0.5 rounded-sm bg-panel px-1.5 py-0.5 text-accent hover:bg-hover disabled:opacity-40"
+              >
+                <Upload className="h-2.5 w-2.5" />
+                <span>{t("sftp.batchUpload")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedLocalPaths([])}
+                className="rounded-sm p-0.5 text-text-muted hover:text-text-primary"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {localEntries.map((entry) => (
+          {localEntries.map((entry) => {
+            const isSelected = selectedLocalPaths.includes(entry.path);
+            return (
             <div
               key={entry.path}
-              onDoubleClick={() => entry.isDir && void loadLocal(entry.path)}
-              className="group flex h-7 cursor-pointer items-center gap-1.5 px-2 hover:bg-hover"
+              onDoubleClick={() => {
+                if (entry.isDir) {
+                  setSelectedLocalPaths([]);
+                  void loadLocal(entry.path);
+                }
+              }}
+              className={`group flex h-7 cursor-pointer items-center gap-1.5 px-2 hover:bg-hover ${
+                isSelected ? "bg-accent/10" : ""
+              }`}
             >
+              <input
+                type="checkbox"
+                checked={isSelected}
+                onClick={(e) => e.stopPropagation()}
+                onChange={() => toggleLocalSelect(entry.path)}
+                className="h-3 w-3 shrink-0 accent-accent opacity-60 group-hover:opacity-100"
+              />
               {entry.isDir ? (
                 <Folder className="h-3.5 w-3.5 shrink-0 text-warning" />
               ) : (
@@ -730,7 +954,7 @@ export const SftpPanel: React.FC = () => {
                 {entry.isDir ? "DIR" : formatBytes(entry.size)}
               </span>
               <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-                {!entry.isDir && isConnected && (
+                {isConnected && (
                   <button
                     type="button"
                     title={t("sftp.uploadToRemote")}
@@ -750,7 +974,8 @@ export const SftpPanel: React.FC = () => {
                 </button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
