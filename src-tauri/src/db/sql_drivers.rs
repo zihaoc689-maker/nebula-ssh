@@ -125,12 +125,38 @@ pub async fn mysql_list_namespaces(pool: &MySqlPool) -> AppResult<Vec<DbNamespac
     Ok(out)
 }
 
+fn mysql_text_col(r: &sqlx::mysql::MySqlRow, idx: usize) -> String {
+    if let Ok(s) = r.try_get::<String, _>(idx) {
+        return s;
+    }
+    if let Ok(Some(s)) = r.try_get::<Option<String>, _>(idx) {
+        return s;
+    }
+    if let Ok(b) = r.try_get::<Vec<u8>, _>(idx) {
+        return String::from_utf8_lossy(&b).to_string();
+    }
+    if let Ok(Some(b)) = r.try_get::<Option<Vec<u8>>, _>(idx) {
+        return String::from_utf8_lossy(&b).to_string();
+    }
+    String::new()
+}
+
+fn mysql_opt_text_col(r: &sqlx::mysql::MySqlRow, idx: usize) -> Option<String> {
+    if let Ok(opt) = r.try_get::<Option<String>, _>(idx) {
+        return opt;
+    }
+    if let Ok(opt) = r.try_get::<Option<Vec<u8>>, _>(idx) {
+        return opt.map(|b| String::from_utf8_lossy(&b).to_string());
+    }
+    None
+}
+
 pub async fn mysql_list_objects(
     pool: &MySqlPool,
     namespace: &str,
 ) -> AppResult<Vec<DbObjectItem>> {
     let rows = sqlx::query(
-        "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH \
+        "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR), TABLE_ROWS, DATA_LENGTH \
          FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
     )
     .bind(namespace)
@@ -140,8 +166,8 @@ pub async fn mysql_list_objects(
 
     let mut items = Vec::with_capacity(rows.len());
     for r in rows {
-        let name: String = r.try_get::<String, _>(0).unwrap_or_default();
-        let ttype: String = r.try_get::<String, _>(1).unwrap_or_default();
+        let name = mysql_text_col(&r, 0);
+        let ttype = mysql_text_col(&r, 1);
         let row_count: Option<u64> = r
             .try_get::<Option<u64>, _>(2)
             .ok()
@@ -175,7 +201,9 @@ pub async fn mysql_describe_object(
     object: &str,
 ) -> AppResult<Vec<DbColumnInfo>> {
     let rows = sqlx::query(
-        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
+        "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
+                CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_KEY AS CHAR), \
+                CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR) \
          FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
          ORDER BY ORDINAL_POSITION",
@@ -188,12 +216,12 @@ pub async fn mysql_describe_object(
 
     let mut cols = Vec::with_capacity(rows.len());
     for r in rows {
-        let name: String = r.try_get(0).unwrap_or_default();
-        let data_type: String = r.try_get(1).unwrap_or_default();
-        let nullable_str: String = r.try_get(2).unwrap_or_default();
-        let key_str: String = r.try_get(3).unwrap_or_default();
-        let default_value: Option<String> = r.try_get(4).ok().flatten();
-        let extra_str: String = r.try_get(5).unwrap_or_default();
+        let name = mysql_text_col(&r, 0);
+        let data_type = mysql_text_col(&r, 1);
+        let nullable_str = mysql_text_col(&r, 2);
+        let key_str = mysql_text_col(&r, 3);
+        let default_value = mysql_opt_text_col(&r, 4);
+        let extra_str = mysql_text_col(&r, 5);
         cols.push(DbColumnInfo {
             name,
             data_type,

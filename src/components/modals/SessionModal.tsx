@@ -13,10 +13,12 @@ import {
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { ENV_OPTIONS } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type {
   AuthMethod,
+  EnvTag,
   HopSecretInput,
   PortForwardKind,
   PortForwardRule,
@@ -128,6 +130,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
     String(editing?.reconnectIntervalMs ?? defaultReconnectIntervalMs)
   );
   const [keepaliveSec, setKeepaliveSec] = useState(String(editing?.keepaliveIntervalSec ?? 30));
+  const [environment, setEnvironment] = useState<EnvTag | "">(editing?.environment ?? "");
   const [notes, setNotes] = useState(editing?.notes ?? "");
 
   const [hops, setHops] = useState<HopDraft[]>(
@@ -228,6 +231,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
       reconnectAttempts: Math.max(0, Number(reconnectAttempts) || 0),
       reconnectIntervalMs: Math.max(500, Number(reconnectIntervalMs) || 2000),
       keepaliveIntervalSec: Math.max(0, Number(keepaliveSec) || 30),
+      environment: environment || null,
       notes: notes.trim() || null,
       createdAt: editing?.createdAt ?? "",
       updatedAt: "",
@@ -330,7 +334,7 @@ const SessionModalInner: React.FC<InnerProps> = ({
         <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
           {tab === "basic" && (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-3">
                 <label className="space-y-1">
                   <span className="text-text-secondary">{t("sessionModal.name")}</span>
                   <input
@@ -352,6 +356,21 @@ const SessionModalInner: React.FC<InnerProps> = ({
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("env.label")}</span>
+                  <select
+                    value={environment}
+                    onChange={(e) => setEnvironment(e.target.value as EnvTag | "")}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                  >
+                    <option value="">{t("common.none")}</option>
+                    {ENV_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.shortLabel} — {t(`env.${opt.id}`)}
                       </option>
                     ))}
                   </select>

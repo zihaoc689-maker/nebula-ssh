@@ -11,30 +11,37 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { DB_ENGINES, getDbEngineMeta, parseDbConnectionUri } from "../../lib/dbEngines";
+import { ENV_OPTIONS } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
-import type { DbConnection, DbEngine, DbSecretInput } from "../../types";
+import type { DbConnection, DbEngine, DbSecretInput, EnvTag } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const DatabaseModal: React.FC = () => {
   const { t } = useI18n();
   const open = useAppStore((s) => s.dbModalOpen);
   const editing = useAppStore((s) => s.editingDbConnection);
+  const defaultGroupId = useAppStore((s) => s.defaultGroupIdForNewDb);
   const saveDbConnection = useAppStore((s) => s.saveDbConnection);
   const closeDbModal = useAppStore((s) => s.closeDbModal);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const lastEditingRef = useRef<DbConnection | null>(editing);
+  const snapshotRef = useRef<{ editing: DbConnection | null; groupId: string | null }>({
+    editing,
+    groupId: defaultGroupId,
+  });
   if (open) {
-    lastEditingRef.current = editing;
+    snapshotRef.current = { editing, groupId: defaultGroupId };
   }
-  const activeEditing = open ? editing : lastEditingRef.current;
+  const activeEditing = open ? editing : snapshotRef.current.editing;
+  const activeGroupId = open ? defaultGroupId : snapshotRef.current.groupId;
 
   return (
     <AnimatedModal open={open} onBackdropClick={closeDbModal}>
       <DatabaseModalInner
-        key={activeEditing?.id ?? "new-db"}
+        key={activeEditing?.id ?? `new-db-${activeGroupId ?? "root"}`}
         editing={activeEditing}
+        defaultGroupId={activeGroupId}
         onSave={async (conn, secrets) => {
           await saveDbConnection(conn, secrets);
           pushToast("success", t("db.saved"));
@@ -48,17 +55,25 @@ export const DatabaseModal: React.FC = () => {
 
 const DatabaseModalInner: React.FC<{
   editing: DbConnection | null;
+  defaultGroupId: string | null;
   onSave: (conn: DbConnection, secrets: DbSecretInput) => Promise<void>;
   onClose: () => void;
-}> = ({ editing, onSave, onClose }) => {
+}> = ({ editing, defaultGroupId, onSave, onClose }) => {
   const { t } = useI18n();
   const pushToast = useAppStore((s) => s.pushToast);
+  const sessions = useAppStore((s) => s.sessions);
+  const dbGroups = useAppStore((s) => s.dbGroups);
 
   const initialEngine: DbEngine = editing?.engine ?? "mysql";
   const initialMeta = getDbEngineMeta(initialEngine);
 
   const [engine, setEngine] = useState<DbEngine>(initialEngine);
   const [name, setName] = useState(editing?.name ?? "");
+  const [groupId, setGroupId] = useState<string>(editing?.groupId ?? defaultGroupId ?? "");
+  const [environment, setEnvironment] = useState<EnvTag | "">(editing?.environment ?? "");
+  const [sshTunnelSessionId, setSshTunnelSessionId] = useState<string>(
+    editing?.sshTunnelSessionId ?? ""
+  );
   const [host, setHost] = useState(editing?.host ?? "127.0.0.1");
   const [port, setPort] = useState(String(editing?.port ?? initialMeta.defaultPort));
   const [username, setUsername] = useState(editing?.username ?? initialMeta.defaultUser);
@@ -133,6 +148,9 @@ const DatabaseModalInner: React.FC<{
       useTls,
       redisDb: Math.max(0, Number(redisDb) || 0),
       authSource: engine === "mongodb" ? authSource.trim() || null : null,
+      groupId: groupId || null,
+      sshTunnelSessionId: engine === "sqlite" ? null : sshTunnelSessionId || null,
+      environment: environment || null,
       notes: notes.trim() || null,
       sortOrder: editing?.sortOrder ?? 0,
       createdAt: editing?.createdAt ?? "",
@@ -458,8 +476,62 @@ const DatabaseModalInner: React.FC<{
                 <span className="text-text-primary">{t("db.useTls")}</span>
               </label>
             )}
+
+            {/* SSH Tunnel Selector */}
+            <div className="space-y-1.5 rounded-md border border-border bg-app p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-text-primary">{t("db.sshTunnelTitle")}</span>
+                <span className="text-[10.5px] text-text-muted">{t("db.sshTunnelHint")}</span>
+              </div>
+              <select
+                value={sshTunnelSessionId}
+                onChange={(e) => setSshTunnelSessionId(e.target.value)}
+                className="w-full rounded-sm border border-border bg-panel px-2.5 py-1.5 text-text-primary"
+              >
+                <option value="">{t("db.sshTunnelNone")}</option>
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.username}@{s.host}:{s.port})
+                  </option>
+                ))}
+              </select>
+            </div>
           </>
         )}
+
+        {/* Group & Environment Tag */}
+        <div className="grid grid-cols-2 gap-3">
+          <label className="space-y-1">
+            <span className="text-text-secondary">{t("sessionModal.group")}</span>
+            <select
+              value={groupId}
+              onChange={(e) => setGroupId(e.target.value)}
+              className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+            >
+              <option value="">{t("sessionModal.groupRoot")}</option>
+              {dbGroups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="text-text-secondary">{t("env.label")}</span>
+            <select
+              value={environment}
+              onChange={(e) => setEnvironment(e.target.value as EnvTag | "")}
+              className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+            >
+              <option value="">{t("common.none")}</option>
+              {ENV_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.shortLabel} — {t(`env.${opt.id}`)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
 
         <label className="block space-y-1">
           <span className="text-text-secondary">{t("db.notes")}</span>

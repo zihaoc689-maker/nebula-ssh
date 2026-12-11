@@ -7,6 +7,8 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import {
   ArrowLeftRight,
   ArrowUpRight,
+  Circle,
+  FileDown,
   GripVertical,
   History,
   Loader2,
@@ -19,8 +21,15 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { subscribeTerminalOutput } from "../../lib/terminalBuffer";
+import {
+  getTerminalLogContent,
+  isTerminalRecording,
+  startTerminalRecording,
+  stopTerminalRecording,
+} from "../../lib/terminalLogger";
 import { getTerminalScheme, resolvePaneTerminalScheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel } from "../../types";
@@ -63,6 +72,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const zoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [zoomDelta, setZoomDelta] = useState(0);
   const [zoomToastVisible, setZoomToastVisible] = useState(false);
+  const [recording, setRecording] = useState(() => isTerminalRecording(pane.connectionId));
 
   const settings = useAppStore((s) => s.settings);
   const setActivePane = useAppStore((s) => s.setActivePane);
@@ -196,7 +206,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       for (const target of targets) {
         if (target.state === "connected") {
-          void api.sendTerminalInput(target.connectionId, data).catch(() => {});
+          if (target.isLocal) {
+            void api.sendLocalInput(target.connectionId, data).catch(() => {});
+          } else {
+            void api.sendTerminalInput(target.connectionId, data).catch(() => {});
+          }
         }
       }
     });
@@ -212,7 +226,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     // Forward PTY SIGWINCH on resize
     const onResizeDisp = term.onResize(({ cols, rows }) => {
-      void api.resizeTerminal(pane.connectionId, cols, rows).catch(() => {});
+      if (pane.isLocal) {
+        void api.resizeLocalTerminal(pane.connectionId, cols, rows).catch(() => {});
+      } else {
+        void api.resizeTerminal(pane.connectionId, cols, rows).catch(() => {});
+      }
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -399,7 +417,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             : [livePane];
         for (const target of targets) {
           if (target.state === "connected") {
-            void api.sendTerminalInput(target.connectionId, text).catch(() => {});
+            if (target.isLocal) {
+              void api.sendLocalInput(target.connectionId, text).catch(() => {});
+            } else {
+              void api.sendTerminalInput(target.connectionId, text).catch(() => {});
+            }
           }
         }
       }
@@ -455,6 +477,65 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const scheme = resolvePaneTerminalScheme(settings.terminalScheme, pane.themeOverride);
   const isTerminalLight = scheme.mode === "light";
   const counterpartTerminal = getTerminalScheme(scheme.counterpartId);
+  const envMeta = getEnvMeta(pane.environment);
+
+  const exportLogText = async (content: string) => {
+    const safeTitle = pane.title.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const defaultName = `${safeTitle}-${stamp}.log`;
+    try {
+      const picked = await api.pickSavePath(t("terminal.exportLog"), defaultName);
+      if (!picked) return;
+      const savedPath = await api.saveTextFile(picked, content);
+      pushToast("success", t("terminal.logSaved"), {
+        detail: savedPath,
+        actionLabel: t("common.openFolder"),
+        durationMs: 7000,
+        onClick: () => {
+          void api.revealInFolder(savedPath);
+        },
+      });
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleToggleRecording = () => {
+    if (recording) {
+      const content = stopTerminalRecording(pane.connectionId);
+      setRecording(false);
+      pushToast("info", t("terminal.recStopped"), {
+        actionLabel: t("terminal.exportLog"),
+        durationMs: 7000,
+        onClick: () => {
+          void exportLogText(content);
+        },
+      });
+    } else {
+      startTerminalRecording(pane.connectionId);
+      setRecording(true);
+      pushToast("info", t("terminal.recStarted"));
+    }
+  };
+
+  const handleExportLog = () => {
+    const recorded = getTerminalLogContent(pane.connectionId);
+    if (recorded.trim().length > 0) {
+      void exportLogText(recorded);
+      return;
+    }
+    const term = termRef.current;
+    if (!term) return;
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const line = buf.getLine(i)?.translateToString(true);
+      if (line !== undefined) lines.push(line);
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    const header = `# Nebula SSH Buffer Snapshot (${pane.title}) - ${new Date().toLocaleString()}\n`;
+    void exportLogText(header + lines.join("\n") + "\n");
+  };
 
   return (
     <div
@@ -463,6 +544,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         isBroadcastParticipant ? "pane-broadcast-active" : ""
       } ${isDraggingSelf ? "opacity-55" : ""}`}
     >
+      {/* Environment Top Strip (PROD / STAGING) */}
+      {envMeta && (envMeta.id === "prod" || envMeta.id === "staging") && (
+        <div
+          className="h-[2.5px] w-full shrink-0"
+          style={{ backgroundColor: envMeta.color }}
+        />
+      )}
+
       {/* Split pane header bar (subtle highlight on focused pane; draggable in split mode) */}
       <div
         onPointerDown={(e) => {
@@ -479,10 +568,28 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         <div className="flex min-w-0 items-center gap-1.5">
           {canClosePane && <GripVertical className="h-3 w-3 shrink-0 text-text-muted/70" />}
           <ConnectionDot state={pane.state} hasError={!!pane.statusMessage && pane.state === "disconnected"} />
+          {pane.isLocal && (
+            <span
+              className="shrink-0 rounded-sm px-1 py-0.2 text-[9px] font-bold text-success"
+              style={{ backgroundColor: "color-mix(in srgb, var(--success) 16%, transparent)" }}
+            >
+              LOCAL
+            </span>
+          )}
+          {envMeta && (
+            <span
+              className="shrink-0 rounded-sm px-1 py-0.2 text-[9px] font-bold text-white"
+              style={{ backgroundColor: envMeta.color }}
+            >
+              {envMeta.shortLabel}
+            </span>
+          )}
           <span className="truncate font-medium">{pane.title}</span>
-          <span className="truncate text-[11px] text-text-muted">
-            {pane.username}@{pane.host}:{pane.port}
-          </span>
+          {!pane.isLocal && (
+            <span className="truncate text-[11px] text-text-muted">
+              {pane.username}@{pane.host}:{pane.port}
+            </span>
+          )}
           {isBroadcastParticipant && (
             <span className="inline-flex items-center gap-1 rounded-sm bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
               <Radio className="h-2.5 w-2.5" />
@@ -520,6 +627,33 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
             {isTerminalLight ? <Moon className="h-3 w-3" /> : <Sun className="h-3 w-3" />}
+          </button>
+          <button
+            type="button"
+            title={recording ? t("terminal.stopRecTip") : t("terminal.startRecTip")}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleToggleRecording();
+            }}
+            className={`inline-flex items-center gap-1 rounded-sm px-1 py-0.5 text-[10px] ${
+              recording
+                ? "text-error hover:bg-hover"
+                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+            }`}
+          >
+            <Circle className={`h-2.5 w-2.5 ${recording ? "animate-pulse fill-error" : ""}`} />
+            {recording && <span className="font-mono font-bold">REC</span>}
+          </button>
+          <button
+            type="button"
+            title={t("terminal.exportLog")}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleExportLog();
+            }}
+            className="rounded-sm p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
+          >
+            <FileDown className="h-3 w-3" />
           </button>
           <button
             type="button"

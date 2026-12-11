@@ -1,6 +1,6 @@
 [package]
 name = "nebula-ssh"
-version = "0.2.0"
+version = "0.3.0"
 description = "Modern desktop SSH client built with Rust, Tauri 2, and React"
 authors = ["Nebula SSH"]
 edition = "2021"
@@ -33,6 +33,7 @@ futures-util = "0.3"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "postgres", "chrono", "json", "uuid"] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 mongodb = { version = "3.1", default-features = false, features = ["rustls-tls", "compat-3-0-0"] }
+portable-pty = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

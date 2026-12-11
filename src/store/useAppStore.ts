@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { normalizeLanguage, setActiveLanguage, translate } from "../lib/i18n";
 import { syncAppIconToTheme } from "../lib/logoSvg";
+import { detectDangerousSshCommand } from "../lib/safety";
 import { api, isTauriRuntime } from "../lib/tauri";
 import { clearTerminalBuffer } from "../lib/terminalBuffer";
 import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
@@ -13,15 +14,18 @@ import type {
   ConnectionStateEvent,
   DatabaseTabModel,
   DbConnection,
+  DbGroup,
   DbQueryHistoryItem,
   DbRightPanelTab,
   DbSecretInput,
   DbWorkspaceContext,
   HistoryEntry,
   HostKeyPromptEvent,
+  LocalShellInfo,
   PendingDbQuery,
   PortForwardState,
   RemoteEditorState,
+  RightBottomPanelTab,
   RightPanelTab,
   Session,
   SessionGroup,
@@ -110,7 +114,9 @@ interface AppStoreState {
   // Persistent data
   groups: SessionGroup[];
   sessions: Session[];
+  dbGroups: DbGroup[];
   dbConnections: DbConnection[];
+  localShells: LocalShellInfo[];
   snippets: Snippet[];
   history: HistoryEntry[];
   settings: AppSettings;
@@ -132,6 +138,8 @@ interface AppStoreState {
   rightPanelOpen: boolean;
   rightPanelWidth: number;
   rightPanelTab: RightPanelTab;
+  rightBottomOpen: boolean;
+  rightBottomTab: RightBottomPanelTab;
   dbRightPanelTab: DbRightPanelTab;
   bottomPanelOpen: boolean;
   bottomPanelHeight: number;
@@ -150,6 +158,7 @@ interface AppStoreState {
   defaultGroupIdForNewSession: string | null;
   dbModalOpen: boolean;
   editingDbConnection: DbConnection | null;
+  defaultGroupIdForNewDb: string | null;
   snippetModalOpen: boolean;
   editingSnippet: Snippet | null;
   snippetParamModal: Snippet | null;
@@ -186,14 +195,21 @@ interface AppStoreState {
   reorderTree: (groups: SessionGroup[], sessions: Session[]) => Promise<void>;
   setSessionsAndGroups: (groups: SessionGroup[], sessions: Session[]) => void;
 
-  // Database Connections CRUD & Tabs
+  // Database Connections & Groups CRUD & Tabs
   saveDbConnection: (conn: DbConnection, secrets?: DbSecretInput) => Promise<DbConnection>;
   deleteDbConnection: (id: string) => Promise<void>;
+  saveDbGroup: (group: DbGroup) => Promise<DbGroup>;
+  deleteDbGroup: (groupId: string) => Promise<void>;
+  toggleDbGroupCollapsed: (groupId: string) => Promise<void>;
+  reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) => Promise<void>;
   openDbInTab: (conn: DbConnection) => Promise<void>;
   reconnectDbTab: (tabId: string) => Promise<void>;
   setSidebarMode: (mode: "ssh" | "database") => void;
-  openDbModal: (conn?: DbConnection | null) => void;
+  openDbModal: (conn?: DbConnection | null, defaultGroupId?: string | null) => void;
   closeDbModal: () => void;
+
+  // Local Terminal
+  openLocalTerminalInTab: (shellId?: string | null) => Promise<void>;
 
   // Snippets & History
   saveSnippet: (snippet: Snippet) => Promise<void>;
@@ -283,6 +299,7 @@ interface AppStoreState {
   toggleSidebar: () => void;
   setSidebarWidth: (width: number) => void;
   setRightPanel: (open: boolean, tab?: RightPanelTab) => void;
+  setRightBottomPanel: (open: boolean, tab?: RightBottomPanelTab) => void;
   setRightPanelWidth: (width: number) => void;
   setBottomPanel: (open: boolean, tab?: BottomPanelTab) => void;
   setBottomPanelHeight: (height: number) => void;
@@ -349,7 +366,9 @@ function applyThemeToDom(settings: AppSettings) {
 export const useAppStore = create<AppStoreState>((set, get) => ({
   groups: [],
   sessions: [],
+  dbGroups: [],
   dbConnections: [],
+  localShells: [],
   snippets: [],
   history: [],
   settings: DEFAULT_SETTINGS,
@@ -368,6 +387,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   rightPanelOpen: false,
   rightPanelWidth: 360,
   rightPanelTab: "sftp",
+  rightBottomOpen: true,
+  rightBottomTab: "monitor",
   dbRightPanelTab: "dbSchema",
   bottomPanelOpen: false,
   bottomPanelHeight: 220,
@@ -384,6 +405,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   defaultGroupIdForNewSession: null,
   dbModalOpen: false,
   editingDbConnection: null,
+  defaultGroupIdForNewDb: null,
   snippetModalOpen: false,
   editingSnippet: null,
   snippetParamModal: null,
@@ -395,7 +417,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   chmodModal: null,
   confirmDialog: null,
 
-  appVersion: "0.2.0",
+  appVersion: "0.3.0",
   checkingUpdate: false,
   updateInfo: null,
   updateError: null,
@@ -407,15 +429,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const [sg, dbConnections, snippets, settings, history, transfers, appVersion] = await Promise.all([
-        api.listSessionsAndGroups(),
-        api.listDbConnections().catch(() => [] as DbConnection[]),
-        api.listSnippets(),
-        api.getSettings(),
-        api.searchHistory(null, "", 200),
-        api.sftpListTransfers(),
-        api.getAppVersion().catch(() => "0.2.0"),
-      ]);
+      const [sg, dbGroups, dbConnections, localShells, snippets, settings, history, transfers, appVersion] =
+        await Promise.all([
+          api.listSessionsAndGroups(),
+          api.listDbGroups().catch(() => [] as DbGroup[]),
+          api.listDbConnections().catch(() => [] as DbConnection[]),
+          api.listLocalShells().catch(() => [] as LocalShellInfo[]),
+          api.listSnippets(),
+          api.getSettings(),
+          api.searchHistory(null, "", 200),
+          api.sftpListTransfers(),
+          api.getAppVersion().catch(() => "0.3.0"),
+        ]);
       const mergedSettings: AppSettings = {
         ...DEFAULT_SETTINGS,
         ...settings,
@@ -429,7 +454,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({
         groups: sg.groups,
         sessions: sg.sessions,
+        dbGroups,
         dbConnections,
+        localShells,
         snippets,
         settings: mergedSettings,
         history,
@@ -559,6 +586,54 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({ dbConnections: s.dbConnections.filter((x) => x.id !== id) }));
   },
 
+  saveDbGroup: async (group) => {
+    const saved = await api.saveDbGroup(group);
+    set((s) => {
+      const exists = s.dbGroups.some((x) => x.id === saved.id);
+      return {
+        dbGroups: exists
+          ? s.dbGroups.map((x) => (x.id === saved.id ? saved : x))
+          : [...s.dbGroups, saved],
+      };
+    });
+    return saved;
+  },
+
+  deleteDbGroup: async (groupId) => {
+    await api.deleteDbGroup(groupId);
+    set((s) => {
+      const deleted = s.dbGroups.find((g) => g.id === groupId);
+      const parentId = deleted?.parentId ?? null;
+      return {
+        dbGroups: s.dbGroups
+          .filter((g) => g.id !== groupId)
+          .map((g) => (g.parentId === groupId ? { ...g, parentId } : g)),
+        dbConnections: s.dbConnections.map((d) =>
+          d.groupId === groupId ? { ...d, groupId: parentId } : d
+        ),
+      };
+    });
+  },
+
+  toggleDbGroupCollapsed: async (groupId) => {
+    const group = get().dbGroups.find((g) => g.id === groupId);
+    if (!group) return;
+    const updated = { ...group, collapsed: !group.collapsed };
+    set((s) => ({
+      dbGroups: s.dbGroups.map((g) => (g.id === groupId ? updated : g)),
+    }));
+    if (isTauriRuntime()) {
+      await api.saveDbGroup(updated).catch(() => {});
+    }
+  },
+
+  reorderDbTree: async (dbGroups, dbConnections) => {
+    set({ dbGroups, dbConnections });
+    if (isTauriRuntime()) {
+      await api.reorderDbTree(dbGroups, dbConnections);
+    }
+  },
+
   openDbInTab: async (conn) => {
     const tabId = uid();
     const runtimeId = uid();
@@ -571,6 +646,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       port: conn.port,
       database: conn.database,
       filePath: conn.filePath ?? null,
+      sshTunnelSessionId: conn.sshTunnelSessionId ?? null,
+      environment: conn.environment ?? null,
       state: "connecting",
       namespaces: [],
     };
@@ -667,8 +744,82 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setSidebarMode: (mode) => set({ sidebarMode: mode }),
-  openDbModal: (conn = null) => set({ dbModalOpen: true, editingDbConnection: conn }),
-  closeDbModal: () => set({ dbModalOpen: false, editingDbConnection: null }),
+  openDbModal: (conn = null, defaultGroupId = null) =>
+    set({
+      dbModalOpen: true,
+      editingDbConnection: conn,
+      defaultGroupIdForNewDb: defaultGroupId,
+    }),
+  closeDbModal: () =>
+    set({ dbModalOpen: false, editingDbConnection: null, defaultGroupIdForNewDb: null }),
+
+  openLocalTerminalInTab: async (shellId = null) => {
+    const tabId = uid();
+    const paneId = uid();
+    const connectionId = uid();
+    const chosenMeta =
+      get().localShells.find((s) => s.id === shellId) ?? get().localShells[0] ?? null;
+    const title = chosenMeta ? chosenMeta.name : translate("local.terminal");
+
+    const pane: TerminalPaneModel = {
+      id: paneId,
+      connectionId,
+      sessionId: null,
+      title,
+      host: "localhost",
+      port: 0,
+      username: "local",
+      authMethod: "agent",
+      proxyJumps: [],
+      state: "connecting",
+      searchOpen: false,
+      isLocal: true,
+      localShellId: shellId ?? chosenMeta?.id ?? null,
+      localShellName: title,
+    };
+    const tab: WorkspaceTab = {
+      id: tabId,
+      kind: "ssh",
+      title,
+      panes: [pane],
+      splitDirection: "vertical",
+      activePaneId: paneId,
+      broadcastEnabled: false,
+      broadcastPaneIds: [paneId],
+      colRatio: 50,
+      rowRatio: 50,
+    };
+    set((s) => ({
+      tabs: [...s.tabs, tab],
+      activeTabId: tabId,
+    }));
+
+    try {
+      const info = await api.openLocalTerminal(connectionId, shellId, null, 100, 32);
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                title: info.name,
+                panes: t.panes.map((p) =>
+                  p.id === paneId
+                    ? { ...p, title: info.name, localShellId: info.id, localShellName: info.name }
+                    : p
+                ),
+              }
+            : t
+        ),
+      }));
+    } catch (err) {
+      get().handleConnectionStateEvent({
+        connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+      get().pushToast("error", translate("toast.connectFailed", { err: String(err) }));
+    }
+  },
 
   saveSnippet: async (snippet) => {
     const saved = await api.saveSnippet(snippet);
@@ -834,6 +985,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       proxyJumps: session.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
       state: "connecting",
       searchOpen: false,
+      environment: session.environment ?? null,
     };
     const tab: WorkspaceTab = {
       id: tabId,
@@ -1031,7 +1183,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await Promise.all(
         tab.panes.map((p) => {
           clearTerminalBuffer(p.connectionId);
-          return api.disconnectConnection(p.connectionId).catch(() => {});
+          return p.isLocal
+            ? api.closeLocalTerminal(p.connectionId).catch(() => {})
+            : api.disconnectConnection(p.connectionId).catch(() => {});
         })
       );
     }
@@ -1215,6 +1369,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       proxyJumps: session.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
       state: "connecting",
       searchOpen: false,
+      environment: session.environment ?? null,
     };
 
     const nextPanes = prepend
@@ -1390,7 +1545,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await new Promise((r) => setTimeout(r, exitMs + 25));
     }
     clearTerminalBuffer(pane.connectionId);
-    await api.disconnectConnection(pane.connectionId).catch(() => {});
+    if (pane.isLocal) {
+      await api.closeLocalTerminal(pane.connectionId).catch(() => {});
+    } else {
+      await api.disconnectConnection(pane.connectionId).catch(() => {});
+    }
     set((s) => ({
       tabs: s.tabs.map((t) => {
         if (t.id !== tabId) return t;
@@ -1499,6 +1658,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const tab = get().tabs.find((t) => t.panes.some((p) => p.id === paneId));
     const pane = tab?.panes.find((p) => p.id === paneId);
     if (!pane) return;
+    if (pane.isLocal) {
+      try {
+        await api.openLocalTerminal(pane.connectionId, pane.localShellId ?? null, null, 100, 32);
+      } catch (err) {
+        get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
+      }
+      return;
+    }
     try {
       await api.reconnectConnection(pane.connectionId);
     } catch (err) {
@@ -1518,7 +1685,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const pane = tab?.panes.find((p) => p.id === paneId);
     if (!pane) return;
     clearTerminalBuffer(pane.connectionId);
-    await api.disconnectConnection(pane.connectionId).catch(() => {});
+    if (pane.isLocal) {
+      await api.closeLocalTerminal(pane.connectionId).catch(() => {});
+    } else {
+      await api.disconnectConnection(pane.connectionId).catch(() => {});
+    }
     get().handleConnectionStateEvent({
       connectionId: pane.connectionId,
       state: "disconnected",
@@ -1537,14 +1708,38 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ? tab.panes.filter((p) => tab.broadcastPaneIds.includes(p.id))
       : tab.panes.filter((p) => p.id === tab.activePaneId);
 
-    for (const pane of targets) {
-      if (pane.state === "connected") {
-        await api.sendTerminalInput(pane.connectionId, payload).catch(() => {});
-        if (appendNewline) {
-          void get().recordCommandHistory(pane.sessionId, pane.title, command);
+    const doSend = async () => {
+      for (const pane of targets) {
+        if (pane.state === "connected") {
+          if (pane.isLocal) {
+            await api.sendLocalInput(pane.connectionId, payload).catch(() => {});
+          } else {
+            await api.sendTerminalInput(pane.connectionId, payload).catch(() => {});
+          }
+          if (appendNewline) {
+            void get().recordCommandHistory(pane.sessionId, pane.title, command);
+          }
         }
       }
+    };
+
+    const danger = detectDangerousSshCommand(command);
+    const hasProdTarget = targets.some(
+      (p) => p.environment === "prod" || p.environment === "staging"
+    );
+    if (danger.dangerous && (hasProdTarget || targets.length > 1)) {
+      get().openConfirmDialog({
+        title: translate("danger.title"),
+        message: translate(danger.reasonKey ?? "danger.sshDestructive"),
+        detail: command,
+        confirmLabel: translate("danger.confirmRun"),
+        tone: "danger",
+        onConfirm: doSend,
+      });
+      return;
     }
+
+    await doSend();
   },
 
   toggleBroadcast: (tabId) => {
@@ -1638,6 +1833,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({
       rightPanelOpen: open,
       rightPanelTab: tab ?? s.rightPanelTab,
+    })),
+
+  setRightBottomPanel: (open, tab) =>
+    set((s) => ({
+      rightPanelOpen: open ? true : s.rightPanelOpen,
+      rightBottomOpen: open,
+      rightBottomTab: tab ?? s.rightBottomTab,
     })),
 
   setRightPanelWidth: (width) =>

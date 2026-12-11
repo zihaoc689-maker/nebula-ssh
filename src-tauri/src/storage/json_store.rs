@@ -5,7 +5,9 @@ use std::sync::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::error::AppResult;
-use crate::models::{AppSettings, DbConnection, KnownHostEntry, Session, SessionGroup, Snippet};
+use crate::models::{
+    AppSettings, DbConnection, DbGroup, KnownHostEntry, Session, SessionGroup, Snippet,
+};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SessionsFile {
@@ -149,5 +151,15 @@ impl JsonStore {
     pub fn get_db_connection(&self, id: &str) -> AppResult<Option<DbConnection>> {
         let dbs = self.load_db_connections()?;
         Ok(dbs.into_iter().find(|d| d.id == id))
+    }
+
+    pub fn load_db_groups(&self) -> AppResult<Vec<DbGroup>> {
+        let _guard = self.dbs_lock.read().unwrap();
+        self.read_json("db_groups.json")
+    }
+
+    pub fn save_db_groups(&self, groups: &[DbGroup]) -> AppResult<()> {
+        let _guard = self.dbs_lock.write().unwrap();
+        self.write_json_atomic("db_groups.json", &groups)
     }
 }

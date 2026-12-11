@@ -170,6 +170,7 @@ pub fn hosts_to_sessions(
                 reconnect_attempts: 3,
                 reconnect_interval_ms: 2000,
                 keepalive_interval_sec: 30,
+                environment: None,
                 notes: Some("Imported from ~/.ssh/config".to_string()),
                 created_at: now.clone(),
                 updated_at: now.clone(),

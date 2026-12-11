@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sqlx::{MySqlPool, PgPool};
+use tauri::AppHandle;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::db::nosql_drivers::*;
@@ -15,6 +16,7 @@ use crate::models::{
     DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbNamespace, DbObjectItem,
     DbQueryResult, DbSecretInput, DbTestResult, RedisKeyDetail,
 };
+use crate::ssh::manager::{ConnectionManager, SshTunnelHandle};
 use crate::storage::json_store::JsonStore;
 use crate::storage::keychain::KeychainStore;
 
@@ -45,15 +47,22 @@ enum ActiveDbClient {
     },
 }
 
+struct ActiveDbEntry {
+    client: Arc<ActiveDbClient>,
+    _tunnel: Option<SshTunnelHandle>,
+}
+
 pub struct DbManager {
     store: Arc<JsonStore>,
-    active: RwLock<HashMap<String, Arc<ActiveDbClient>>>,
+    ssh: Arc<ConnectionManager>,
+    active: RwLock<HashMap<String, ActiveDbEntry>>,
 }
 
 impl DbManager {
-    pub fn new(store: Arc<JsonStore>) -> Self {
+    pub fn new(store: Arc<JsonStore>, ssh: Arc<ConnectionManager>) -> Self {
         Self {
             store,
+            ssh,
             active: RwLock::new(HashMap::new()),
         }
     }
@@ -76,8 +85,33 @@ impl DbManager {
         Ok(None)
     }
 
+    async fn prepare_effective_conn(
+        &self,
+        app: AppHandle,
+        conn: &DbConnection,
+    ) -> AppResult<(DbConnection, Option<SshTunnelHandle>)> {
+        let tunnel_sid = conn
+            .ssh_tunnel_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(sid), true) = (tunnel_sid, conn.engine != DbEngine::Sqlite) {
+            let tunnel = self
+                .ssh
+                .open_db_ssh_tunnel(app, sid, &conn.host, conn.port)
+                .await?;
+            let mut effective = conn.clone();
+            effective.host = "127.0.0.1".to_string();
+            effective.port = tunnel.local_port;
+            Ok((effective, Some(tunnel)))
+        } else {
+            Ok((conn.clone(), None))
+        }
+    }
+
     pub async fn test_connection(
         &self,
+        app: AppHandle,
         conn: &DbConnection,
         secrets: Option<&DbSecretInput>,
     ) -> DbTestResult {
@@ -92,29 +126,42 @@ impl DbManager {
                 }
             }
         };
+        let (effective, _tunnel) = match self.prepare_effective_conn(app, conn).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return DbTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    server_version: None,
+                    message: format!("SSH 隧道建立失败: {}", e),
+                }
+            }
+        };
         let pw = password.as_deref();
-        match conn.engine {
-            DbEngine::Mysql | DbEngine::Mariadb => test_mysql(conn, pw).await,
-            DbEngine::Postgres => test_pg(conn, pw).await,
-            DbEngine::Sqlite => test_sqlite(conn),
-            DbEngine::Clickhouse => test_clickhouse(conn, pw).await,
-            DbEngine::Redis => test_redis(conn, pw).await,
-            DbEngine::Mongodb => test_mongo(conn, pw).await,
-            DbEngine::Elasticsearch => test_es(conn, pw).await,
+        match effective.engine {
+            DbEngine::Mysql | DbEngine::Mariadb => test_mysql(&effective, pw).await,
+            DbEngine::Postgres => test_pg(&effective, pw).await,
+            DbEngine::Sqlite => test_sqlite(&effective),
+            DbEngine::Clickhouse => test_clickhouse(&effective, pw).await,
+            DbEngine::Redis => test_redis(&effective, pw).await,
+            DbEngine::Mongodb => test_mongo(&effective, pw).await,
+            DbEngine::Elasticsearch => test_es(&effective, pw).await,
         }
     }
 
     pub async fn connect(
         &self,
+        app: AppHandle,
         runtime_id: String,
         db_config_id: &str,
     ) -> AppResult<DbConnectResponse> {
-        let conn = self
+        let raw_conn = self
             .store
             .get_db_connection(db_config_id)?
             .ok_or_else(|| AppError::NotFound(format!("Database connection {}", db_config_id)))?;
-        let password = Self::resolve_password(&conn, None)?;
+        let password = Self::resolve_password(&raw_conn, None)?;
         let pw = password.as_deref();
+        let (conn, tunnel) = self.prepare_effective_conn(app, &raw_conn).await?;
 
         let (client, server_version, namespaces) = match conn.engine {
             DbEngine::Mysql | DbEngine::Mariadb => {
@@ -280,10 +327,13 @@ impl DbManager {
             }
         };
 
-        self.active
-            .write()
-            .await
-            .insert(runtime_id.clone(), Arc::new(client));
+        self.active.write().await.insert(
+            runtime_id.clone(),
+            ActiveDbEntry {
+                client: Arc::new(client),
+                _tunnel: tunnel,
+            },
+        );
 
         Ok(DbConnectResponse {
             connection_id: runtime_id,
@@ -294,12 +344,13 @@ impl DbManager {
 
     pub async fn disconnect(&self, runtime_id: &str) {
         let removed = self.active.write().await.remove(runtime_id);
-        if let Some(client) = removed {
-            match client.as_ref() {
+        if let Some(entry) = removed {
+            match entry.client.as_ref() {
                 ActiveDbClient::Mysql(pool) => pool.close().await,
                 ActiveDbClient::Postgres(pool) => pool.close().await,
                 _ => {}
             }
+            drop(entry._tunnel);
         }
     }
 
@@ -308,8 +359,39 @@ impl DbManager {
             .read()
             .await
             .get(runtime_id)
-            .cloned()
+            .map(|e| e.client.clone())
             .ok_or_else(|| AppError::NotFound("Database connection is not active".into()))
+    }
+
+    pub async fn execute_batch(
+        &self,
+        runtime_id: &str,
+        namespace: Option<&str>,
+        statements: Vec<String>,
+    ) -> AppResult<DbQueryResult> {
+        let started = std::time::Instant::now();
+        let mut total_affected = 0u64;
+        let mut executed = 0usize;
+        for stmt in statements {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let res = self.execute_query(runtime_id, namespace, trimmed).await?;
+            total_affected += res.affected_rows;
+            executed += 1;
+        }
+        Ok(DbQueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: total_affected,
+            execution_ms: started.elapsed().as_millis() as u64,
+            raw_json: None,
+            message: Some(format!(
+                "Committed {} statement(s), {} row(s) affected",
+                executed, total_affected
+            )),
+        })
     }
 
     pub async fn list_namespaces(&self, runtime_id: &str) -> AppResult<Vec<DbNamespace>> {

@@ -15,6 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import { getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { Session, SessionGroup } from "../../types";
@@ -372,7 +373,20 @@ export const SessionTree: React.FC = () => {
       >
         <Server className="h-3.5 w-3.5 shrink-0 text-text-muted group-hover:text-accent" />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-medium text-text-primary">{session.name}</div>
+          <div className="flex items-center gap-1.5">
+            <span className="truncate font-medium text-text-primary">{session.name}</span>
+            {(() => {
+              const env = getEnvMeta(session.environment);
+              return env ? (
+                <span
+                  className="shrink-0 rounded-sm px-1 py-0.2 text-[9px] font-bold leading-tight text-white"
+                  style={{ backgroundColor: env.color }}
+                >
+                  {env.shortLabel}
+                </span>
+              ) : null;
+            })()}
+          </div>
           <div className="truncate text-[10px] text-text-muted">
             {session.username}@{session.host}:{session.port}
           </div>

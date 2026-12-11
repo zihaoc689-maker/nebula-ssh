@@ -104,6 +104,8 @@ pub struct Session {
     pub reconnect_interval_ms: u64,
     #[serde(default = "default_keepalive_sec")]
     pub keepalive_interval_sec: u64,
+    #[serde(default)]
+    pub environment: Option<String>,
     pub notes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -518,6 +520,12 @@ pub struct DbConnection {
     #[serde(default)]
     pub auth_source: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub ssh_tunnel_session_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
     pub sort_order: i32,
@@ -604,4 +612,46 @@ pub struct RedisKeyDetail {
     pub ttl_secs: i64,
     pub value: serde_json::Value,
     pub size_hint: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbGroup {
+    pub id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalShellInfo {
+    pub id: String,
+    pub name: String,
+    pub program: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMetrics {
+    pub hostname: String,
+    pub os_info: String,
+    pub uptime_secs: u64,
+    pub cpu_percent: f32,
+    pub mem_used_mb: f64,
+    pub mem_total_mb: f64,
+    pub swap_used_mb: f64,
+    pub swap_total_mb: f64,
+    pub disk_used_gb: f64,
+    pub disk_total_gb: f64,
+    pub disk_percent: f32,
+    pub load_1: f32,
+    pub load_5: f32,
+    pub load_15: f32,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub sampled_at_ms: i64,
 }

@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Activity,
   Database,
   FolderSync,
   History,
@@ -19,9 +20,12 @@ export const StatusBar: React.FC = () => {
   const activePane = useAppStore((s) => s.getActivePane());
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const rightPanelTab = useAppStore((s) => s.rightPanelTab);
+  const rightBottomOpen = useAppStore((s) => s.rightBottomOpen);
+  const rightBottomTab = useAppStore((s) => s.rightBottomTab);
   const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
   const bottomPanelOpen = useAppStore((s) => s.bottomPanelOpen);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
+  const setRightBottomPanel = useAppStore((s) => s.setRightBottomPanel);
   const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const setBottomPanel = useAppStore((s) => s.setBottomPanel);
   const portForwardsByConn = useAppStore((s) => s.portForwardsByConn);
@@ -186,13 +190,13 @@ export const StatusBar: React.FC = () => {
             <button
               type="button"
               onClick={() =>
-                setRightPanel(
-                  !(rightPanelOpen && rightPanelTab === "portForward"),
+                setRightBottomPanel(
+                  !(rightPanelOpen && rightBottomOpen && rightBottomTab === "portForward"),
                   "portForward"
                 )
               }
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightPanelTab === "portForward"
+                rightPanelOpen && rightBottomOpen && rightBottomTab === "portForward"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -202,6 +206,24 @@ export const StatusBar: React.FC = () => {
                 {t("status.portForwardBtn")}
                 {activeForwardsCount > 0 ? ` (${activeForwardsCount})` : ""}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setRightBottomPanel(
+                  !(rightPanelOpen && rightBottomOpen && rightBottomTab === "monitor"),
+                  "monitor"
+                )
+              }
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
+                rightPanelOpen && rightBottomOpen && rightBottomTab === "monitor"
+                  ? "bg-hover text-accent"
+                  : "hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <Activity className="h-3 w-3" />
+              <span>{t("right.monitor")}</span>
             </button>
 
             <button

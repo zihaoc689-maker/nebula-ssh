@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 use crate::db::DbManager;
 use crate::error::{AppError, AppResult};
+use crate::local_pty::LocalPtyManager;
 use crate::models::{
-    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbNamespace,
-    DbObjectItem, DbQueryResult, DbSecretInput, DbTestResult, HistoryEntry, KnownHostEntry,
-    ParsedSshConfigHost, PortForwardRule, PortForwardState, QuickConnectRequest, RedisKeyDetail,
-    Session, SessionExportBundle, SessionGroup, SessionSecretInput, SftpEntry, Snippet,
-    TestConnectionResult, TransferTask, UpdateCheckResult,
+    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbGroup,
+    DbNamespace, DbObjectItem, DbQueryResult, DbSecretInput, DbTestResult, HistoryEntry,
+    KnownHostEntry, LocalShellInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState,
+    QuickConnectRequest, RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup,
+    SessionSecretInput, SftpEntry, Snippet, TestConnectionResult, TransferTask, UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub history: Arc<HistoryDb>,
     pub verifier: Arc<HostKeyVerifier>,
     pub connections: Arc<ConnectionManager>,
+    pub local_ptys: Arc<LocalPtyManager>,
     pub transfers: Arc<TransferManager>,
     pub databases: Arc<DbManager>,
 }
@@ -835,23 +837,25 @@ pub fn delete_db_connection(state: State<'_, AppState>, id: String) -> AppResult
 
 #[tauri::command]
 pub async fn test_db_connection(
+    app: AppHandle,
     state: State<'_, AppState>,
     connection: DbConnection,
     secrets: Option<DbSecretInput>,
 ) -> AppResult<DbTestResult> {
     Ok(state
         .databases
-        .test_connection(&connection, secrets.as_ref())
+        .test_connection(app, &connection, secrets.as_ref())
         .await)
 }
 
 #[tauri::command]
 pub async fn connect_db(
+    app: AppHandle,
     state: State<'_, AppState>,
     runtime_id: String,
     db_id: String,
 ) -> AppResult<DbConnectResponse> {
-    state.databases.connect(runtime_id, &db_id).await
+    state.databases.connect(app, runtime_id, &db_id).await
 }
 
 #[tauri::command]
@@ -1033,4 +1037,147 @@ pub async fn db_es_request(
         .databases
         .es_request(&runtime_id, &method, &path, body_json.as_deref())
         .await
+}
+
+#[tauri::command]
+pub async fn db_execute_batch(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: Option<String>,
+    statements: Vec<String>,
+) -> AppResult<DbQueryResult> {
+    state
+        .databases
+        .execute_batch(&runtime_id, namespace.as_deref(), statements)
+        .await
+}
+
+// ==================== Database Groups ====================
+
+#[tauri::command]
+pub fn list_db_groups(state: State<'_, AppState>) -> AppResult<Vec<DbGroup>> {
+    state.store.load_db_groups()
+}
+
+#[tauri::command]
+pub fn save_db_group(state: State<'_, AppState>, mut group: DbGroup) -> AppResult<DbGroup> {
+    let mut groups = state.store.load_db_groups()?;
+    if group.id.trim().is_empty() {
+        group.id = Uuid::new_v4().to_string();
+    }
+    if let Some(pos) = groups.iter().position(|g| g.id == group.id) {
+        groups[pos] = group.clone();
+    } else {
+        groups.push(group.clone());
+    }
+    state.store.save_db_groups(&groups)?;
+    Ok(group)
+}
+
+#[tauri::command]
+pub fn delete_db_group(state: State<'_, AppState>, group_id: String) -> AppResult<()> {
+    let mut groups = state.store.load_db_groups()?;
+    let parent_id = groups
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.parent_id.clone());
+    groups.retain(|g| g.id != group_id);
+    for g in &mut groups {
+        if g.parent_id.as_deref() == Some(&group_id) {
+            g.parent_id = parent_id.clone();
+        }
+    }
+    state.store.save_db_groups(&groups)?;
+
+    let mut dbs = state.store.load_db_connections()?;
+    for d in &mut dbs {
+        if d.group_id.as_deref() == Some(&group_id) {
+            d.group_id = parent_id.clone();
+        }
+    }
+    state.store.save_db_connections(&dbs)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_db_tree(
+    state: State<'_, AppState>,
+    groups: Vec<DbGroup>,
+    connections: Vec<DbConnection>,
+) -> AppResult<()> {
+    state.store.save_db_groups(&groups)?;
+    state.store.save_db_connections(&connections)?;
+    Ok(())
+}
+
+// ==================== Local Terminal PTY ====================
+
+#[tauri::command]
+pub fn list_local_shells() -> Vec<LocalShellInfo> {
+    LocalPtyManager::list_shells()
+}
+
+#[tauri::command]
+pub async fn open_local_terminal(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    shell_id: Option<String>,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> AppResult<LocalShellInfo> {
+    state
+        .local_ptys
+        .open(app, connection_id, shell_id, cwd, cols, rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn send_local_input(
+    state: State<'_, AppState>,
+    connection_id: String,
+    data: String,
+) -> AppResult<()> {
+    state.local_ptys.send_input(&connection_id, &data).await
+}
+
+#[tauri::command]
+pub async fn resize_local_terminal(
+    state: State<'_, AppState>,
+    connection_id: String,
+    cols: u16,
+    rows: u16,
+) -> AppResult<()> {
+    state.local_ptys.resize(&connection_id, cols, rows).await
+}
+
+#[tauri::command]
+pub async fn close_local_terminal(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<()> {
+    state.local_ptys.close(&connection_id).await
+}
+
+// ==================== Server Metrics & File Utilities ====================
+
+#[tauri::command]
+pub async fn get_server_metrics(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> AppResult<ServerMetrics> {
+    state.connections.get_server_metrics(&connection_id).await
+}
+
+#[tauri::command]
+pub fn save_text_file(path: String, content: String) -> AppResult<String> {
+    let target = std::path::PathBuf::from(path.trim());
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&target, content)?;
+    Ok(target.to_string_lossy().to_string())
 }

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { getDbEngineMeta } from "../../lib/dbEngines";
+import { getEnvMeta } from "../../lib/safety";
 import { NebulaLogo } from "../common/NebulaLogo";
 import { useAppStore } from "../../store/useAppStore";
 import type { TerminalPaneModel, WorkspaceTab } from "../../types";
@@ -455,6 +456,15 @@ export const Workspace: React.FC = () => {
               {isCurrent && (
                 <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-accent" />
               )}
+              {(() => {
+                const tabEnv = getEnvMeta(isDbTab ? tab.dbTab?.environment : leadPane?.environment);
+                return tabEnv && (tabEnv.id === "prod" || tabEnv.id === "staging") ? (
+                  <span
+                    className="pointer-events-none absolute left-0 right-0 top-0 h-[2px]"
+                    style={{ backgroundColor: tabEnv.color }}
+                  />
+                ) : null;
+              })()}
               {isDbTab && dbMeta ? (
                 <Database className="h-3.5 w-3.5 shrink-0" style={{ color: dbMeta.badgeColor }} />
               ) : leadPane ? (

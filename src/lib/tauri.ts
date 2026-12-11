@@ -8,6 +8,7 @@ import type {
   DbColumnInfo,
   DbConnectResponse,
   DbConnection,
+  DbGroup,
   DbNamespace,
   DbObjectItem,
   DbQueryResult,
@@ -17,11 +18,13 @@ import type {
   HistoryEntry,
   HostKeyPromptEvent,
   KnownHostEntry,
+  LocalShellInfo,
   ParsedSshConfigHost,
   PortForwardRule,
   PortForwardState,
   QuickConnectRequest,
   RedisKeyDetail,
+  ServerMetrics,
   Session,
   SessionGroup,
   SessionSecretInput,
@@ -295,6 +298,48 @@ export const api = {
       path,
       bodyJson: bodyJson ?? null,
     }),
+  dbExecuteBatch: (runtimeId: string, statements: string[], namespace?: string | null) =>
+    invoke<DbQueryResult>("db_execute_batch", {
+      runtimeId,
+      namespace: namespace ?? null,
+      statements,
+    }),
+
+  // Database Groups
+  listDbGroups: () => invoke<DbGroup[]>("list_db_groups"),
+  saveDbGroup: (group: DbGroup) => invoke<DbGroup>("save_db_group", { group }),
+  deleteDbGroup: (groupId: string) => invoke<void>("delete_db_group", { groupId }),
+  reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) =>
+    invoke<void>("reorder_db_tree", { groups, connections }),
+
+  // Local Terminal PTY
+  listLocalShells: () => invoke<LocalShellInfo[]>("list_local_shells"),
+  openLocalTerminal: (
+    connectionId: string,
+    shellId: string | null,
+    cwd: string | null,
+    cols: number,
+    rows: number
+  ) =>
+    invoke<LocalShellInfo>("open_local_terminal", {
+      connectionId,
+      shellId,
+      cwd,
+      cols,
+      rows,
+    }),
+  sendLocalInput: (connectionId: string, data: string) =>
+    invoke<void>("send_local_input", { connectionId, data }),
+  resizeLocalTerminal: (connectionId: string, cols: number, rows: number) =>
+    invoke<void>("resize_local_terminal", { connectionId, cols, rows }),
+  closeLocalTerminal: (connectionId: string) =>
+    invoke<void>("close_local_terminal", { connectionId }),
+
+  // Server Monitor & File Utilities
+  getServerMetrics: (connectionId: string) =>
+    invoke<ServerMetrics>("get_server_metrics", { connectionId }),
+  saveTextFile: (path: string, content: string) =>
+    invoke<string>("save_text_file", { path, content }),
 
   // Native File Dialogs
   pickFile: async (title: string): Promise<string | null> => {

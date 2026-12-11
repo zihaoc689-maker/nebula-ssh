@@ -35,6 +35,9 @@ pub enum AppError {
 
     #[error("Cancelled")]
     Cancelled,
+
+    #[error("{0}")]
+    Other(String),
 }
 
 impl Serialize for AppError {

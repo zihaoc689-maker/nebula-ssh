@@ -47,6 +47,7 @@ export const CommandPaletteModal: React.FC = () => {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
+  const setRightBottomPanel = useAppStore((s) => s.setRightBottomPanel);
   const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
@@ -127,7 +128,7 @@ export const CommandPaletteModal: React.FC = () => {
         label: t("palette.actTogglePf"),
         category: t("palette.catAction"),
         icon: <Network className="h-3.5 w-3.5 text-accent" />,
-        run: () => setRightPanel(true, "portForward"),
+        run: () => setRightBottomPanel(true, "portForward"),
       },
       {
         id: "act:history",
@@ -236,6 +237,7 @@ export const CommandPaletteModal: React.FC = () => {
     toggleSidebar,
     toggleBroadcast,
     setRightPanel,
+    setRightBottomPanel,
     setDbRightPanel,
     setSettingsModalOpen,
     setUpdateModalOpen,

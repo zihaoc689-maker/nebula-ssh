@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod local_pty;
 pub mod models;
 pub mod ssh;
 pub mod storage;
@@ -12,6 +13,7 @@ use tauri::Manager;
 
 use crate::commands::AppState;
 use crate::db::DbManager;
+use crate::local_pty::LocalPtyManager;
 use crate::ssh::host_key::HostKeyVerifier;
 use crate::ssh::manager::ConnectionManager;
 use crate::ssh::sftp::TransferManager;
@@ -38,14 +40,16 @@ pub fn run() {
             let history = Arc::new(HistoryDb::new(&data_dir.join("history.sqlite"))?);
             let verifier = Arc::new(HostKeyVerifier::new(store.clone()));
             let connections = Arc::new(ConnectionManager::new(store.clone(), verifier.clone()));
+            let local_ptys = Arc::new(LocalPtyManager::new());
             let transfers = Arc::new(TransferManager::new());
-            let databases = Arc::new(DbManager::new(store.clone()));
+            let databases = Arc::new(DbManager::new(store.clone(), connections.clone()));
 
             app.manage(AppState {
                 store,
                 history,
                 verifier,
                 connections,
+                local_ptys,
                 transfers,
                 databases,
             });
@@ -128,6 +132,18 @@ pub fn run() {
             commands::db_mongo_update_doc,
             commands::db_mongo_delete_doc,
             commands::db_es_request,
+            commands::db_execute_batch,
+            commands::list_db_groups,
+            commands::save_db_group,
+            commands::delete_db_group,
+            commands::reorder_db_tree,
+            commands::list_local_shells,
+            commands::open_local_terminal,
+            commands::send_local_input,
+            commands::resize_local_terminal,
+            commands::close_local_terminal,
+            commands::get_server_metrics,
+            commands::save_text_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nebula SSH");

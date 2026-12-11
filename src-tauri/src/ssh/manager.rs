@@ -8,7 +8,8 @@ use chrono::Utc;
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -21,10 +22,25 @@ use crate::ssh::client::{
 };
 use crate::ssh::config_parser::parse_user_host_port;
 use crate::ssh::host_key::HostKeyVerifier;
+use crate::ssh::monitor::fetch_server_metrics;
 use crate::ssh::port_forward::PortForwardManager;
 use crate::ssh::sftp::open_sftp_session;
 use crate::storage::json_store::JsonStore;
 use crate::storage::keychain::KeychainStore;
+
+pub struct SshTunnelHandle {
+    pub local_port: u16,
+    stop_tx: Option<oneshot::Sender<()>>,
+    _chain: ConnectedChain,
+}
+
+impl Drop for SshTunnelHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
 
 pub enum ShellCommand {
     Input(Vec<u8>),
@@ -653,6 +669,102 @@ impl ConnectionManager {
                 max_attempts,
             },
         );
+    }
+
+    pub async fn get_server_metrics(
+        &self,
+        connection_id: &str,
+    ) -> AppResult<crate::models::ServerMetrics> {
+        let active = self.get_active(connection_id).await?;
+        let handle = {
+            let guard = active.chain.lock().await;
+            guard
+                .as_ref()
+                .map(|c| c.target_handle.clone())
+                .ok_or_else(|| AppError::Ssh("SSH session is not connected".into()))?
+        };
+        fetch_server_metrics(handle).await
+    }
+
+    pub async fn open_db_ssh_tunnel(
+        &self,
+        app: AppHandle,
+        ssh_session_id: &str,
+        target_host: &str,
+        target_port: u16,
+    ) -> AppResult<SshTunnelHandle> {
+        let session = self
+            .store
+            .get_session(ssh_session_id)?
+            .ok_or_else(|| AppError::NotFound(format!("SSH tunnel session {} not found", ssh_session_id)))?;
+        let profile = self.profile_from_session(&session)?;
+        let tunnel_conn_id = format!("db-tunnel-{}", uuid::Uuid::new_v4());
+        let remote_forwards: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
+
+        let connect_fut = connect_with_proxy_jumps(
+            &app,
+            &tunnel_conn_id,
+            self.verifier.clone(),
+            remote_forwards,
+            &profile.jumps,
+            &profile.target,
+            profile.keepalive_interval_sec,
+            || {},
+        );
+        let chain = tokio::time::timeout(Duration::from_secs(20), connect_fut)
+            .await
+            .map_err(|_| AppError::Ssh("SSH tunnel connection timed out (20s)".into()))??;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(|e| AppError::Ssh(format!("Failed to bind local tunnel port: {}", e)))?;
+        let local_port = listener
+            .local_addr()
+            .map_err(|e| AppError::Ssh(format!("Failed to read local tunnel addr: {}", e)))?
+            .port();
+
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let handle = chain.target_handle.clone();
+        let th = target_host.to_string();
+        let tp = target_port as u32;
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((mut socket, peer)) => {
+                                let h = handle.clone();
+                                let host_clone = th.clone();
+                                tokio::spawn(async move {
+                                    let channel_res = {
+                                        let guard = h.read().await;
+                                        guard.channel_open_direct_tcpip(
+                                            host_clone,
+                                            tp,
+                                            peer.ip().to_string(),
+                                            peer.port() as u32,
+                                        ).await
+                                    };
+                                    if let Ok(ch) = channel_res {
+                                        let mut ssh_stream = ch.into_stream();
+                                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut ssh_stream).await;
+                                    }
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(SshTunnelHandle {
+            local_port,
+            stop_tx: Some(stop_tx),
+            _chain: chain,
+        })
     }
 
     pub async fn test_connection(

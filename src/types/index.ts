@@ -1,4 +1,5 @@
 export type AuthMethod = "password" | "publicKey" | "agent";
+export type EnvTag = "prod" | "staging" | "test" | "dev";
 
 export interface ProxyJumpHop {
   id: string;
@@ -49,6 +50,7 @@ export interface Session {
   reconnectAttempts: number;
   reconnectIntervalMs: number;
   keepaliveIntervalSec: number;
+  environment?: EnvTag | null;
   notes?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -306,6 +308,10 @@ export interface TerminalPaneModel {
   searchOpen: boolean;
   themeOverride?: "dark" | "light" | null;
   currentCwd?: string | null;
+  environment?: EnvTag | null;
+  isLocal?: boolean;
+  localShellId?: string | null;
+  localShellName?: string | null;
   closing?: boolean;
 }
 
@@ -356,6 +362,9 @@ export interface DbConnection {
   useTls: boolean;
   redisDb: number;
   authSource?: string | null;
+  groupId?: string | null;
+  sshTunnelSessionId?: string | null;
+  environment?: EnvTag | null;
   notes?: string | null;
   sortOrder: number;
   createdAt: string;
@@ -429,13 +438,50 @@ export interface DatabaseTabModel {
   port: number;
   database: string;
   filePath?: string | null;
+  sshTunnelSessionId?: string | null;
+  environment?: EnvTag | null;
   state: "connecting" | "connected" | "error" | "disconnected";
   serverVersion?: string | null;
   errorMessage?: string | null;
   namespaces: DbNamespace[];
 }
 
-export type RightPanelTab = "sftp" | "portForward" | "history" | "connectionInfo";
+export interface DbGroup {
+  id: string;
+  name: string;
+  parentId: string | null;
+  sortOrder: number;
+  collapsed: boolean;
+}
+
+export interface LocalShellInfo {
+  id: string;
+  name: string;
+  program: string;
+}
+
+export interface ServerMetrics {
+  hostname: string;
+  osInfo: string;
+  uptimeSecs: number;
+  cpuPercent: number;
+  memUsedMb: number;
+  memTotalMb: number;
+  swapUsedMb: number;
+  swapTotalMb: number;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  diskPercent: number;
+  load1: number;
+  load5: number;
+  load15: number;
+  netRxBytes: number;
+  netTxBytes: number;
+  sampledAtMs: number;
+}
+
+export type RightPanelTab = "sftp" | "history" | "connectionInfo";
+export type RightBottomPanelTab = "monitor" | "portForward";
 export type DbRightPanelTab = "dbSchema" | "dbHistory" | "dbInfo";
 export type BottomPanelTab = "broadcast";
 

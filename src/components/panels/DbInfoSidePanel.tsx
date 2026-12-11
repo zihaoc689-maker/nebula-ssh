@@ -4,17 +4,20 @@ import {
   FileText,
   Pencil,
   RefreshCw,
+  Route,
   ShieldCheck,
   ShieldOff,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { getDbEngineMeta } from "../../lib/dbEngines";
+import { getEnvMeta } from "../../lib/safety";
 import { useAppStore } from "../../store/useAppStore";
 
 export const DbInfoSidePanel: React.FC = () => {
   const { t } = useI18n();
   const activeTab = useAppStore((s) => s.getActiveTab());
   const dbConnections = useAppStore((s) => s.dbConnections);
+  const sessions = useAppStore((s) => s.sessions);
   const ctx = useAppStore((s) => (activeTab ? s.dbWorkspaceCtxByTab[activeTab.id] : undefined));
   const reconnectDbTab = useAppStore((s) => s.reconnectDbTab);
   const openDbModal = useAppStore((s) => s.openDbModal);
@@ -29,6 +32,10 @@ export const DbInfoSidePanel: React.FC = () => {
   const meta = getDbEngineMeta(dbTab.engine);
   const isFileBased = dbTab.engine === "sqlite";
   const savedConn = dbConnections.find((c) => c.id === dbTab.dbId) ?? null;
+  const tunnelSession = dbTab.sshTunnelSessionId
+    ? sessions.find((s) => s.id === dbTab.sshTunnelSessionId) ?? null
+    : null;
+  const envMeta = getEnvMeta(dbTab.environment);
 
   const stateColor =
     dbTab.state === "connected"
@@ -109,6 +116,32 @@ export const DbInfoSidePanel: React.FC = () => {
               <dt className="text-text-muted">{t("dbPanel.serverVersion")}</dt>
               <dd className="col-span-2 break-all font-mono text-text-secondary">
                 {dbTab.serverVersion}
+              </dd>
+            </>
+          )}
+
+          {tunnelSession && (
+            <>
+              <dt className="text-text-muted">{t("db.sshTunnelShort")}</dt>
+              <dd className="col-span-2 flex items-center gap-1 font-mono text-accent">
+                <Route className="h-3 w-3 shrink-0" />
+                <span className="truncate">
+                  {tunnelSession.name} ({tunnelSession.host})
+                </span>
+              </dd>
+            </>
+          )}
+
+          {envMeta && (
+            <>
+              <dt className="text-text-muted">{t("env.label")}</dt>
+              <dd className="col-span-2">
+                <span
+                  className="inline-block rounded-sm px-1.5 py-0.5 text-[10px] font-bold text-white"
+                  style={{ backgroundColor: envMeta.color }}
+                >
+                  {envMeta.shortLabel}
+                </span>
               </dd>
             </>
           )}

@@ -23,7 +23,8 @@ interface SqlSuggestion {
 interface SqlCodeEditorProps {
   value: string;
   onChange: (next: string) => void;
-  onExecute: () => void;
+  onExecute: (selectedSql?: string) => void;
+  onSelectionChange?: (selectedSql: string) => void;
   placeholder?: string;
   fontSizePx: number;
   engine: DbEngine;
@@ -110,6 +111,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   value,
   onChange,
   onExecute,
+  onSelectionChange,
   placeholder,
   fontSizePx,
   engine,
@@ -389,12 +391,26 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
     return { top, left };
   }, [value, caretPos, fontSizePx, lineHeightPx]);
 
+  const reportSelection = useCallback(
+    (ta: HTMLTextAreaElement) => {
+      if (!onSelectionChange) return;
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? 0;
+      onSelectionChange(end > start ? ta.value.slice(start, end) : "");
+    },
+    [onSelectionChange]
+  );
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       setPopupOpen(false);
       setForceOpen(false);
-      onExecute();
+      const ta = e.currentTarget;
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? 0;
+      const selected = end > start ? value.slice(start, end).trim() : "";
+      onExecute(selected || undefined);
       return;
     }
 
@@ -533,8 +549,12 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
           }}
           onScroll={syncScroll}
           onKeyDown={handleKeyDown}
+          onSelect={(e) => reportSelection(e.currentTarget)}
+          onKeyUp={(e) => reportSelection(e.currentTarget)}
+          onMouseUp={(e) => reportSelection(e.currentTarget)}
           onClick={(e) => {
             setCaretPos(e.currentTarget.selectionStart ?? 0);
+            reportSelection(e.currentTarget);
             setPopupOpen(false);
             setForceOpen(false);
           }}

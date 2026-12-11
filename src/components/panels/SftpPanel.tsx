@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUp,
   CornerDownLeft,
@@ -14,15 +15,37 @@ import {
   Play,
   RefreshCw,
   Shield,
+  Star,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { formatBytes, formatOctal } from "../../lib/shortcuts";
-import { api } from "../../lib/tauri";
+import { api, isTauriRuntime } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import type { SftpEntry } from "../../types";
+
+const SFTP_BOOKMARKS_KEY = "nebula-ssh:sftp-bookmarks";
+
+function loadSftpBookmarks(): string[] {
+  try {
+    const raw = localStorage.getItem(SFTP_BOOKMARKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSftpBookmarks(paths: string[]) {
+  try {
+    localStorage.setItem(SFTP_BOOKMARKS_KEY, JSON.stringify(paths.slice(0, 24)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function joinLocalPath(base: string, name: string): string {
   const sep = base.includes("\\") ? "\\" : "/";
@@ -64,6 +87,10 @@ export const SftpPanel: React.FC = () => {
   const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
   const pushToast = useAppStore((s) => s.pushToast);
   const refreshTransfers = useAppStore((s) => s.refreshTransfers);
+
+  const remotePaneRef = useRef<HTMLDivElement>(null);
+  const [osDragOverRemote, setOsDragOverRemote] = useState(false);
+  const [bookmarks, setBookmarks] = useState<string[]>(() => loadSftpBookmarks());
 
   const [localPath, setLocalPath] = useState("");
   const [localPathInput, setLocalPathInput] = useState("");
@@ -302,10 +329,89 @@ export const SftpPanel: React.FC = () => {
     });
   };
 
+  const isBookmarked = bookmarks.includes(remotePath);
+  const toggleBookmark = () => {
+    const next = isBookmarked
+      ? bookmarks.filter((b) => b !== remotePath)
+      : [remotePath, ...bookmarks.filter((b) => b !== remotePath)];
+    setBookmarks(next);
+    saveSftpBookmarks(next);
+  };
+
+  // Native OS file drag-and-drop upload directly into the SFTP Remote pane
+  useEffect(() => {
+    if (!isTauriRuntime() || !isConnected || !connId) {
+      setOsDragOverRemote(false);
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    const win = getCurrentWindow();
+    void win
+      .onDragDropEvent((ev) => {
+        const payload = ev.payload;
+        if (payload.type === "over" || payload.type === "enter") {
+          const rect = remotePaneRef.current?.getBoundingClientRect();
+          if (rect && payload.position) {
+            const dpr = window.devicePixelRatio || 1;
+            const x = payload.position.x / dpr;
+            const y = payload.position.y / dpr;
+            const inside =
+              x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+            setOsDragOverRemote(inside);
+          }
+        } else if (payload.type === "leave") {
+          setOsDragOverRemote(false);
+        } else if (payload.type === "drop") {
+          const rect = remotePaneRef.current?.getBoundingClientRect();
+          let inside = true;
+          if (rect && payload.position) {
+            const dpr = window.devicePixelRatio || 1;
+            const x = payload.position.x / dpr;
+            const y = payload.position.y / dpr;
+            inside = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+          }
+          setOsDragOverRemote(false);
+          if (!inside || !payload.paths || payload.paths.length === 0) return;
+          void (async () => {
+            let queued = 0;
+            for (const localFile of payload.paths) {
+              const name = localFile.split(/[\\/]/).pop();
+              if (!name) continue;
+              const targetRemote = joinRemotePath(remotePath, name);
+              await api.sftpUpload(connId, localFile, targetRemote).catch((err) => {
+                pushToast("error", t("sftp.opFailed", { err: String(err) }));
+              });
+              queued++;
+            }
+            if (queued > 0) {
+              pushToast("success", t("sftp.dropUploadQueued", { count: queued }));
+              void refreshTransfers();
+              setTimeout(() => void loadRemote(remotePath), 1200);
+            }
+          })();
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [isConnected, connId, remotePath, pushToast, refreshTransfers, loadRemote, t]);
+
   return (
     <div className="flex h-full flex-col divide-y divide-border overflow-hidden text-xs">
       {/* Remote Pane */}
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div ref={remotePaneRef} className="relative flex min-h-0 flex-1 flex-col">
+        {osDragOverRemote && (
+          <div className="pointer-events-none absolute inset-1 z-30 flex flex-col items-center justify-center gap-1.5 rounded-md border-2 border-dashed border-accent bg-panel/90 text-center shadow-lg backdrop-blur-sm">
+            <Upload className="h-5 w-5 text-accent" />
+            <span className="font-semibold text-accent">{t("sftp.dropUploadTitle")}</span>
+            <span className="max-w-[90%] truncate font-mono text-[10.5px] text-text-secondary">
+              {remotePath}
+            </span>
+          </div>
+        )}
         <div className="flex h-7 shrink-0 items-center justify-between gap-1 bg-sidebar px-2">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold text-accent">{t("sftp.remote")}</span>
@@ -377,6 +483,17 @@ export const SftpPanel: React.FC = () => {
             className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[11px] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent disabled:opacity-50"
           />
           <button
+            type="button"
+            disabled={!isConnected}
+            title={isBookmarked ? t("sftp.removeBookmark") : t("sftp.addBookmark")}
+            onClick={toggleBookmark}
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-border bg-panel disabled:opacity-40 ${
+              isBookmarked ? "text-warning" : "text-text-muted hover:bg-hover hover:text-text-primary"
+            }`}
+          >
+            <Star className={`h-3 w-3 ${isBookmarked ? "fill-warning" : ""}`} />
+          </button>
+          <button
             type="submit"
             disabled={!isConnected}
             title={t("sftp.goPath")}
@@ -385,6 +502,42 @@ export const SftpPanel: React.FC = () => {
             <CornerDownLeft className="h-3 w-3" />
           </button>
         </form>
+
+        {/* Directory Bookmarks Bar */}
+        {isConnected && bookmarks.length > 0 && (
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-sidebar/60 px-1.5 py-1">
+            {bookmarks.map((bm) => (
+              <div
+                key={bm}
+                className={`group flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] ${
+                  bm === remotePath
+                    ? "border-accent/60 bg-panel text-accent"
+                    : "border-border bg-app text-text-secondary hover:border-text-muted hover:text-text-primary"
+                }`}
+              >
+                <button
+                  type="button"
+                  title={bm}
+                  onClick={() => void loadRemote(bm)}
+                  className="max-w-[110px] truncate"
+                >
+                  {bm}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = bookmarks.filter((x) => x !== bm);
+                    setBookmarks(next);
+                    saveSftpBookmarks(next);
+                  }}
+                  className="hidden text-text-muted hover:text-error group-hover:inline"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {creatingDir && (
           <div className="flex items-center gap-1 border-b border-border bg-app px-2 py-1">

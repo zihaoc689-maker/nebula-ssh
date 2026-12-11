@@ -1,4 +1,5 @@
 import { api, decodeBase64ToBytes } from "./tauri";
+import { clearTerminalLog, feedTerminalLog } from "./terminalLogger";
 
 type OutputSubscriber = (bytes: Uint8Array) => void;
 
@@ -35,6 +36,7 @@ export function ensureGlobalTerminalOutputListener(): void {
       if (removed) entry.totalBytes -= removed.length;
     }
     entry.subscribers.forEach((cb) => cb(bytes));
+    feedTerminalLog(ev.connectionId, bytes);
   });
 }
 
@@ -56,4 +58,5 @@ export function subscribeTerminalOutput(
 
 export function clearTerminalBuffer(connectionId: string): void {
   buffers.delete(connectionId);
+  clearTerminalLog(connectionId);
 }
