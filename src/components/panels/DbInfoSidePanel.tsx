@@ -53,7 +53,7 @@ export const DbInfoSidePanel: React.FC = () => {
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2 font-semibold text-text-primary">
             <span
-              className="inline-flex h-5 items-center rounded-sm px-1.5 text-[10px] font-bold text-white"
+              className="inline-flex h-5 items-center rounded-sm px-1.5 text-[0.625rem] font-bold text-white"
               style={{ backgroundColor: meta.badgeColor }}
             >
               {meta.shortName}
@@ -62,11 +62,11 @@ export const DbInfoSidePanel: React.FC = () => {
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <span className={`h-2 w-2 rounded-full ${stateColor}`} />
-            <span className="text-[11px] capitalize text-text-secondary">{dbTab.state}</span>
+            <span className="text-[0.6875rem] capitalize text-text-secondary">{dbTab.state}</span>
           </div>
         </div>
 
-        <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[11px]">
+        <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[0.6875rem]">
           <dt className="text-text-muted">{t("db.engine")}</dt>
           <dd className="col-span-2 font-medium text-text-primary">
             {meta.name} ({meta.category === "sql" ? t("db.relational") : t("db.nosql")})
@@ -137,7 +137,7 @@ export const DbInfoSidePanel: React.FC = () => {
               <dt className="text-text-muted">{t("env.label")}</dt>
               <dd className="col-span-2">
                 <span
-                  className="inline-block rounded-sm px-1.5 py-0.5 text-[10px] font-bold text-white"
+                  className="inline-block rounded-sm px-1.5 py-0.5 text-[0.625rem] font-bold text-white"
                   style={{ backgroundColor: envMeta.color }}
                 >
                   {envMeta.shortLabel}
@@ -148,7 +148,7 @@ export const DbInfoSidePanel: React.FC = () => {
         </dl>
 
         {dbTab.errorMessage && (
-          <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[11px] text-error">
+          <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[0.6875rem] text-error">
             {dbTab.errorMessage}
           </div>
         )}
@@ -160,7 +160,7 @@ export const DbInfoSidePanel: React.FC = () => {
           <Database className="h-3.5 w-3.5 text-accent" />
           <span>{t("dbPanel.workspaceStatus")}</span>
         </div>
-        <dl className="grid grid-cols-3 gap-y-1.5 text-[11px]">
+        <dl className="grid grid-cols-3 gap-y-1.5 text-[0.6875rem]">
           <dt className="text-text-muted">{t("dbPanel.activeNamespace")}</dt>
           <dd className="col-span-2 truncate font-mono text-text-primary">
             {ctx?.selectedNs || dbTab.database || "-"}
@@ -187,7 +187,7 @@ export const DbInfoSidePanel: React.FC = () => {
             <FileText className="h-3.5 w-3.5 text-accent" />
             <span>{t("sessionModal.notes")}</span>
           </div>
-          <p className="whitespace-pre-wrap text-[11px] text-text-secondary">{savedConn.notes}</p>
+          <p className="whitespace-pre-wrap text-[0.6875rem] text-text-secondary">{savedConn.notes}</p>
         </div>
       )}
 

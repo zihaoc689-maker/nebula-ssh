@@ -84,12 +84,14 @@ export const TopBar: React.FC = () => {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const activeTab = useAppStore((s) => s.getActiveTab());
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
-  const rightPanelTab = useAppStore((s) => s.rightPanelTab);
-  const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
+  const sshRightActiveTop = useAppStore((s) => s.sshRightActiveTop);
+  const sshRightActiveBottom = useAppStore((s) => s.sshRightActiveBottom);
+  const dbRightActiveTop = useAppStore((s) => s.dbRightActiveTop);
+  const dbRightActiveBottom = useAppStore((s) => s.dbRightActiveBottom);
   const settings = useAppStore((s) => s.settings);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
-  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
+  const toggleRightRailItem = useAppStore((s) => s.toggleRightRailItem);
   const openQuickConnect = useAppStore((s) => s.openQuickConnect);
   const openQuickDbConnect = useAppStore((s) => s.openQuickDbConnect);
   const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
@@ -610,18 +612,19 @@ export const TopBar: React.FC = () => {
             title={activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
             onClick={() => {
               if (activeTab?.kind === "database") {
-                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbHistory"), "dbHistory");
+                toggleRightRailItem("db", "dbHistory");
               } else {
-                setRightPanel(!(rightPanelOpen && rightPanelTab === "history"), "history");
+                toggleRightRailItem("ssh", "history");
               }
             }}
             className={`inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs ${
-              rightPanelOpen &&
-              (activeTab?.kind === "database"
-                ? dbRightPanelTab === "dbHistory"
-                : rightPanelTab === "history")
-                ? "bg-hover text-accent"
-                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+              activeTab?.kind === "database"
+                ? dbRightActiveTop === "dbHistory" || dbRightActiveBottom === "dbHistory"
+                  ? "bg-hover text-accent"
+                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
+                : sshRightActiveTop === "history" || sshRightActiveBottom === "history"
+                  ? "bg-hover text-accent"
+                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
             }`}
           >
             <History className="h-3.5 w-3.5" />

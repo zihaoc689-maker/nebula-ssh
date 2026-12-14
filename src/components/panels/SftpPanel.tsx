@@ -510,7 +510,7 @@ export const SftpPanel: React.FC = () => {
           <div className="pointer-events-none absolute inset-1 z-30 flex flex-col items-center justify-center gap-1.5 rounded-md border-2 border-dashed border-accent bg-panel/90 text-center shadow-lg backdrop-blur-sm">
             <Upload className="h-5 w-5 text-accent" />
             <span className="font-semibold text-accent">{t("sftp.dropUploadTitle")}</span>
-            <span className="max-w-[90%] truncate font-mono text-[10.5px] text-text-secondary">
+            <span className="max-w-[90%] truncate font-mono text-[0.6562rem] text-text-secondary">
               {remotePath}
             </span>
           </div>
@@ -522,7 +522,7 @@ export const SftpPanel: React.FC = () => {
               type="button"
               title={t("sftp.followTerminalTip")}
               onClick={() => setSftpFollowTerminal(!sftpFollowTerminal)}
-              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[10px] font-medium ${
+              className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[0.625rem] font-medium ${
                 sftpFollowTerminal
                   ? "bg-accent/20 text-accent ring-1 ring-accent/40"
                   : "bg-app text-text-muted hover:bg-hover hover:text-text-primary"
@@ -583,7 +583,7 @@ export const SftpPanel: React.FC = () => {
             value={isConnected ? remotePathInput : ""}
             onChange={(e) => setRemotePathInput(e.target.value)}
             placeholder={isConnected ? t("sftp.goPath") : t("sftp.noConnection")}
-            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[11px] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent disabled:opacity-50"
+            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[0.6875rem] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent disabled:opacity-50"
           />
           <button
             type="button"
@@ -612,7 +612,7 @@ export const SftpPanel: React.FC = () => {
             {bookmarks.map((bm) => (
               <div
                 key={bm}
-                className={`group flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] ${
+                className={`group flex shrink-0 items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[0.625rem] ${
                   bm === remotePath
                     ? "border-accent/60 bg-panel text-accent"
                     : "border-border bg-app text-text-secondary hover:border-text-muted hover:text-text-primary"
@@ -658,7 +658,7 @@ export const SftpPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => void handleCreateRemoteDir()}
-              className="rounded-sm bg-accent px-2 py-0.5 text-[11px] text-white"
+              className="rounded-sm bg-accent px-2 py-0.5 text-[0.6875rem] text-white"
             >
               {t("common.create")}
             </button>
@@ -674,7 +674,7 @@ export const SftpPanel: React.FC = () => {
               value={remoteFilter}
               onChange={(e) => setRemoteFilter(e.target.value)}
               placeholder={t("sftp.filterPlaceholder")}
-              className="min-w-0 flex-1 bg-transparent text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none"
+              className="min-w-0 flex-1 bg-transparent text-[0.6875rem] text-text-primary placeholder:text-text-muted focus:outline-none"
             />
             {remoteFilter && (
               <button
@@ -689,7 +689,7 @@ export const SftpPanel: React.FC = () => {
         )}
 
         {selectedRemotePaths.length > 0 && isConnected && (
-          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[10.5px]">
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[0.6562rem]">
             <span className="font-medium text-accent">
               {t("sftp.selectedCount", { count: selectedRemotePaths.length })}
             </span>
@@ -783,7 +783,7 @@ export const SftpPanel: React.FC = () => {
                 ) : (
                   <span className="min-w-0 flex-1 truncate text-text-primary">{entry.name}</span>
                 )}
-                <span className="shrink-0 font-mono text-[10px] text-text-muted group-hover:hidden">
+                <span className="shrink-0 font-mono text-[0.625rem] text-text-muted group-hover:hidden">
                   {entry.isDir ? formatOctal(entry.permissions) : formatBytes(entry.size)}
                 </span>
                 <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
@@ -886,7 +886,7 @@ export const SftpPanel: React.FC = () => {
             value={localPathInput}
             onChange={(e) => setLocalPathInput(e.target.value)}
             placeholder={t("sftp.goPath")}
-            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[11px] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent"
+            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-panel px-2 font-mono text-[0.6875rem] text-text-primary placeholder:font-sans placeholder:text-text-muted focus:border-accent"
           />
           <button
             type="submit"
@@ -897,7 +897,7 @@ export const SftpPanel: React.FC = () => {
           </button>
         </form>
         {selectedLocalPaths.length > 0 && isConnected && (
-          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[10.5px]">
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[0.6562rem]">
             <span className="font-medium text-accent">
               {t("sftp.selectedCount", { count: selectedLocalPaths.length })}
             </span>
@@ -950,7 +950,7 @@ export const SftpPanel: React.FC = () => {
                 <File className="h-3.5 w-3.5 shrink-0 text-text-muted" />
               )}
               <span className="min-w-0 flex-1 truncate text-text-primary">{entry.name}</span>
-              <span className="shrink-0 font-mono text-[10px] text-text-muted group-hover:hidden">
+              <span className="shrink-0 font-mono text-[0.625rem] text-text-muted group-hover:hidden">
                 {entry.isDir ? "DIR" : formatBytes(entry.size)}
               </span>
               <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
@@ -982,7 +982,7 @@ export const SftpPanel: React.FC = () => {
       {/* Transfer Queue */}
       <div className="flex h-36 shrink-0 flex-col bg-sidebar">
         <div className="flex h-6 shrink-0 items-center justify-between border-b border-border px-2">
-          <span className="text-[11px] font-semibold text-text-muted">
+          <span className="text-[0.6875rem] font-semibold text-text-muted">
             {t("sftp.transfersTitle", { count: transfers.length })}
           </span>
           {transfers.length > 0 && (
@@ -992,7 +992,7 @@ export const SftpPanel: React.FC = () => {
                 await api.sftpClearFinishedTransfers().catch(() => {});
                 await refreshTransfers();
               }}
-              className="text-[10px] text-text-muted hover:text-text-primary"
+              className="text-[0.625rem] text-text-muted hover:text-text-primary"
             >
               {t("sftp.clearFinished")}
             </button>
@@ -1009,7 +1009,7 @@ export const SftpPanel: React.FC = () => {
             return (
               <div
                 key={tr.id}
-                className="rounded-sm border border-border bg-panel p-1.5 text-[11px]"
+                className="rounded-sm border border-border bg-panel p-1.5 text-[0.6875rem]"
               >
                 <div className="flex items-center justify-between gap-1">
                   <span className="truncate font-medium text-text-primary">
@@ -1060,7 +1060,7 @@ export const SftpPanel: React.FC = () => {
                     style={{ width: `${pct}%` }}
                   />
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[10px] text-text-muted">
+                <div className="mt-1 flex items-center justify-between text-[0.625rem] text-text-muted">
                   <span>
                     {formatBytes(tr.transferredBytes)} / {formatBytes(tr.totalBytes)} ({pct}%)
                   </span>
@@ -1080,7 +1080,7 @@ export const SftpPanel: React.FC = () => {
             );
           })}
           {transfers.length === 0 && (
-            <div className="py-4 text-center text-[11px] text-text-muted">{t("common.none")}</div>
+            <div className="py-4 text-center text-[0.6875rem] text-text-muted">{t("common.none")}</div>
           )}
         </div>
       </div>

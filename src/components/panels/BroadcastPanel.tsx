@@ -50,7 +50,7 @@ export const BroadcastPanel: React.FC = () => {
           <span>{t("broadcast.header")}</span>
         </label>
 
-        <span className="text-[11px] text-text-muted">
+        <span className="text-[0.6875rem] text-text-muted">
           {t("broadcast.selectPanes", {
             selected: activeTab.broadcastPaneIds.length,
             total: activeTab.panes.length,
@@ -81,7 +81,7 @@ export const BroadcastPanel: React.FC = () => {
               <span className="font-medium">
                 #{idx + 1} {pane.title}
               </span>
-              <span className="font-mono text-[10px] text-text-muted">{pane.host}</span>
+              <span className="font-mono text-[0.625rem] text-text-muted">{pane.host}</span>
             </label>
           );
         })}

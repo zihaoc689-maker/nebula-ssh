@@ -173,7 +173,7 @@ export const PortForwardPanel: React.FC = () => {
                     }`}
                   />
                   <span className="truncate font-medium text-text-primary">{fw.rule.name}</span>
-                  <span className="rounded-sm bg-hover px-1 py-0.5 text-[10px] uppercase text-accent">
+                  <span className="rounded-sm bg-hover px-1 py-0.5 text-[0.625rem] uppercase text-accent">
                     {fw.rule.kind === "dynamic" ? "SOCKS5" : fw.rule.kind}
                   </span>
                 </div>
@@ -199,12 +199,12 @@ export const PortForwardPanel: React.FC = () => {
                 </div>
               </div>
 
-              <div className="font-mono text-[11px] text-text-secondary">
+              <div className="font-mono text-[0.6875rem] text-text-secondary">
                 {fw.rule.bindHost}:{fw.rule.bindPort}
                 {fw.rule.kind !== "dynamic" && ` -> ${fw.rule.targetHost}:${fw.rule.targetPort}`}
               </div>
 
-              <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center justify-between text-[0.625rem]">
                 <span
                   className={
                     fw.status === "listening"

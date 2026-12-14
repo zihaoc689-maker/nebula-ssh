@@ -198,6 +198,14 @@ const zhCN = {
   "right.portForward": "端口转发",
   "right.connectionInfo": "连接信息",
   "right.collapse": "折叠右侧面板",
+  "right.activityRail": "右侧工具栏",
+  "right.topZone": "上区",
+  "right.bottomZone": "下区",
+  "right.topZoneShort": "上",
+  "right.bottomZoneShort": "下",
+  "right.dragHint": "可上下拖拽排序或移至上/下分区",
+  "right.resizeWidth": "拖拽调整右侧面板宽度",
+  "right.resizeSplit": "拖拽调整上下板块比例",
 
   // Bottom Panel
   "bottom.history": "命令历史",
@@ -1177,6 +1185,14 @@ const zhTW: Record<I18nKey, string> = {
   "right.portForward": "連接埠轉發",
   "right.connectionInfo": "連線資訊",
   "right.collapse": "摺疊右側面板",
+  "right.activityRail": "右側工具列",
+  "right.topZone": "上區",
+  "right.bottomZone": "下區",
+  "right.topZoneShort": "上",
+  "right.bottomZoneShort": "下",
+  "right.dragHint": "可上下拖曳排序或移至上/下分區",
+  "right.resizeWidth": "拖曳調整右側面板寬度",
+  "right.resizeSplit": "拖曳調整上下板塊比例",
 
   // Bottom Panel
   "bottom.history": "命令歷史",
@@ -2154,6 +2170,14 @@ const en: Record<I18nKey, string> = {
   "right.portForward": "Port Forwarding",
   "right.connectionInfo": "Connection Info",
   "right.collapse": "Collapse Right Panel",
+  "right.activityRail": "Right Activity Bar",
+  "right.topZone": "Top",
+  "right.bottomZone": "Bottom",
+  "right.topZoneShort": "T",
+  "right.bottomZoneShort": "B",
+  "right.dragHint": "Drag up/down to reorder or move between Top/Bottom zones",
+  "right.resizeWidth": "Drag to resize right panel width",
+  "right.resizeSplit": "Drag to adjust top/bottom split",
 
   // Bottom Panel
   "bottom.history": "History",

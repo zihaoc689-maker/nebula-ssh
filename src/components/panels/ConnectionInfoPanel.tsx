@@ -35,13 +35,13 @@ export const ConnectionInfoPanel: React.FC = () => {
                 activePane.state === "disconnected" && Boolean(activePane.statusMessage)
               }
             />
-            <span className="text-[11px] capitalize text-text-secondary">
+            <span className="text-[0.6875rem] capitalize text-text-secondary">
               {activePane.state}
             </span>
           </div>
         </div>
 
-        <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[11px]">
+        <dl className="grid grid-cols-3 gap-y-1.5 pt-1 text-[0.6875rem]">
           {activePane.isLocal ? (
             <>
               <dt className="text-text-muted">{t("local.terminal")}</dt>
@@ -79,7 +79,7 @@ export const ConnectionInfoPanel: React.FC = () => {
         </dl>
 
         {activePane.statusMessage && (
-          <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[11px] text-error">
+          <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[0.6875rem] text-error">
             {activePane.statusMessage}
           </div>
         )}
@@ -93,15 +93,15 @@ export const ConnectionInfoPanel: React.FC = () => {
             <span>{t("connInfo.proxyJumps")}</span>
           </div>
           {activePane.proxyJumps.length === 0 ? (
-            <div className="text-[11px] text-text-muted">{t("connInfo.direct")}</div>
+            <div className="text-[0.6875rem] text-text-muted">{t("connInfo.direct")}</div>
           ) : (
-            <ol className="space-y-1.5 text-[11px]">
+            <ol className="space-y-1.5 text-[0.6875rem]">
               {activePane.proxyJumps.map((hop, idx) => (
                 <li
                   key={`${hop}-${idx}`}
                   className="flex items-center gap-2 rounded-sm bg-panel px-2 py-1 font-mono text-text-primary"
                 >
-                  <span className="rounded-sm bg-accent/20 px-1 text-[10px] text-accent">
+                  <span className="rounded-sm bg-accent/20 px-1 text-[0.625rem] text-accent">
                     #{idx + 1}
                   </span>
                   <span className="truncate">{hop}</span>
@@ -109,7 +109,7 @@ export const ConnectionInfoPanel: React.FC = () => {
                 </li>
               ))}
               <li className="flex items-center gap-2 rounded-sm border border-accent/40 bg-panel px-2 py-1 font-mono text-text-primary">
-                <span className="rounded-sm bg-success/20 px-1 text-[10px] text-success">
+                <span className="rounded-sm bg-success/20 px-1 text-[0.625rem] text-success">
                   →
                 </span>
                 <span className="truncate">

@@ -1,8 +1,6 @@
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Activity,
-  ChevronDown,
-  ChevronUp,
   FolderSync,
   History,
   Info,
@@ -13,7 +11,7 @@ import {
 import { useI18n } from "../../hooks/useI18n";
 import type { I18nKey } from "../../lib/i18n";
 import { useAppStore } from "../../store/useAppStore";
-import type { DbRightPanelTab, RightBottomPanelTab, RightPanelTab } from "../../types";
+import type { DbRightPanelId, RightRailZone, SshRightPanelId } from "../../types";
 import { SftpPanel } from "../panels/SftpPanel";
 import { PortForwardPanel } from "../panels/PortForwardPanel";
 import { ServerMonitorPanel } from "../panels/ServerMonitorPanel";
@@ -23,62 +21,144 @@ import { DbSchemaSidePanel } from "../panels/DbSchemaSidePanel";
 import { DbHistorySidePanel } from "../panels/DbHistorySidePanel";
 import { DbInfoSidePanel } from "../panels/DbInfoSidePanel";
 
-const SSH_TOP_TABS: { id: RightPanelTab; labelKey: I18nKey; icon: React.ReactNode }[] = [
-  { id: "sftp", labelKey: "right.sftp", icon: <FolderSync className="h-3.5 w-3.5 shrink-0" /> },
-  { id: "history", labelKey: "right.history", icon: <History className="h-3.5 w-3.5 shrink-0" /> },
-  {
+type AnyRightPanelId = SshRightPanelId | DbRightPanelId;
+
+interface RailMeta {
+  id: AnyRightPanelId;
+  labelKey: I18nKey;
+  renderIcon: (cls?: string) => React.ReactNode;
+}
+
+const RAIL_META: Record<AnyRightPanelId, RailMeta> = {
+  sftp: {
+    id: "sftp",
+    labelKey: "right.sftp",
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <FolderSync className={cls} />,
+  },
+  history: {
+    id: "history",
+    labelKey: "right.history",
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <History className={cls} />,
+  },
+  connectionInfo: {
     id: "connectionInfo",
     labelKey: "right.connectionInfo",
-    icon: <Info className="h-3.5 w-3.5 shrink-0" />,
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <Info className={cls} />,
   },
-];
-
-const SSH_BOTTOM_TABS: { id: RightBottomPanelTab; labelKey: I18nKey; icon: React.ReactNode }[] = [
-  { id: "monitor", labelKey: "right.monitor", icon: <Activity className="h-3.5 w-3.5 shrink-0" /> },
-  {
+  monitor: {
+    id: "monitor",
+    labelKey: "right.monitor",
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <Activity className={cls} />,
+  },
+  portForward: {
     id: "portForward",
     labelKey: "right.portForward",
-    icon: <Network className="h-3.5 w-3.5 shrink-0" />,
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <Network className={cls} />,
   },
-];
-
-const DB_TABS: { id: DbRightPanelTab; labelKey: I18nKey; icon: React.ReactNode }[] = [
-  {
+  dbSchema: {
     id: "dbSchema",
     labelKey: "right.dbSchema",
-    icon: <TableProperties className="h-3.5 w-3.5 shrink-0" />,
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <TableProperties className={cls} />,
   },
-  {
+  dbHistory: {
     id: "dbHistory",
     labelKey: "right.dbHistory",
-    icon: <History className="h-3.5 w-3.5 shrink-0" />,
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <History className={cls} />,
   },
-  { id: "dbInfo", labelKey: "right.dbInfo", icon: <Info className="h-3.5 w-3.5 shrink-0" /> },
-];
+  dbInfo: {
+    id: "dbInfo",
+    labelKey: "right.dbInfo",
+    renderIcon: (cls = "h-[1.15rem] w-[1.15rem]") => <Info className={cls} />,
+  },
+};
+
+function renderPanelContent(id: AnyRightPanelId): React.ReactNode {
+  switch (id) {
+    case "sftp":
+      return <SftpPanel />;
+    case "history":
+      return <CommandHistoryPanel />;
+    case "connectionInfo":
+      return <ConnectionInfoPanel />;
+    case "monitor":
+      return <ServerMonitorPanel />;
+    case "portForward":
+      return <PortForwardPanel />;
+    case "dbSchema":
+      return <DbSchemaSidePanel />;
+    case "dbHistory":
+      return <DbHistorySidePanel />;
+    case "dbInfo":
+      return <DbInfoSidePanel />;
+  }
+}
+
+interface RailDragState {
+  id: AnyRightPanelId;
+  clientY: number;
+  dropZone: RightRailZone;
+  dropIndex: number;
+}
 
 export const RightPanel: React.FC = () => {
   const { t } = useI18n();
   const asideRef = useRef<HTMLElement>(null);
+  const railRef = useRef<HTMLElement>(null);
+  const topZoneRef = useRef<HTMLDivElement>(null);
+  const bottomZoneRef = useRef<HTMLDivElement>(null);
+  const dividerRef = useRef<HTMLDivElement>(null);
+
   const activeTab = useAppStore((s) => s.getActiveTab());
-  const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
+  const activePane = useAppStore((s) => s.getActivePane());
   const rightPanelWidth = useAppStore((s) => s.rightPanelWidth);
-  const rightPanelTab = useAppStore((s) => s.rightPanelTab);
-  const rightBottomOpen = useAppStore((s) => s.rightBottomOpen);
-  const rightBottomTab = useAppStore((s) => s.rightBottomTab);
-  const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
-  const setRightPanel = useAppStore((s) => s.setRightPanel);
-  const setRightBottomPanel = useAppStore((s) => s.setRightBottomPanel);
-  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
   const setRightPanelWidth = useAppStore((s) => s.setRightPanelWidth);
 
-  const [dragging, setDragging] = useState(false);
-  const [topRatio, setTopRatio] = useState(58);
+  const sshTopItems = useAppStore((s) => s.sshRightTopItems);
+  const sshBottomItems = useAppStore((s) => s.sshRightBottomItems);
+  const sshActiveTop = useAppStore((s) => s.sshRightActiveTop);
+  const sshActiveBottom = useAppStore((s) => s.sshRightActiveBottom);
+
+  const dbTopItems = useAppStore((s) => s.dbRightTopItems);
+  const dbBottomItems = useAppStore((s) => s.dbRightBottomItems);
+  const dbActiveTop = useAppStore((s) => s.dbRightActiveTop);
+  const dbActiveBottom = useAppStore((s) => s.dbRightActiveBottom);
+
+  const toggleRightRailItem = useAppStore((s) => s.toggleRightRailItem);
+  const closeRightZone = useAppStore((s) => s.closeRightZone);
+  const moveRightRailItem = useAppStore((s) => s.moveRightRailItem);
+
+  const transfers = useAppStore((s) => s.transfers);
+  const portForwardsByConn = useAppStore((s) => s.portForwardsByConn);
+
+  const [resizingWidth, setResizingWidth] = useState(false);
+  const [topRatio, setTopRatio] = useState(55);
+  const [dragState, setDragState] = useState<RailDragState | null>(null);
 
   const isDbActive = activeTab?.kind === "database";
+  const mode: "ssh" | "db" = isDbActive ? "db" : "ssh";
+
+  const topItems: AnyRightPanelId[] = isDbActive ? dbTopItems : sshTopItems;
+  const bottomItems: AnyRightPanelId[] = isDbActive ? dbBottomItems : sshBottomItems;
+  const activeTop: AnyRightPanelId | null = isDbActive ? dbActiveTop : sshActiveTop;
+  const activeBottom: AnyRightPanelId | null = isDbActive ? dbActiveBottom : sshActiveBottom;
+
+  const isDrawerOpen = activeTop !== null || activeBottom !== null;
+  const bothOpen = activeTop !== null && activeBottom !== null;
+
+  const runningTransfersCount = useMemo(
+    () => transfers.filter((x) => x.status === "running").length,
+    [transfers]
+  );
+
+  const activeForwardsCount = useMemo(() => {
+    if (!activePane || activePane.isLocal) return 0;
+    const list = portForwardsByConn[activePane.connectionId] ?? [];
+    return list.filter((f) => f.status === "listening").length;
+  }, [activePane, portForwardsByConn]);
 
   const handleWidthDrag = (e: React.MouseEvent) => {
     e.preventDefault();
-    setDragging(true);
+    setResizingWidth(true);
     const startX = e.clientX;
     const startW = rightPanelWidth;
     document.body.style.cursor = "col-resize";
@@ -88,7 +168,7 @@ export const RightPanel: React.FC = () => {
     };
 
     const onMouseUp = () => {
-      setDragging(false);
+      setResizingWidth(false);
       document.body.style.cursor = "";
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
@@ -107,7 +187,7 @@ export const RightPanel: React.FC = () => {
     const onMouseMove = (moveEvent: MouseEvent) => {
       const rect = container.getBoundingClientRect();
       const offsetY = moveEvent.clientY - rect.top;
-      const pct = Math.min(82, Math.max(22, (offsetY / rect.height) * 100));
+      const pct = Math.min(82, Math.max(18, (offsetY / rect.height) * 100));
       setTopRatio(pct);
     };
 
@@ -121,197 +201,297 @@ export const RightPanel: React.FC = () => {
     window.addEventListener("mouseup", onMouseUp);
   };
 
-  return (
-    <div
-      style={{ width: rightPanelOpen ? rightPanelWidth : 0, opacity: rightPanelOpen ? 1 : 0 }}
-      className={`relative flex h-full shrink-0 overflow-hidden ${
-        dragging ? "anim-no-transition" : "anim-panel-x"
-      } ${rightPanelOpen ? "border-l border-border" : "pointer-events-none"}`}
-    >
-      {/* Left-edge resize handle */}
-      {rightPanelOpen && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          title="拖拽调整右侧面板宽度"
-          onMouseDown={handleWidthDrag}
-          className={`absolute bottom-0 left-0 top-0 z-20 w-1.5 cursor-col-resize hover:bg-accent/50 ${
-            dragging ? "bg-accent" : "bg-transparent"
-          }`}
-        />
-      )}
+  const computeDropTarget = (
+    clientY: number,
+    draggedId: AnyRightPanelId
+  ): { dropZone: RightRailZone; dropIndex: number } => {
+    const dividerEl = dividerRef.current;
+    const dividerMidY = dividerEl
+      ? dividerEl.getBoundingClientRect().top + dividerEl.getBoundingClientRect().height / 2
+      : window.innerHeight / 2;
+    const dropZone: RightRailZone = clientY >= dividerMidY ? "bottom" : "top";
+    const zoneEl = dropZone === "top" ? topZoneRef.current : bottomZoneRef.current;
+    if (!zoneEl) return { dropZone, dropIndex: 0 };
 
-      <aside
-        ref={asideRef}
-        style={{ width: rightPanelWidth }}
-        className="flex h-full shrink-0 flex-col bg-panel"
+    const btns = Array.from(zoneEl.querySelectorAll<HTMLElement>("[data-rail-item]")).filter(
+      (el) => el.dataset.railItem !== draggedId
+    );
+    let dropIndex = btns.length;
+    for (let i = 0; i < btns.length; i++) {
+      const r = btns[i]!.getBoundingClientRect();
+      if (clientY < r.top + r.height / 2) {
+        dropIndex = i;
+        break;
+      }
+    }
+    return { dropZone, dropIndex };
+  };
+
+  const handleRailItemMouseDown = (
+    e: React.MouseEvent,
+    id: AnyRightPanelId,
+    zone: RightRailZone
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let isDragging = false;
+    let latestTarget: { dropZone: RightRailZone; dropIndex: number } = {
+      dropZone: zone,
+      dropIndex: 0,
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
+      if (!isDragging && dist >= 5) {
+        isDragging = true;
+        document.body.style.cursor = "grabbing";
+      }
+      if (isDragging) {
+        latestTarget = computeDropTarget(moveEvent.clientY, id);
+        setDragState({
+          id,
+          clientY: moveEvent.clientY,
+          dropZone: latestTarget.dropZone,
+          dropIndex: latestTarget.dropIndex,
+        });
+      }
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+      if (isDragging) {
+        setDragState(null);
+        moveRightRailItem(mode, id, latestTarget.dropZone, latestTarget.dropIndex);
+      } else {
+        toggleRightRailItem(mode, id);
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
+
+  const renderBadge = (id: AnyRightPanelId) => {
+    if (id === "sftp" && runningTransfersCount > 0) {
+      return (
+        <span className="absolute bottom-1 right-1 flex h-3.5 min-w-[0.875rem] items-center justify-center rounded-full bg-accent px-0.5 font-mono text-[0.55rem] font-bold leading-none text-white shadow-sm">
+          {runningTransfersCount}
+        </span>
+      );
+    }
+    if (id === "portForward" && activeForwardsCount > 0) {
+      return (
+        <span className="absolute bottom-1 right-1 flex h-3.5 min-w-[0.875rem] items-center justify-center rounded-full bg-success px-0.5 font-mono text-[0.55rem] font-bold leading-none text-app shadow-sm">
+          {activeForwardsCount}
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderRailZone = (zone: RightRailZone, items: AnyRightPanelId[], activeId: AnyRightPanelId | null) => {
+    const isDropZone = dragState?.dropZone === zone;
+    const filteredForDrop = dragState ? items.filter((x) => x !== dragState.id) : items;
+
+    return (
+      <div
+        ref={zone === "top" ? topZoneRef : bottomZoneRef}
+        className={`relative flex min-h-0 flex-1 flex-col items-center gap-1.5 px-1 py-2 transition-colors ${
+          isDropZone ? "bg-accent/10" : ""
+        }`}
       >
-        {isDbActive ? (
-          /* Database Mode: Full-height 3 spacious tabs */
-          <>
-            <div className="flex min-h-[36px] shrink-0 items-center justify-between gap-1 border-b border-border bg-sidebar px-1.5 py-1">
-              <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
-                {DB_TABS.map((tabItem) => {
-                  const active = dbRightPanelTab === tabItem.id;
-                  const label = t(tabItem.labelKey);
-                  return (
-                    <button
-                      key={tabItem.id}
-                      type="button"
-                      title={label}
-                      onClick={() => setDbRightPanel(true, tabItem.id)}
-                      className={`relative flex min-w-0 shrink items-center gap-1 rounded-sm px-2 py-1 text-xs font-medium ${
-                        active
-                          ? "bg-panel text-text-primary"
-                          : "text-text-secondary hover:bg-hover hover:text-text-primary"
-                      }`}
-                    >
-                      {tabItem.icon}
-                      <span className="truncate">{label}</span>
-                      {active && (
-                        <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-accent" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+        {dragState && (
+          <span className="pointer-events-none mb-0.5 rounded-sm bg-panel/90 px-1 py-0.5 text-[0.5625rem] font-medium text-text-muted">
+            {zone === "top" ? t("right.topZone") : t("right.bottomZone")}
+          </span>
+        )}
+
+        {items.length === 0 && (
+          <div
+            className={`flex h-9 w-9 items-center justify-center rounded-md border border-dashed text-[0.5625rem] text-text-muted transition-colors ${
+              isDropZone ? "border-accent bg-accent/15 text-accent" : "border-border/60 opacity-50"
+            }`}
+            title={t("right.dragHint")}
+          >
+            {zone === "top" ? t("right.topZoneShort") : t("right.bottomZoneShort")}
+          </div>
+        )}
+
+        {items.map((id) => {
+          const meta = RAIL_META[id];
+          const label = t(meta.labelKey);
+          const isActive = activeId === id;
+          const isBeingDragged = dragState?.id === id;
+          const idxInFiltered = filteredForDrop.indexOf(id);
+          const showInsertBefore =
+            isDropZone && !isBeingDragged && dragState?.dropIndex === idxInFiltered;
+
+          return (
+            <React.Fragment key={id}>
+              {showInsertBefore && (
+                <div className="h-[2px] w-7 rounded-full bg-accent shadow-sm" />
+              )}
               <button
                 type="button"
-                title={t("right.collapse")}
-                onClick={() => setRightPanel(false)}
-                className="shrink-0 rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
+                data-rail-item={id}
+                title={`${label} · ${t("right.dragHint")}`}
+                onMouseDown={(e) => handleRailItemMouseDown(e, id, zone)}
+                className={`group relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[7px] transition-all ${
+                  isBeingDragged
+                    ? "scale-90 opacity-35"
+                    : isActive
+                      ? "bg-panel text-text-primary shadow-sm ring-1 ring-border/80"
+                      : "text-text-muted hover:bg-hover/70 hover:text-text-primary"
+                }`}
               >
-                <X className="h-3.5 w-3.5" />
+                {isActive && !isBeingDragged && (
+                  <span className="absolute bottom-1.5 right-0 top-1.5 w-[2.5px] rounded-l-full bg-accent" />
+                )}
+                {meta.renderIcon(
+                  `h-[1.15rem] w-[1.15rem] transition-colors ${
+                    isActive ? "text-accent" : "group-hover:text-text-primary"
+                  }`
+                )}
+                {renderBadge(id)}
               </button>
-            </div>
+            </React.Fragment>
+          );
+        })}
 
-            <div className="min-h-0 flex-1 overflow-hidden">
-              {rightPanelOpen && dbRightPanelTab === "dbSchema" && <DbSchemaSidePanel />}
-              {rightPanelOpen && dbRightPanelTab === "dbHistory" && <DbHistorySidePanel />}
-              {rightPanelOpen && dbRightPanelTab === "dbInfo" && <DbInfoSidePanel />}
-            </div>
-          </>
-        ) : (
-          /* SSH Mode: Vertical Top (SFTP / History / Info) + Bottom (Monitor / Port Forward) */
-          <>
-            {/* Top Area */}
-            <div
-              style={{ height: rightBottomOpen ? `${topRatio}%` : undefined }}
-              className="flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
-              <div className="flex min-h-[36px] shrink-0 items-center justify-between gap-1 border-b border-border bg-sidebar px-1.5 py-1">
-                <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
-                  {SSH_TOP_TABS.map((tabItem) => {
-                    const active = rightPanelTab === tabItem.id;
-                    const label = t(tabItem.labelKey);
-                    return (
-                      <button
-                        key={tabItem.id}
-                        type="button"
-                        title={label}
-                        onClick={() => setRightPanel(true, tabItem.id)}
-                        className={`relative flex min-w-0 shrink items-center gap-1 rounded-sm px-2 py-1 text-xs font-medium ${
-                          active
-                            ? "bg-panel text-text-primary"
-                            : "text-text-secondary hover:bg-hover hover:text-text-primary"
-                        }`}
-                      >
-                        {tabItem.icon}
-                        <span className="truncate">{label}</span>
-                        {active && (
-                          <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-accent" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  title={t("right.collapse")}
-                  onClick={() => setRightPanel(false)}
-                  className="shrink-0 rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-hidden">
-                {rightPanelOpen && rightPanelTab === "sftp" && <SftpPanel />}
-                {rightPanelOpen && rightPanelTab === "history" && <CommandHistoryPanel />}
-                {rightPanelOpen && rightPanelTab === "connectionInfo" && <ConnectionInfoPanel />}
-              </div>
-            </div>
-
-            {/* Draggable Horizontal Splitter */}
-            {rightBottomOpen && (
-              <div
-                role="separator"
-                aria-orientation="horizontal"
-                title="拖拽调整上下区域比例"
-                onMouseDown={handleVerticalSplitDrag}
-                className="group relative h-1.5 shrink-0 cursor-row-resize border-y border-border bg-sidebar hover:bg-accent/30"
-              >
-                <div className="mx-auto mt-[1px] h-0.5 w-8 rounded-full bg-text-muted/40 group-hover:bg-accent" />
-              </div>
-            )}
-
-            {/* Bottom Area: Real-time Monitor & Port Forwarding */}
-            <div
-              style={{ height: rightBottomOpen ? `${100 - topRatio}%` : undefined }}
-              className={`flex shrink-0 flex-col overflow-hidden ${
-                rightBottomOpen ? "min-h-0" : "border-t border-border"
-              }`}
-            >
-              <div className="flex min-h-[34px] shrink-0 items-center justify-between gap-1 border-b border-border bg-sidebar px-1.5 py-1">
-                <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden">
-                  {SSH_BOTTOM_TABS.map((tabItem) => {
-                    const active = rightBottomOpen && rightBottomTab === tabItem.id;
-                    const label = t(tabItem.labelKey);
-                    return (
-                      <button
-                        key={tabItem.id}
-                        type="button"
-                        title={label}
-                        onClick={() => setRightBottomPanel(true, tabItem.id)}
-                        className={`relative flex min-w-0 shrink items-center gap-1 rounded-sm px-2 py-1 text-xs font-medium ${
-                          active
-                            ? "bg-panel text-text-primary"
-                            : "text-text-secondary hover:bg-hover hover:text-text-primary"
-                        }`}
-                      >
-                        {tabItem.icon}
-                        <span className="truncate">{label}</span>
-                        {active && (
-                          <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-accent" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  title={rightBottomOpen ? t("bottom.collapse") : t("right.monitor")}
-                  onClick={() => setRightBottomPanel(!rightBottomOpen)}
-                  className="shrink-0 rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
-                >
-                  {rightBottomOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              </div>
-
-              {rightBottomOpen && (
-                <div className="min-h-0 flex-1 overflow-hidden">
-                  {rightPanelOpen && rightBottomTab === "monitor" && <ServerMonitorPanel />}
-                  {rightPanelOpen && rightBottomTab === "portForward" && <PortForwardPanel />}
-                </div>
-              )}
-            </div>
-          </>
+        {isDropZone && dragState && dragState.dropIndex >= filteredForDrop.length && (
+          <div className="h-[2px] w-7 rounded-full bg-accent shadow-sm" />
         )}
-      </aside>
+      </div>
+    );
+  };
+
+  const renderPanelHeader = (id: AnyRightPanelId, zone: RightRailZone) => {
+    const meta = RAIL_META[id];
+    const label = t(meta.labelKey);
+    return (
+      <div className="flex min-h-[2.25rem] shrink-0 items-center justify-between gap-1.5 border-b border-border bg-sidebar px-2.5 py-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="shrink-0 text-accent">{meta.renderIcon("h-[0.95rem] w-[0.95rem]")}</span>
+          <span className="truncate text-xs font-semibold text-text-primary">{label}</span>
+        </div>
+        <button
+          type="button"
+          title={t("right.collapse")}
+          onClick={() => closeRightZone(mode, zone)}
+          className="shrink-0 rounded-sm p-1 text-text-muted hover:bg-hover hover:text-text-primary"
+        >
+          <X className="h-[0.9rem] w-[0.9rem]" />
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex h-full shrink-0">
+      {/* Resizable Sliding Drawer (0, 1, or 2 stacked panels) */}
+      <div
+        style={{ width: isDrawerOpen ? rightPanelWidth : 0, opacity: isDrawerOpen ? 1 : 0 }}
+        className={`relative flex h-full shrink-0 overflow-hidden ${
+          resizingWidth ? "anim-no-transition" : "anim-panel-x"
+        } ${isDrawerOpen ? "border-l border-border" : "pointer-events-none"}`}
+      >
+        {isDrawerOpen && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title={t("right.resizeWidth")}
+            onMouseDown={handleWidthDrag}
+            className={`absolute bottom-0 left-0 top-0 z-20 w-1.5 cursor-col-resize hover:bg-accent/50 ${
+              resizingWidth ? "bg-accent" : "bg-transparent"
+            }`}
+          />
+        )}
+
+        <aside
+          ref={asideRef}
+          style={{ width: rightPanelWidth }}
+          className="flex h-full shrink-0 flex-col bg-panel"
+        >
+          {activeTop !== null && (
+            <div
+              style={{ height: bothOpen ? `${topRatio}%` : "100%" }}
+              className="flex min-h-0 flex-col overflow-hidden"
+            >
+              {renderPanelHeader(activeTop, "top")}
+              <div className="min-h-0 flex-1 overflow-hidden">{renderPanelContent(activeTop)}</div>
+            </div>
+          )}
+
+          {bothOpen && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              title={t("right.resizeSplit")}
+              onMouseDown={handleVerticalSplitDrag}
+              className="group relative h-1.5 shrink-0 cursor-row-resize border-y border-border bg-sidebar hover:bg-accent/30"
+            >
+              <div className="mx-auto mt-[1px] h-0.5 w-8 rounded-full bg-text-muted/40 group-hover:bg-accent" />
+            </div>
+          )}
+
+          {activeBottom !== null && (
+            <div
+              style={{ height: bothOpen ? `${100 - topRatio}%` : "100%" }}
+              className="flex min-h-0 flex-col overflow-hidden"
+            >
+              {renderPanelHeader(activeBottom, "bottom")}
+              <div className="min-h-0 flex-1 overflow-hidden">
+                {renderPanelContent(activeBottom)}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* VS Code-style Vertical Activity Rail (Top Zone + Divider + Bottom Zone) */}
+      <nav
+        ref={railRef}
+        aria-label={t("right.activityRail")}
+        className="relative flex w-[2.75rem] shrink-0 select-none flex-col border-l border-border bg-sidebar"
+      >
+        {renderRailZone("top", topItems, activeTop)}
+
+        <div
+          ref={dividerRef}
+          className="mx-2 my-0.5 flex shrink-0 items-center justify-center py-1"
+          title={t("right.dragHint")}
+        >
+          <div
+            className={`h-px w-full transition-colors ${
+              dragState ? "bg-accent/70" : "bg-border"
+            }`}
+          />
+        </div>
+
+        {renderRailZone("bottom", bottomItems, activeBottom)}
+
+        {/* Floating drag ghost */}
+        {dragState && railRef.current && (
+          <div
+            style={{
+              top: Math.max(
+                4,
+                Math.min(
+                  railRef.current.clientHeight - 40,
+                  dragState.clientY - railRef.current.getBoundingClientRect().top - 18
+                )
+              ),
+            }}
+            className="pointer-events-none absolute left-1 z-30 flex h-9 w-9 items-center justify-center rounded-[7px] border border-accent bg-panel text-accent shadow-lg"
+          >
+            {RAIL_META[dragState.id].renderIcon("h-[1.15rem] w-[1.15rem]")}
+          </div>
+        )}
+      </nav>
     </div>
   );
 };

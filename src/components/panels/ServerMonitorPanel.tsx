@@ -94,7 +94,7 @@ const RingGauge: React.FC<RingGaugeProps> = ({
       title={tooltip}
       className="flex min-w-0 flex-col items-center rounded-md border border-border/70 bg-panel/45 px-1.5 py-2"
     >
-      <div className="relative flex h-[64px] w-[64px] items-center justify-center">
+      <div className="relative flex h-[4rem] w-[4rem] items-center justify-center">
         <svg viewBox="0 0 68 68" className="h-full w-full -rotate-90">
           <circle
             cx="34"
@@ -117,16 +117,16 @@ const RingGauge: React.FC<RingGaugeProps> = ({
             style={{ transition: "stroke-dashoffset 300ms ease, stroke 300ms ease" }}
           />
         </svg>
-        <span className="absolute font-mono text-[11.5px] font-semibold text-text-primary">
+        <span className="absolute font-mono text-[0.7188rem] font-semibold text-text-primary">
           {displayValue}
         </span>
       </div>
 
-      <div className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-text-primary">
+      <div className="mt-1.5 flex items-center gap-1 text-[0.6875rem] font-medium text-text-primary">
         <span className="text-accent">{icon}</span>
         <span className="truncate">{label}</span>
       </div>
-      <div className="mt-0.5 w-full truncate text-center font-mono text-[9.5px] text-text-muted">
+      <div className="mt-0.5 w-full truncate text-center font-mono text-[0.5938rem] text-text-muted">
         {subText}
       </div>
     </div>
@@ -240,7 +240,7 @@ export const ServerMonitorPanel: React.FC = () => {
             type="button"
             title={autoRefresh ? t("monitor.pause") : t("monitor.resume")}
             onClick={() => setAutoRefresh((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10.5px] ${
+            className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[0.6562rem] ${
               autoRefresh
                 ? "border-accent/50 bg-accent/15 text-accent"
                 : "border-border bg-app text-text-muted hover:text-text-primary"
@@ -263,7 +263,7 @@ export const ServerMonitorPanel: React.FC = () => {
 
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2.5">
         {error && (
-          <div className="rounded-md border border-error/40 bg-error/10 px-2 py-1.5 text-[11px] text-error">
+          <div className="rounded-md border border-error/40 bg-error/10 px-2 py-1.5 text-[0.6875rem] text-error">
             {error}
           </div>
         )}
@@ -275,11 +275,11 @@ export const ServerMonitorPanel: React.FC = () => {
               <Server className="h-3.5 w-3.5 shrink-0 text-accent" />
               <span className="truncate">{metrics?.hostname || activePane.host}</span>
             </div>
-            <span className="shrink-0 font-mono text-[10px] text-text-muted">
+            <span className="shrink-0 font-mono text-[0.625rem] text-text-muted">
               {t("monitor.uptime")}: {formatUptime(metrics?.uptimeSecs ?? 0)}
             </span>
           </div>
-          <div className="mt-0.5 truncate font-mono text-[10px] text-text-muted">
+          <div className="mt-0.5 truncate font-mono text-[0.625rem] text-text-muted">
             {metrics?.osInfo || t("common.loading")}
           </div>
         </div>
@@ -350,7 +350,7 @@ export const ServerMonitorPanel: React.FC = () => {
                 />
               </svg>
             )}
-            <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-text-muted">
+            <div className="flex items-center justify-between gap-2 font-mono text-[0.625rem] text-text-muted">
               <span className="truncate">{t("monitor.loadAvg")}</span>
               <span className="shrink-0">
                 {metrics
@@ -359,7 +359,7 @@ export const ServerMonitorPanel: React.FC = () => {
               </span>
             </div>
             {metrics && metrics.swapTotalMb > 0 && (
-              <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-text-muted">
+              <div className="flex items-center justify-between gap-2 font-mono text-[0.625rem] text-text-muted">
                 <span>Swap</span>
                 <span>
                   {swapPct.toFixed(0)}% ({formatMbCompact(metrics.swapUsedMb)} /{" "}
@@ -372,29 +372,29 @@ export const ServerMonitorPanel: React.FC = () => {
 
         {/* Compact Network Throughput */}
         <div className="rounded-md border border-border bg-app p-2">
-          <div className="mb-1.5 text-[11px] font-medium text-text-primary">
+          <div className="mb-1.5 text-[0.6875rem] font-medium text-text-primary">
             {t("monitor.network")}
           </div>
-          <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+          <div className="grid grid-cols-2 gap-1.5 font-mono text-[0.6875rem]">
             <div className="rounded-sm bg-panel px-2 py-1">
-              <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center justify-between text-[0.625rem]">
                 <span className="inline-flex items-center gap-0.5 text-success">
                   <ArrowDownToLine className="h-2.5 w-2.5" />
                   RX
                 </span>
-                <span className="text-[9.5px] text-text-muted">
+                <span className="text-[0.5938rem] text-text-muted">
                   {formatBytesTotal(metrics?.netRxBytes ?? 0)}
                 </span>
               </div>
               <div className="mt-0.5 font-semibold text-text-primary">{formatRate(netRate.rx)}</div>
             </div>
             <div className="rounded-sm bg-panel px-2 py-1">
-              <div className="flex items-center justify-between text-[10px]">
+              <div className="flex items-center justify-between text-[0.625rem]">
                 <span className="inline-flex items-center gap-0.5 text-accent">
                   <ArrowUpFromLine className="h-2.5 w-2.5" />
                   TX
                 </span>
-                <span className="text-[9.5px] text-text-muted">
+                <span className="text-[0.5938rem] text-text-muted">
                   {formatBytesTotal(metrics?.netTxBytes ?? 0)}
                 </span>
               </div>
@@ -409,7 +409,7 @@ export const ServerMonitorPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => setShowDisks((v) => !v)}
-              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-text-primary hover:bg-hover/50"
+              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[0.6875rem] font-medium text-text-primary hover:bg-hover/50"
             >
               <span className="inline-flex items-center gap-1.5">
                 <HardDrive className="h-3 w-3 text-accent" />
@@ -427,7 +427,7 @@ export const ServerMonitorPanel: React.FC = () => {
               <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
                 {metrics.disks.map((d) => (
                   <div key={d.mount} className="space-y-0.5">
-                    <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                    <div className="flex items-center justify-between gap-2 font-mono text-[0.625rem]">
                       <span className="truncate text-text-primary" title={d.mount}>
                         {d.mount}
                       </span>
@@ -457,7 +457,7 @@ export const ServerMonitorPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => setShowProcs((v) => !v)}
-              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11px] font-medium text-text-primary hover:bg-hover/50"
+              className="flex w-full items-center justify-between px-2.5 py-1.5 text-[0.6875rem] font-medium text-text-primary hover:bg-hover/50"
             >
               <span className="inline-flex items-center gap-1.5">
                 <Cpu className="h-3 w-3 text-accent" />
@@ -476,19 +476,19 @@ export const ServerMonitorPanel: React.FC = () => {
                 {metrics.topProcesses.map((p) => (
                   <div
                     key={p.pid}
-                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1 font-mono text-[10px]"
+                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1 font-mono text-[0.625rem]"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-medium text-text-primary" title={p.command}>
                         {p.command}
                       </div>
-                      <div className="text-[9.5px] text-text-muted">
+                      <div className="text-[0.5938rem] text-text-muted">
                         PID {p.pid} · {p.user}
                       </div>
                     </div>
                     <div className="shrink-0 text-right">
                       <div className="text-accent">{p.cpuPercent.toFixed(1)}% CPU</div>
-                      <div className="text-[9.5px] text-text-muted">{p.memPercent.toFixed(1)}% MEM</div>
+                      <div className="text-[0.5938rem] text-text-muted">{p.memPercent.toFixed(1)}% MEM</div>
                     </div>
                     {connId && p.pid > 1 && (
                       <button

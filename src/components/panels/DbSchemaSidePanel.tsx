@@ -36,18 +36,18 @@ export const DbSchemaSidePanel: React.FC = () => {
             <span>{t("dbPanel.redisKeyMeta")}</span>
           </div>
           {!redisDetail ? (
-            <div className="py-4 text-center text-[11px] text-text-muted">
+            <div className="py-4 text-center text-[0.6875rem] text-text-muted">
               {t("dbPanel.selectObjectHint")}
             </div>
           ) : (
-            <dl className="select-text grid grid-cols-3 gap-y-2 text-[11px]">
+            <dl className="select-text grid grid-cols-3 gap-y-2 text-[0.6875rem]">
               <dt className="text-text-muted">Key</dt>
               <dd className="col-span-2 break-all font-mono text-text-primary">
                 {redisDetail.key}
               </dd>
               <dt className="text-text-muted">{t("db.type")}</dt>
               <dd className="col-span-2">
-                <span className="rounded-sm bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-accent">
+                <span className="rounded-sm bg-accent/15 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold uppercase text-accent">
                   {redisDetail.keyType}
                 </span>
               </dd>
@@ -77,18 +77,18 @@ export const DbSchemaSidePanel: React.FC = () => {
               </span>
             </div>
             {columns.length > 0 && (
-              <span className="shrink-0 rounded-sm bg-panel px-1.5 py-0.5 font-mono text-[10px] text-text-muted">
+              <span className="shrink-0 rounded-sm bg-panel px-1.5 py-0.5 font-mono text-[0.625rem] text-text-muted">
                 {columns.length}
               </span>
             )}
           </div>
 
           {!selectedObj ? (
-            <div className="py-8 text-center text-[11px] text-text-muted">
+            <div className="py-8 text-center text-[0.6875rem] text-text-muted">
               {t("dbPanel.selectObjectHint")}
             </div>
           ) : columns.length === 0 ? (
-            <div className="py-8 text-center text-[11px] text-text-muted">
+            <div className="py-8 text-center text-[0.6875rem] text-text-muted">
               <Layers className="mx-auto mb-1.5 h-4 w-4 opacity-50" />
               {t("dbPanel.noColumnsInfo")}
             </div>
@@ -103,9 +103,9 @@ export const DbSchemaSidePanel: React.FC = () => {
                     className="group flex items-center justify-between gap-1.5 rounded-sm bg-panel/80 px-2 py-1.5 hover:bg-hover"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1 font-mono text-[11px] font-medium text-text-primary">
+                      <div className="flex items-center gap-1 font-mono text-[0.6875rem] font-medium text-text-primary">
                         {isPk && (
-                          <span className="rounded-sm bg-warning/20 px-1 text-[9px] font-bold text-warning">
+                          <span className="rounded-sm bg-warning/20 px-1 text-[0.5625rem] font-bold text-warning">
                             PK
                           </span>
                         )}
@@ -113,7 +113,7 @@ export const DbSchemaSidePanel: React.FC = () => {
                           {col.name}
                         </span>
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-text-muted">
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[0.625rem] text-text-muted">
                         <span className="truncate text-accent/90">{col.dataType}</span>
                         {!col.nullable && <span>NOT NULL</span>}
                         {col.defaultValue != null && (

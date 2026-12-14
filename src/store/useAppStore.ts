@@ -16,6 +16,7 @@ import type {
   DbConnection,
   DbGroup,
   DbQueryHistoryItem,
+  DbRightPanelId,
   DbRightPanelTab,
   DbSecretInput,
   DbWorkspaceContext,
@@ -27,11 +28,13 @@ import type {
   RemoteEditorState,
   RightBottomPanelTab,
   RightPanelTab,
+  RightRailZone,
   Session,
   SessionGroup,
   SessionSecretInput,
   Snippet,
   SplitDirection,
+  SshRightPanelId,
   TerminalPaneModel,
   TransferTask,
   UpdateCheckResult,
@@ -169,6 +172,14 @@ interface AppStoreState {
   rightBottomOpen: boolean;
   rightBottomTab: RightBottomPanelTab;
   dbRightPanelTab: DbRightPanelTab;
+  sshRightTopItems: SshRightPanelId[];
+  sshRightBottomItems: SshRightPanelId[];
+  sshRightActiveTop: SshRightPanelId | null;
+  sshRightActiveBottom: SshRightPanelId | null;
+  dbRightTopItems: DbRightPanelId[];
+  dbRightBottomItems: DbRightPanelId[];
+  dbRightActiveTop: DbRightPanelId | null;
+  dbRightActiveBottom: DbRightPanelId | null;
   bottomPanelOpen: boolean;
   bottomPanelHeight: number;
   bottomPanelTab: BottomPanelTab;
@@ -338,6 +349,14 @@ interface AppStoreState {
   setRightPanel: (open: boolean, tab?: RightPanelTab) => void;
   setRightBottomPanel: (open: boolean, tab?: RightBottomPanelTab) => void;
   setRightPanelWidth: (width: number) => void;
+  toggleRightRailItem: (mode: "ssh" | "db", id: SshRightPanelId | DbRightPanelId) => void;
+  closeRightZone: (mode: "ssh" | "db", zone: RightRailZone) => void;
+  moveRightRailItem: (
+    mode: "ssh" | "db",
+    id: SshRightPanelId | DbRightPanelId,
+    targetZone: RightRailZone,
+    targetIndex: number
+  ) => void;
   setBottomPanel: (open: boolean, tab?: BottomPanelTab) => void;
   setBottomPanelHeight: (height: number) => void;
   setSftpFollowTerminal: (follow: boolean) => void;
@@ -370,6 +389,108 @@ interface AppStoreState {
   // Selectors
   getActiveTab: () => WorkspaceTab | null;
   getActivePane: () => TerminalPaneModel | null;
+}
+
+const RIGHT_RAIL_LAYOUT_KEY = "nebula-ssh:right-rail-layout-v1";
+const ALL_SSH_RIGHT_IDS: SshRightPanelId[] = [
+  "sftp",
+  "history",
+  "connectionInfo",
+  "monitor",
+  "portForward",
+];
+const ALL_DB_RIGHT_IDS: DbRightPanelId[] = ["dbSchema", "dbHistory", "dbInfo"];
+
+interface RightRailLayoutPersisted {
+  sshRightTopItems: SshRightPanelId[];
+  sshRightBottomItems: SshRightPanelId[];
+  dbRightTopItems: DbRightPanelId[];
+  dbRightBottomItems: DbRightPanelId[];
+}
+
+function normalizeRailZones<T extends string>(
+  allIds: T[],
+  topRaw: unknown,
+  bottomRaw: unknown,
+  defaultTop: T[],
+  defaultBottom: T[]
+): { top: T[]; bottom: T[] } {
+  if (!Array.isArray(topRaw) || !Array.isArray(bottomRaw)) {
+    return { top: [...defaultTop], bottom: [...defaultBottom] };
+  }
+  const allowed = new Set<string>(allIds);
+  const seen = new Set<string>();
+  const top: T[] = [];
+  const bottom: T[] = [];
+  for (const item of topRaw) {
+    if (typeof item === "string" && allowed.has(item) && !seen.has(item)) {
+      seen.add(item);
+      top.push(item as T);
+    }
+  }
+  for (const item of bottomRaw) {
+    if (typeof item === "string" && allowed.has(item) && !seen.has(item)) {
+      seen.add(item);
+      bottom.push(item as T);
+    }
+  }
+  // Ensure any newly introduced panel IDs are always present
+  for (const id of allIds) {
+    if (!seen.has(id)) {
+      if (defaultBottom.includes(id)) bottom.push(id);
+      else top.push(id);
+    }
+  }
+  return { top, bottom };
+}
+
+function loadRightRailLayout(): RightRailLayoutPersisted {
+  const defaultSshTop: SshRightPanelId[] = ["sftp", "history", "connectionInfo"];
+  const defaultSshBottom: SshRightPanelId[] = ["monitor", "portForward"];
+  const defaultDbTop: DbRightPanelId[] = ["dbSchema", "dbHistory"];
+  const defaultDbBottom: DbRightPanelId[] = ["dbInfo"];
+  try {
+    const raw = localStorage.getItem(RIGHT_RAIL_LAYOUT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<RightRailLayoutPersisted>;
+      const ssh = normalizeRailZones(
+        ALL_SSH_RIGHT_IDS,
+        parsed.sshRightTopItems,
+        parsed.sshRightBottomItems,
+        defaultSshTop,
+        defaultSshBottom
+      );
+      const db = normalizeRailZones(
+        ALL_DB_RIGHT_IDS,
+        parsed.dbRightTopItems,
+        parsed.dbRightBottomItems,
+        defaultDbTop,
+        defaultDbBottom
+      );
+      return {
+        sshRightTopItems: ssh.top,
+        sshRightBottomItems: ssh.bottom,
+        dbRightTopItems: db.top,
+        dbRightBottomItems: db.bottom,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    sshRightTopItems: defaultSshTop,
+    sshRightBottomItems: defaultSshBottom,
+    dbRightTopItems: defaultDbTop,
+    dbRightBottomItems: defaultDbBottom,
+  };
+}
+
+function saveRightRailLayout(layout: RightRailLayoutPersisted) {
+  try {
+    localStorage.setItem(RIGHT_RAIL_LAYOUT_KEY, JSON.stringify(layout));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function getAnimDurationMs(settings: AppSettings): number {
@@ -429,9 +550,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   rightPanelOpen: false,
   rightPanelWidth: 360,
   rightPanelTab: "sftp",
-  rightBottomOpen: true,
+  rightBottomOpen: false,
   rightBottomTab: "monitor",
   dbRightPanelTab: "dbSchema",
+  ...loadRightRailLayout(),
+  sshRightActiveTop: null,
+  sshRightActiveBottom: null,
+  dbRightActiveTop: null,
+  dbRightActiveBottom: null,
   bottomPanelOpen: false,
   bottomPanelHeight: 220,
   bottomPanelTab: "broadcast",
@@ -1064,10 +1190,32 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setDbRightPanel: (open, tab) =>
-    set((s) => ({
-      rightPanelOpen: open,
-      dbRightPanelTab: tab ?? s.dbRightPanelTab,
-    })),
+    set((s) => {
+      if (!open) {
+        if (!tab) {
+          return {
+            dbRightActiveTop: null,
+            dbRightActiveBottom: null,
+            rightPanelOpen: false,
+          };
+        }
+        const nextTop = s.dbRightActiveTop === tab ? null : s.dbRightActiveTop;
+        const nextBottom = s.dbRightActiveBottom === tab ? null : s.dbRightActiveBottom;
+        return {
+          dbRightActiveTop: nextTop,
+          dbRightActiveBottom: nextBottom,
+          rightPanelOpen: nextTop !== null || nextBottom !== null,
+        };
+      }
+      const target = tab ?? s.dbRightPanelTab;
+      const inBottom = s.dbRightBottomItems.includes(target);
+      return {
+        rightPanelOpen: true,
+        dbRightPanelTab: target,
+        dbRightActiveTop: inBottom ? s.dbRightActiveTop : target,
+        dbRightActiveBottom: inBottom ? target : s.dbRightActiveBottom,
+      };
+    }),
 
   setDbWorkspaceCtx: (tabId, ctx) =>
     set((s) => ({
@@ -2119,17 +2267,230 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ sidebarWidth: Math.min(520, Math.max(180, Math.round(width))) }),
 
   setRightPanel: (open, tab) =>
-    set((s) => ({
-      rightPanelOpen: open,
-      rightPanelTab: tab ?? s.rightPanelTab,
-    })),
+    set((s) => {
+      const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
+      const isDb = activeTab?.kind === "database";
+      if (!open) {
+        if (!tab) {
+          return isDb
+            ? {
+                rightPanelOpen: false,
+                dbRightActiveTop: null,
+                dbRightActiveBottom: null,
+              }
+            : {
+                rightPanelOpen: false,
+                rightBottomOpen: false,
+                sshRightActiveTop: null,
+                sshRightActiveBottom: null,
+              };
+        }
+        const nextTop = s.sshRightActiveTop === tab ? null : s.sshRightActiveTop;
+        const nextBottom = s.sshRightActiveBottom === tab ? null : s.sshRightActiveBottom;
+        return {
+          sshRightActiveTop: nextTop,
+          sshRightActiveBottom: nextBottom,
+          rightBottomOpen: nextBottom !== null,
+          rightPanelOpen: nextTop !== null || nextBottom !== null,
+        };
+      }
+      if (!tab) {
+        if (isDb) {
+          const fallback = s.dbRightTopItems[0] ?? s.dbRightBottomItems[0] ?? "dbSchema";
+          const inBottom = s.dbRightBottomItems.includes(fallback);
+          return {
+            rightPanelOpen: true,
+            dbRightPanelTab: fallback,
+            dbRightActiveTop: s.dbRightActiveTop ?? (!inBottom ? fallback : null),
+            dbRightActiveBottom: s.dbRightActiveBottom ?? (inBottom ? fallback : null),
+          };
+        }
+        const fallback = s.sshRightTopItems[0] ?? s.sshRightBottomItems[0] ?? "sftp";
+        const inBottom = s.sshRightBottomItems.includes(fallback);
+        const nextTop = s.sshRightActiveTop ?? (!inBottom ? fallback : null);
+        const nextBottom = s.sshRightActiveBottom ?? (inBottom ? fallback : null);
+        return {
+          rightPanelOpen: true,
+          rightPanelTab: nextTop ?? s.rightPanelTab,
+          rightBottomOpen: nextBottom !== null,
+          rightBottomTab: nextBottom ?? s.rightBottomTab,
+          sshRightActiveTop: nextTop,
+          sshRightActiveBottom: nextBottom,
+        };
+      }
+      const inBottom = s.sshRightBottomItems.includes(tab);
+      const nextTop = inBottom ? s.sshRightActiveTop : tab;
+      const nextBottom = inBottom ? tab : s.sshRightActiveBottom;
+      return {
+        rightPanelOpen: true,
+        rightPanelTab: nextTop ?? s.rightPanelTab,
+        rightBottomOpen: nextBottom !== null,
+        rightBottomTab: nextBottom ?? s.rightBottomTab,
+        sshRightActiveTop: nextTop,
+        sshRightActiveBottom: nextBottom,
+      };
+    }),
 
   setRightBottomPanel: (open, tab) =>
-    set((s) => ({
-      rightPanelOpen: open ? true : s.rightPanelOpen,
-      rightBottomOpen: open,
-      rightBottomTab: tab ?? s.rightBottomTab,
-    })),
+    set((s) => {
+      const target = tab ?? s.rightBottomTab;
+      if (!open) {
+        const nextTop = s.sshRightActiveTop === target ? null : s.sshRightActiveTop;
+        const nextBottom =
+          tab !== undefined
+            ? s.sshRightActiveBottom === target
+              ? null
+              : s.sshRightActiveBottom
+            : null;
+        return {
+          sshRightActiveTop: nextTop,
+          sshRightActiveBottom: nextBottom,
+          rightBottomOpen: nextBottom !== null,
+          rightPanelOpen: nextTop !== null || nextBottom !== null,
+        };
+      }
+      const inBottom = s.sshRightBottomItems.includes(target);
+      const nextTop = inBottom ? s.sshRightActiveTop : target;
+      const nextBottom = inBottom ? target : s.sshRightActiveBottom;
+      return {
+        rightPanelOpen: true,
+        rightPanelTab: nextTop ?? s.rightPanelTab,
+        rightBottomOpen: nextBottom !== null,
+        rightBottomTab: nextBottom ?? s.rightBottomTab,
+        sshRightActiveTop: nextTop,
+        sshRightActiveBottom: nextBottom,
+      };
+    }),
+
+  toggleRightRailItem: (mode, id) =>
+    set((s) => {
+      if (mode === "db") {
+        const dbId = id as DbRightPanelId;
+        const inBottom = s.dbRightBottomItems.includes(dbId);
+        if (inBottom) {
+          const nextBottom = s.dbRightActiveBottom === dbId ? null : dbId;
+          return {
+            dbRightActiveBottom: nextBottom,
+            dbRightPanelTab: nextBottom ?? s.dbRightActiveTop ?? s.dbRightPanelTab,
+            rightPanelOpen: s.dbRightActiveTop !== null || nextBottom !== null,
+          };
+        }
+        const nextTop = s.dbRightActiveTop === dbId ? null : dbId;
+        return {
+          dbRightActiveTop: nextTop,
+          dbRightPanelTab: nextTop ?? s.dbRightActiveBottom ?? s.dbRightPanelTab,
+          rightPanelOpen: nextTop !== null || s.dbRightActiveBottom !== null,
+        };
+      }
+      const sshId = id as SshRightPanelId;
+      const inBottom = s.sshRightBottomItems.includes(sshId);
+      if (inBottom) {
+        const nextBottom = s.sshRightActiveBottom === sshId ? null : sshId;
+        return {
+          sshRightActiveBottom: nextBottom,
+          rightBottomOpen: nextBottom !== null,
+          rightBottomTab: nextBottom ?? s.rightBottomTab,
+          rightPanelOpen: s.sshRightActiveTop !== null || nextBottom !== null,
+        };
+      }
+      const nextTop = s.sshRightActiveTop === sshId ? null : sshId;
+      return {
+        sshRightActiveTop: nextTop,
+        rightPanelTab: nextTop ?? s.rightPanelTab,
+        rightPanelOpen: nextTop !== null || s.sshRightActiveBottom !== null,
+      };
+    }),
+
+  closeRightZone: (mode, zone) =>
+    set((s) => {
+      if (mode === "db") {
+        const nextTop = zone === "top" ? null : s.dbRightActiveTop;
+        const nextBottom = zone === "bottom" ? null : s.dbRightActiveBottom;
+        return {
+          dbRightActiveTop: nextTop,
+          dbRightActiveBottom: nextBottom,
+          rightPanelOpen: nextTop !== null || nextBottom !== null,
+        };
+      }
+      const nextTop = zone === "top" ? null : s.sshRightActiveTop;
+      const nextBottom = zone === "bottom" ? null : s.sshRightActiveBottom;
+      return {
+        sshRightActiveTop: nextTop,
+        sshRightActiveBottom: nextBottom,
+        rightBottomOpen: nextBottom !== null,
+        rightPanelOpen: nextTop !== null || nextBottom !== null,
+      };
+    }),
+
+  moveRightRailItem: (mode, id, targetZone, targetIndex) =>
+    set((s) => {
+      if (mode === "db") {
+        const dbId = id as DbRightPanelId;
+        const wasInTop = s.dbRightTopItems.includes(dbId);
+        const nextTop = s.dbRightTopItems.filter((x) => x !== dbId);
+        const nextBottom = s.dbRightBottomItems.filter((x) => x !== dbId);
+        const dest = targetZone === "top" ? nextTop : nextBottom;
+        const clamped = Math.max(0, Math.min(targetIndex, dest.length));
+        dest.splice(clamped, 0, dbId);
+
+        let activeTop = s.dbRightActiveTop;
+        let activeBottom = s.dbRightActiveBottom;
+        if (wasInTop && targetZone === "bottom" && activeTop === dbId) {
+          activeTop = null;
+          activeBottom = dbId;
+        } else if (!wasInTop && targetZone === "top" && activeBottom === dbId) {
+          activeBottom = null;
+          activeTop = dbId;
+        }
+        saveRightRailLayout({
+          sshRightTopItems: s.sshRightTopItems,
+          sshRightBottomItems: s.sshRightBottomItems,
+          dbRightTopItems: nextTop,
+          dbRightBottomItems: nextBottom,
+        });
+        return {
+          dbRightTopItems: nextTop,
+          dbRightBottomItems: nextBottom,
+          dbRightActiveTop: activeTop,
+          dbRightActiveBottom: activeBottom,
+          rightPanelOpen: activeTop !== null || activeBottom !== null,
+        };
+      }
+
+      const sshId = id as SshRightPanelId;
+      const wasInTop = s.sshRightTopItems.includes(sshId);
+      const nextTop = s.sshRightTopItems.filter((x) => x !== sshId);
+      const nextBottom = s.sshRightBottomItems.filter((x) => x !== sshId);
+      const dest = targetZone === "top" ? nextTop : nextBottom;
+      const clamped = Math.max(0, Math.min(targetIndex, dest.length));
+      dest.splice(clamped, 0, sshId);
+
+      let activeTop = s.sshRightActiveTop;
+      let activeBottom = s.sshRightActiveBottom;
+      if (wasInTop && targetZone === "bottom" && activeTop === sshId) {
+        activeTop = null;
+        activeBottom = sshId;
+      } else if (!wasInTop && targetZone === "top" && activeBottom === sshId) {
+        activeBottom = null;
+        activeTop = sshId;
+      }
+      saveRightRailLayout({
+        sshRightTopItems: nextTop,
+        sshRightBottomItems: nextBottom,
+        dbRightTopItems: s.dbRightTopItems,
+        dbRightBottomItems: s.dbRightBottomItems,
+      });
+      return {
+        sshRightTopItems: nextTop,
+        sshRightBottomItems: nextBottom,
+        sshRightActiveTop: activeTop,
+        sshRightActiveBottom: activeBottom,
+        rightPanelTab: activeTop ?? s.rightPanelTab,
+        rightBottomTab: activeBottom ?? s.rightBottomTab,
+        rightBottomOpen: activeBottom !== null,
+        rightPanelOpen: activeTop !== null || activeBottom !== null,
+      };
+    }),
 
   setRightPanelWidth: (width) =>
     set({ rightPanelWidth: Math.min(680, Math.max(240, Math.round(width))) }),

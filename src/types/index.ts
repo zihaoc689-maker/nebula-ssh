@@ -627,9 +627,12 @@ export interface QuickConnectHistoryItem {
   usedAt: string;
 }
 
-export type RightPanelTab = "sftp" | "history" | "connectionInfo";
-export type RightBottomPanelTab = "monitor" | "portForward";
-export type DbRightPanelTab = "dbSchema" | "dbHistory" | "dbInfo";
+export type SshRightPanelId = "sftp" | "history" | "connectionInfo" | "monitor" | "portForward";
+export type DbRightPanelId = "dbSchema" | "dbHistory" | "dbInfo";
+export type RightRailZone = "top" | "bottom";
+export type RightPanelTab = SshRightPanelId;
+export type RightBottomPanelTab = SshRightPanelId;
+export type DbRightPanelTab = DbRightPanelId;
 export type BottomPanelTab = "broadcast";
 
 export interface DbQueryHistoryItem {

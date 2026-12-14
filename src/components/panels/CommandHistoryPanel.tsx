@@ -49,7 +49,7 @@ export const CommandHistoryPanel: React.FC = () => {
         </div>
 
         <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-0.5 rounded-sm border border-border bg-app p-0.5 text-[11px]">
+          <div className="flex items-center gap-0.5 rounded-sm border border-border bg-app p-0.5 text-[0.6875rem]">
             <button
               type="button"
               onClick={() => setScope("global")}
@@ -75,7 +75,7 @@ export const CommandHistoryPanel: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1">
-            <span className="font-mono text-[10px] text-text-muted">{history.length}</span>
+            <span className="font-mono text-[0.625rem] text-text-muted">{history.length}</span>
             <button
               type="button"
               title={t("common.refresh")}
@@ -96,7 +96,7 @@ export const CommandHistoryPanel: React.FC = () => {
                 onClick={() =>
                   void clearHistory(scope === "session" ? activePane?.sessionId ?? null : null)
                 }
-                className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] text-text-muted hover:bg-hover hover:text-error"
+                className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[0.6875rem] text-text-muted hover:bg-hover hover:text-error"
               >
                 <Trash2 className="h-3 w-3" />
                 <span>{t("common.clear")}</span>
@@ -114,10 +114,10 @@ export const CommandHistoryPanel: React.FC = () => {
             onDoubleClick={() => void sendCommandToActiveTarget(item.command, true)}
             className="group cursor-pointer space-y-1.5 rounded-md border border-border bg-app p-2 hover:border-accent/50"
           >
-            <div className="select-text break-all rounded-sm bg-panel px-2 py-1 font-mono text-[11px] text-text-primary">
+            <div className="select-text break-all rounded-sm bg-panel px-2 py-1 font-mono text-[0.6875rem] text-text-primary">
               {item.command}
             </div>
-            <div className="flex items-center justify-between gap-1 text-[10px]">
+            <div className="flex items-center justify-between gap-1 text-[0.625rem]">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate rounded-sm bg-panel px-1.5 py-0.5 text-text-secondary">
                   {item.sessionName}

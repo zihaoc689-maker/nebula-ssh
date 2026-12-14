@@ -18,15 +18,12 @@ export const StatusBar: React.FC = () => {
   const { t } = useI18n();
   const activeTab = useAppStore((s) => s.getActiveTab());
   const activePane = useAppStore((s) => s.getActivePane());
-  const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
-  const rightPanelTab = useAppStore((s) => s.rightPanelTab);
-  const rightBottomOpen = useAppStore((s) => s.rightBottomOpen);
-  const rightBottomTab = useAppStore((s) => s.rightBottomTab);
-  const dbRightPanelTab = useAppStore((s) => s.dbRightPanelTab);
+  const sshRightActiveTop = useAppStore((s) => s.sshRightActiveTop);
+  const sshRightActiveBottom = useAppStore((s) => s.sshRightActiveBottom);
+  const dbRightActiveTop = useAppStore((s) => s.dbRightActiveTop);
+  const dbRightActiveBottom = useAppStore((s) => s.dbRightActiveBottom);
   const bottomPanelOpen = useAppStore((s) => s.bottomPanelOpen);
-  const setRightPanel = useAppStore((s) => s.setRightPanel);
-  const setRightBottomPanel = useAppStore((s) => s.setRightBottomPanel);
-  const setDbRightPanel = useAppStore((s) => s.setDbRightPanel);
+  const toggleRightRailItem = useAppStore((s) => s.toggleRightRailItem);
   const setBottomPanel = useAppStore((s) => s.setBottomPanel);
   const portForwardsByConn = useAppStore((s) => s.portForwardsByConn);
 
@@ -131,11 +128,9 @@ export const StatusBar: React.FC = () => {
           <>
             <button
               type="button"
-              onClick={() =>
-                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbSchema"), "dbSchema")
-              }
+              onClick={() => toggleRightRailItem("db", "dbSchema")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && dbRightPanelTab === "dbSchema"
+                dbRightActiveTop === "dbSchema" || dbRightActiveBottom === "dbSchema"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -146,11 +141,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbHistory"), "dbHistory")
-              }
+              onClick={() => toggleRightRailItem("db", "dbHistory")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && dbRightPanelTab === "dbHistory"
+                dbRightActiveTop === "dbHistory" || dbRightActiveBottom === "dbHistory"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -161,11 +154,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setDbRightPanel(!(rightPanelOpen && dbRightPanelTab === "dbInfo"), "dbInfo")
-              }
+              onClick={() => toggleRightRailItem("db", "dbInfo")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && dbRightPanelTab === "dbInfo"
+                dbRightActiveTop === "dbInfo" || dbRightActiveBottom === "dbInfo"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -178,9 +169,9 @@ export const StatusBar: React.FC = () => {
           <>
             <button
               type="button"
-              onClick={() => setRightPanel(!(rightPanelOpen && rightPanelTab === "sftp"), "sftp")}
+              onClick={() => toggleRightRailItem("ssh", "sftp")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightPanelTab === "sftp"
+                sshRightActiveTop === "sftp" || sshRightActiveBottom === "sftp"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -191,14 +182,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setRightBottomPanel(
-                  !(rightPanelOpen && rightBottomOpen && rightBottomTab === "portForward"),
-                  "portForward"
-                )
-              }
+              onClick={() => toggleRightRailItem("ssh", "portForward")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightBottomOpen && rightBottomTab === "portForward"
+                sshRightActiveTop === "portForward" || sshRightActiveBottom === "portForward"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -212,14 +198,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setRightBottomPanel(
-                  !(rightPanelOpen && rightBottomOpen && rightBottomTab === "monitor"),
-                  "monitor"
-                )
-              }
+              onClick={() => toggleRightRailItem("ssh", "monitor")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightBottomOpen && rightBottomTab === "monitor"
+                sshRightActiveTop === "monitor" || sshRightActiveBottom === "monitor"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -230,11 +211,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setRightPanel(!(rightPanelOpen && rightPanelTab === "history"), "history")
-              }
+              onClick={() => toggleRightRailItem("ssh", "history")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightPanelTab === "history"
+                sshRightActiveTop === "history" || sshRightActiveBottom === "history"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}
@@ -245,14 +224,9 @@ export const StatusBar: React.FC = () => {
 
             <button
               type="button"
-              onClick={() =>
-                setRightPanel(
-                  !(rightPanelOpen && rightPanelTab === "connectionInfo"),
-                  "connectionInfo"
-                )
-              }
+              onClick={() => toggleRightRailItem("ssh", "connectionInfo")}
               className={`inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 ${
-                rightPanelOpen && rightPanelTab === "connectionInfo"
+                sshRightActiveTop === "connectionInfo" || sshRightActiveBottom === "connectionInfo"
                   ? "bg-hover text-accent"
                   : "hover:bg-hover hover:text-text-primary"
               }`}

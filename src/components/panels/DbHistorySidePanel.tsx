@@ -54,7 +54,7 @@ export const DbHistorySidePanel: React.FC = () => {
           />
         </div>
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-0.5 rounded-sm border border-border bg-app p-0.5 text-[11px]">
+          <div className="flex items-center gap-0.5 rounded-sm border border-border bg-app p-0.5 text-[0.6875rem]">
             <button
               type="button"
               onClick={() => setScope("current")}
@@ -82,7 +82,7 @@ export const DbHistorySidePanel: React.FC = () => {
             <button
               type="button"
               onClick={() => clearDbQueryHistory(scope === "current" && dbTab ? dbTab.dbId : null)}
-              className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] text-text-muted hover:bg-hover hover:text-error"
+              className="inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-[0.6875rem] text-text-muted hover:bg-hover hover:text-error"
             >
               <Trash2 className="h-3 w-3" />
               {t("common.clear")}
@@ -106,7 +106,7 @@ export const DbHistorySidePanel: React.FC = () => {
                 key={item.id}
                 className="group rounded-md border border-border bg-app p-2 space-y-1.5 hover:border-accent/50"
               >
-                <div className="flex items-center justify-between gap-1 text-[10px]">
+                <div className="flex items-center justify-between gap-1 text-[0.625rem]">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span
                       className="rounded-sm px-1 py-0.2 font-bold text-white"
@@ -128,12 +128,12 @@ export const DbHistorySidePanel: React.FC = () => {
                   </span>
                 </div>
 
-                <pre className="select-text max-h-20 overflow-hidden whitespace-pre-wrap break-all rounded-sm bg-panel px-2 py-1 font-mono text-[11px] text-text-primary">
+                <pre className="select-text max-h-20 overflow-hidden whitespace-pre-wrap break-all rounded-sm bg-panel px-2 py-1 font-mono text-[0.6875rem] text-text-primary">
                   {item.query}
                 </pre>
 
                 <div className="flex items-center justify-between gap-1 pt-0.5">
-                  <div className="flex items-center gap-2 text-[10px] text-text-muted">
+                  <div className="flex items-center gap-2 text-[0.625rem] text-text-muted">
                     {item.error ? (
                       <span className="inline-flex items-center gap-1 text-error" title={item.error}>
                         <AlertCircle className="h-3 w-3" />
