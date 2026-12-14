@@ -12,6 +12,26 @@ use crate::models::{
     DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbTestResult,
 };
 
+pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+
+#[inline]
+pub fn i64_to_json_safe(v: i64) -> Value {
+    if (-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&v) {
+        json!(v)
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
+#[inline]
+pub fn u64_to_json_safe(v: u64) -> Value {
+    if v <= JS_MAX_SAFE_INT as u64 {
+        json!(v)
+    } else {
+        Value::String(v.to_string())
+    }
+}
+
 pub fn quote_mysql_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
@@ -238,7 +258,7 @@ pub async fn mysql_describe_object(
     Ok(cols)
 }
 
-fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
+pub(crate) fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
     if let Ok(raw) = row.try_get_raw(idx) {
         if raw.is_null() {
             return Value::Null;
@@ -255,12 +275,12 @@ fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
         "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" | "YEAR"
     ) {
         if let Ok(v) = row.try_get::<i64, _>(idx) {
-            return json!(v);
+            return i64_to_json_safe(v);
         }
     }
     if type_name.contains("UNSIGNED") {
         if let Ok(v) = row.try_get::<u64, _>(idx) {
-            return json!(v);
+            return u64_to_json_safe(v);
         }
     }
     if matches!(type_name.as_str(), "FLOAT" | "DOUBLE") {
@@ -289,10 +309,10 @@ fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
         return Value::String(v.format("%H:%M:%S").to_string());
     }
     if let Ok(v) = row.try_get::<i64, _>(idx) {
-        return json!(v);
+        return i64_to_json_safe(v);
     }
     if let Ok(v) = row.try_get::<u64, _>(idx) {
-        return json!(v);
+        return u64_to_json_safe(v);
     }
     if let Ok(v) = row.try_get::<f64, _>(idx) {
         return json!(v);
@@ -546,7 +566,7 @@ pub async fn pg_describe_object(
         .collect())
 }
 
-fn pg_cell_to_json(row: &PgRow, idx: usize) -> Value {
+pub(crate) fn pg_cell_to_json(row: &PgRow, idx: usize) -> Value {
     if let Ok(raw) = row.try_get_raw(idx) {
         if raw.is_null() {
             return Value::Null;
@@ -571,7 +591,7 @@ fn pg_cell_to_json(row: &PgRow, idx: usize) -> Value {
         }
         "INT8" => {
             if let Ok(v) = row.try_get::<i64, _>(idx) {
-                return json!(v);
+                return i64_to_json_safe(v);
             }
         }
         "FLOAT4" => {
@@ -829,7 +849,7 @@ pub async fn sqlite_execute_query(
             for i in 0..col_count {
                 let v = match row.get_ref(i) {
                     Ok(rusqlite::types::ValueRef::Null) => Value::Null,
-                    Ok(rusqlite::types::ValueRef::Integer(n)) => json!(n),
+                    Ok(rusqlite::types::ValueRef::Integer(n)) => i64_to_json_safe(n),
                     Ok(rusqlite::types::ValueRef::Real(f)) => json!(f),
                     Ok(rusqlite::types::ValueRef::Text(bytes)) => {
                         Value::String(String::from_utf8_lossy(bytes).to_string())

@@ -13,7 +13,7 @@ Modern, lightweight, pure-Rust desktop **SSH, Local Shell & Database** client bu
 ## Highlights
 
 - **Pure Rust SSH & Local Shell Core**:
-  - Zero-C-dependency SSH/SFTP powered by `russh`, `russh-keys`, and `russh-sftp` on `tokio`.
+  - Zero-C-dependency SSH/SFTP powered by `russh` (`0.66+`, with built-in `russh::keys`) and `russh-sftp` on `tokio`.
   - **Built-in Local Terminal (`portable-pty`)**: launch PowerShell 7, Windows PowerShell, CMD, WSL, Git Bash, Zsh, or Bash directly inside the workspace — share split panes, themes, search, zoom, and broadcast input alongside remote SSH sessions.
   - **Agentless Real-Time Server Monitor**: compact circular ring gauges for CPU, Memory, and root Disk alongside CPU sparkline, load average, Swap, disk partitions, Top 5 processes (with one-click `kill`), network RX/TX rates, and uptime — sampled directly over the existing SSH session inside a resizable bottom drawer of the SSH right panel.
   - **Terminal Power Tools**: clickable web-links (`Ctrl+Click`), configurable right-click menu (copy / paste / clear / record), plain-text log keyword highlighting (`ERROR / WARN / INFO / SUCCESS`), timestamped `REC` session recording, and full scrollback `.log` export.
@@ -56,7 +56,7 @@ Modern, lightweight, pure-Rust desktop **SSH, Local Shell & Database** client bu
 | Layer | Technology |
 |---|---|
 | Desktop Shell | Tauri 2 |
-| SSH / SFTP / PTY / Updater | `russh`, `russh-keys`, `russh-sftp`, `portable-pty`, `reqwest` (`rustls-tls`), `tokio` |
+| SSH / SFTP / PTY / Updater | `russh` (`0.66+`), `russh-sftp`, `portable-pty`, `reqwest` (`rustls-tls`), `tokio` |
 | Database Drivers | `sqlx` (MySQL / MariaDB / PostgreSQL), `rusqlite` (SQLite), `redis`, `mongodb`, HTTP (ClickHouse / Elasticsearch) |
 | Secrets & Storage | `keyring`, JSON store (`app_data_dir`), `rusqlite` (bundled SQLite) |
 | Frontend | React 19, TypeScript 5 (strict), Vite 6, Zustand, Tailwind CSS 3, `lucide-react` |

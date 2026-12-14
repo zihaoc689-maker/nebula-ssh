@@ -1,4 +1,5 @@
 pub mod advanced;
+pub mod fk_nav;
 pub mod nosql_drivers;
 pub mod sql_drivers;
 
@@ -15,9 +16,9 @@ use crate::db::nosql_drivers::*;
 use crate::db::sql_drivers::*;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbErDiagram, DbNamespace,
-    DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbTableMetadata,
-    DbTestResult, MongoIndexInfo, RedisKeyDetail,
+    DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbErDiagram, DbKeyMatchPair,
+    DbLocateRowResult, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit,
+    DbSecretInput, DbTableMetadata, DbTestResult, MongoIndexInfo, RedisKeyDetail,
 };
 use crate::ssh::manager::{ConnectionManager, SshTunnelHandle};
 use crate::storage::json_store::JsonStore;
@@ -642,14 +643,25 @@ impl DbManager {
             Some("DESC") => "DESC",
             _ => "ASC",
         };
+        let explicit_desc = dir == "DESC";
         match client.as_ref() {
             ActiveDbClient::Mysql(pool) => {
                 let tbl = format!("{}.{}", quote_mysql_ident(namespace), quote_mysql_ident(object));
-                let ord_sql = order_by
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|c| format!(" ORDER BY {} {}", quote_mysql_ident(c), dir))
+                let meta = mysql_table_metadata(pool, namespace, object).await.ok();
+                let pk_cols = meta
+                    .as_ref()
+                    .map(|m| fk_nav::extract_pk_columns(&m.indexes, &m.columns))
                     .unwrap_or_default();
+                let cols = meta.as_ref().map(|m| m.columns.as_slice()).unwrap_or(&[]);
+                let terms = fk_nav::resolve_order_terms(
+                    fk_nav::SqlDialect::Mysql,
+                    order_by,
+                    explicit_desc,
+                    &pk_cols,
+                    cols,
+                    false,
+                );
+                let ord_sql = fk_nav::build_order_by_sql(fk_nav::SqlDialect::Mysql, &terms);
                 let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
                 let mut res = mysql_execute_query(pool, Some(namespace), &sql).await?;
                 let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
@@ -664,11 +676,21 @@ impl DbManager {
             }
             ActiveDbClient::Postgres(pool) => {
                 let tbl = format!("{}.{}", quote_pg_ident(namespace), quote_pg_ident(object));
-                let ord_sql = order_by
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|c| format!(" ORDER BY {} {}", quote_pg_ident(c), dir))
+                let meta = pg_table_metadata(pool, namespace, object).await.ok();
+                let pk_cols = meta
+                    .as_ref()
+                    .map(|m| fk_nav::extract_pk_columns(&m.indexes, &m.columns))
                     .unwrap_or_default();
+                let cols = meta.as_ref().map(|m| m.columns.as_slice()).unwrap_or(&[]);
+                let terms = fk_nav::resolve_order_terms(
+                    fk_nav::SqlDialect::Postgres,
+                    order_by,
+                    explicit_desc,
+                    &pk_cols,
+                    cols,
+                    false,
+                );
+                let ord_sql = fk_nav::build_order_by_sql(fk_nav::SqlDialect::Postgres, &terms);
                 let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
                 let mut res = pg_execute_query(pool, Some(namespace), &sql).await?;
                 let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
@@ -679,11 +701,25 @@ impl DbManager {
             }
             ActiveDbClient::Sqlite(conn) => {
                 let tbl = quote_pg_ident(object);
-                let ord_sql = order_by
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|c| format!(" ORDER BY {} {}", quote_pg_ident(c), dir))
+                let meta = sqlite_table_metadata(conn, object).await.ok();
+                let pk_cols = meta
+                    .as_ref()
+                    .map(|m| fk_nav::extract_pk_columns(&m.indexes, &m.columns))
                     .unwrap_or_default();
+                let cols = meta.as_ref().map(|m| m.columns.as_slice()).unwrap_or(&[]);
+                let without_rowid = {
+                    let g = conn.lock().await;
+                    fk_nav::sqlite_is_without_rowid(&g, object)
+                };
+                let terms = fk_nav::resolve_order_terms(
+                    fk_nav::SqlDialect::Sqlite,
+                    order_by,
+                    explicit_desc,
+                    &pk_cols,
+                    cols,
+                    without_rowid,
+                );
+                let ord_sql = fk_nav::build_order_by_sql(fk_nav::SqlDialect::Sqlite, &terms);
                 let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
                 let mut res = sqlite_execute_query(conn, &sql).await?;
                 let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
@@ -707,7 +743,7 @@ impl DbManager {
                     .map(|c| format!(" ORDER BY {} {}", quote_mysql_ident(c), dir))
                     .unwrap_or_default();
                 let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
-                clickhouse_execute_query(
+                let mut res = clickhouse_execute_query(
                     client,
                     base_url,
                     username,
@@ -715,7 +751,25 @@ impl DbManager {
                     Some(namespace),
                     &sql,
                 )
+                .await?;
+                let count_sql = format!("SELECT count() FROM {}{}", tbl, where_sql);
+                if let Ok(cnt_res) = clickhouse_execute_query(
+                    client,
+                    base_url,
+                    username,
+                    password.as_deref(),
+                    Some(namespace),
+                    &count_sql,
+                )
                 .await
+                {
+                    res.total_rows = cnt_res
+                        .rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+                }
+                Ok(res)
             }
             ActiveDbClient::Mongodb { client, .. } => {
                 mongo_find_advanced(
@@ -1283,6 +1337,32 @@ impl DbManager {
                 mongo_create_index(client, namespace, collection, keys_json, unique).await
             }
             _ => Err(AppError::InvalidInput("Not a MongoDB connection".into())),
+        }
+    }
+
+    pub async fn locate_foreign_key_row(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        table: &str,
+        pairs: &[DbKeyMatchPair],
+        page_size: u64,
+    ) -> AppResult<DbLocateRowResult> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => {
+                fk_nav::mysql_locate_row(pool, namespace, table, pairs, page_size).await
+            }
+            ActiveDbClient::Postgres(pool) => {
+                fk_nav::pg_locate_row(pool, namespace, table, pairs, page_size).await
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                fk_nav::sqlite_locate_row(conn, table, pairs, page_size).await
+            }
+            _ => Err(AppError::InvalidInput(
+                "Foreign key row locating is supported for MySQL, MariaDB, PostgreSQL, and SQLite"
+                    .into(),
+            )),
         }
     }
 

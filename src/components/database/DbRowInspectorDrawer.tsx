@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { Check, Copy, ExternalLink, FileJson, Sparkles, X } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
-import type { DbColumnInfo, DbForeignKeyInfo } from "../../types";
+import {
+  buildForeignKeyMatchPairs,
+  groupForeignKeysByColumn,
+  type DbForeignKeyGroup,
+} from "../../lib/fkNavigation";
+import type { DbColumnInfo, DbForeignKeyInfo, DbKeyMatchPair } from "../../types";
 
 interface DbRowInspectorDrawerProps {
   open: boolean;
@@ -14,7 +19,7 @@ interface DbRowInspectorDrawerProps {
   editable: boolean;
   editedRowValues: Record<number, string>;
   onUpdateCell?: (colIdx: number, nextValue: string) => void;
-  onJumpForeignKey?: (refTable: string, refColumn: string, value: unknown) => void;
+  onJumpForeignKey?: (group: DbForeignKeyGroup, pairs: DbKeyMatchPair[]) => void;
 }
 
 function toDisplayString(val: unknown): string {
@@ -63,7 +68,7 @@ export const DbRowInspectorDrawer: React.FC<DbRowInspectorDrawerProps> = ({
   if (!open) return null;
 
   const schemaByName = new Map(schemaColumns.map((c) => [c.name, c]));
-  const fkByCol = new Map(foreignKeys.map((fk) => [fk.column, fk]));
+  const fkGroupsByCol = groupForeignKeysByColumn(foreignKeys);
 
   return (
     <div className="flex h-full w-80 shrink-0 flex-col border-l border-border bg-sidebar text-xs">
@@ -86,7 +91,7 @@ export const DbRowInspectorDrawer: React.FC<DbRowInspectorDrawerProps> = ({
       <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
         {columns.map((col, idx) => {
           const colMeta = schemaByName.get(col);
-          const fk = fkByCol.get(col);
+          const fkGroups = fkGroupsByCol.get(col.toLowerCase()) ?? [];
           const rawVal = row[idx];
           const valStr = localDrafts[idx] ?? "";
           const isNull = !(idx in editedRowValues) && (rawVal === null || rawVal === undefined);
@@ -151,17 +156,28 @@ export const DbRowInspectorDrawer: React.FC<DbRowInspectorDrawerProps> = ({
                 </div>
               </div>
 
-              {fk && rawVal !== null && rawVal !== undefined && onJumpForeignKey && (
-                <button
-                  type="button"
-                  onClick={() => onJumpForeignKey(fk.refTable, fk.refColumn, rawVal)}
-                  className="inline-flex items-center gap-1 rounded-sm bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-accent hover:bg-accent hover:text-white"
-                >
-                  <ExternalLink className="h-2.5 w-2.5" />
-                  <span>
-                    FK → {fk.refTable}.{fk.refColumn} = {String(rawVal)}
-                  </span>
-                </button>
+              {fkGroups.length > 0 && rawVal !== null && rawVal !== undefined && onJumpForeignKey && (
+                <div className="flex flex-wrap gap-1">
+                  {fkGroups.map((grp) => {
+                    const pairs = buildForeignKeyMatchPairs(grp, columns, row);
+                    if (!pairs) return null;
+                    const tableLabel = grp.refSchema ? `${grp.refSchema}.${grp.refTable}` : grp.refTable;
+                    const condLabel = pairs.map((p) => `${p.column}=${String(p.value)}`).join(", ");
+                    return (
+                      <button
+                        key={`${grp.name}-${tableLabel}`}
+                        type="button"
+                        onClick={() => onJumpForeignKey(grp, pairs)}
+                        className="inline-flex items-center gap-1 rounded-sm bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-accent hover:bg-accent hover:text-white"
+                      >
+                        <ExternalLink className="h-2.5 w-2.5" />
+                        <span>
+                          FK → {tableLabel} ({condLabel})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               )}
 
               {isMultiline ? (

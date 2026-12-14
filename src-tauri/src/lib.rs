@@ -231,6 +231,7 @@ pub fn run() {
             commands::save_text_file,
             commands::ssh_batch_exec,
             commands::db_search_database,
+            commands::db_locate_fk_row,
             commands::get_app_lock_status,
             commands::set_app_lock_password,
             commands::verify_app_lock_password,

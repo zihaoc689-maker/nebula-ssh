@@ -660,10 +660,35 @@ pub struct DbForeignKeyInfo {
     pub name: String,
     pub table: String,
     pub column: String,
+    #[serde(default)]
+    pub ref_schema: Option<String>,
     pub ref_table: String,
     pub ref_column: String,
+    #[serde(default = "default_fk_ordinal")]
+    pub ordinal_position: u32,
     pub on_delete: Option<String>,
     pub on_update: Option<String>,
+}
+
+fn default_fk_ordinal() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbKeyMatchPair {
+    pub column: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbLocateRowResult {
+    pub found: bool,
+    pub page: u64,
+    pub row_index_in_page: Option<usize>,
+    pub absolute_row_index: Option<u64>,
+    pub data: DbQueryResult,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -251,7 +251,7 @@ impl PortForwardManager {
         }
 
         let forward_res = {
-            let mut guard = handle.write().await;
+            let guard = handle.write().await;
             guard.tcpip_forward(bind_host.clone(), bind_port).await
         };
         if let Err(e) = forward_res {

@@ -64,6 +64,11 @@ import {
   quoteSqlIdentifier,
   triggerBinaryDownload,
 } from "../../lib/exportUtils";
+import {
+  buildForeignKeyMatchPairs,
+  groupForeignKeysByColumn,
+  type DbForeignKeyGroup,
+} from "../../lib/fkNavigation";
 import { qualifyTableName } from "../../lib/importUtils";
 import { detectDangerousDbQuery, getEnvMeta } from "../../lib/safety";
 import { formatSql, validateExplainSql } from "../../lib/sqlFormatter";
@@ -78,6 +83,7 @@ import type {
   DbEngine,
   DbForeignKeyInfo,
   DbIndexInfo,
+  DbKeyMatchPair,
   DbNamespace,
   DbObjectItem,
   DbQueryResult,
@@ -217,14 +223,23 @@ interface QueryResultEntry {
 }
 
 interface FkNavSnapshot {
+  namespace: string;
   obj: DbObjectItem;
   page: number;
+  pageSize: number;
   serverWhere: string;
   serverOrderBy: string;
   serverOrderDir: "ASC" | "DESC";
+  gridFilter: string;
+  sortCol: number | null;
+  sortDir: "asc" | "desc";
   cellSelection: CellSelection | null;
   inspectorRowOrigIdx: number | null;
+  fkMatchedRowOrigIdx: number | null;
   scrollTop: number;
+  colWidths: Record<string, number>;
+  frozenCols: number;
+  hiddenCols: string[];
 }
 
 const HIDE_SYSTEM_NS_STORAGE_KEY = "nebula_db_hide_system_ns_v1";
@@ -249,15 +264,6 @@ function isSystemNamespace(engine: DbEngine, name: string): boolean {
     return lower === "admin" || lower === "local" || lower === "config";
   }
   return false;
-}
-
-function cellMatchesValue(cell: unknown, target: unknown): boolean {
-  if (cell === target) return true;
-  if (cell === null || cell === undefined || target === null || target === undefined) return false;
-  if (String(cell) === String(target)) return true;
-  const n1 = Number(cell);
-  const n2 = Number(target);
-  return Number.isFinite(n1) && Number.isFinite(n2) && n1 === n2;
 }
 
 const SQL_DRAFTS_STORAGE_KEY = "nebula_db_sql_drafts_v1";
@@ -529,6 +535,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   });
   const [fkBackStack, setFkBackStack] = useState<FkNavSnapshot[]>([]);
   const [fkMatchedRowOrigIdx, setFkMatchedRowOrigIdx] = useState<number | null>(null);
+  const navReqIdRef = useRef(0);
+  const skipNsResetRef = useRef(false);
   const [objects, setObjects] = useState<DbObjectItem[]>([]);
   const [routines, setRoutines] = useState<DbRoutineItem[]>([]);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
@@ -957,6 +965,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
   // Sync default namespace once connected (respecting hideSystemNs filter)
   useEffect(() => {
+    if (skipNsResetRef.current) {
+      skipNsResetRef.current = false;
+      return;
+    }
     if (dbTab.state === "connected" && visibleNamespaces.length > 0) {
       const hasCurrent = visibleNamespaces.some((n) => n.name === selectedNs);
       if (!selectedNs || !hasCurrent) {
@@ -1134,140 +1146,194 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     void loadObjectData(obj, 0, { whereClause: "", orderBy: "", orderDir: "ASC" });
   };
 
-  const handleJumpForeignKey = async (refTable: string, refColumn: string, value: unknown) => {
-    if (value === null || value === undefined) return;
-    // Save current table view onto navigation stack so user can jump back seamlessly
-    if (selectedObj) {
-      const snap: FkNavSnapshot = {
-        obj: selectedObj,
-        page,
-        serverWhere,
-        serverOrderBy,
-        serverOrderDir,
-        cellSelection,
-        inspectorRowOrigIdx,
-        scrollTop: gridContainerRef.current?.scrollTop ?? 0,
-      };
-      setFkBackStack((prev) => [...prev.slice(-15), snap]);
-    }
+  const handleJumpForeignKey = async (
+    group: DbForeignKeyGroup,
+    pairs: DbKeyMatchPair[]
+  ) => {
+    if (pairs.length === 0) return;
+    const reqId = ++navReqIdRef.current;
+    const targetNs = group.refSchema?.trim() || selectedNs;
 
-    const targetObj =
-      objects.find((o) => o.name.toLowerCase() === refTable.toLowerCase()) ??
-      ({ name: refTable, namespace: selectedNs, kind: "table" } as DbObjectItem);
-
-    setSelectedObj(targetObj);
-    setActiveView("data");
-    setServerWhere("");
-    setServerOrderBy("");
-    setServerOrderDir("ASC");
-    setInspectorRowOrigIdx(null);
-    setFkMatchedRowOrigIdx(null);
-
-    const findMatch = (res: DbQueryResult | null): number => {
-      if (!res || res.rows.length === 0) return -1;
-      const colIdx = res.columns.findIndex((c) => c.toLowerCase() === refColumn.toLowerCase());
-      if (colIdx < 0) return -1;
-      return res.rows.findIndex((r) => cellMatchesValue(r[colIdx], value));
-    };
-
-    // Load full referenced table (page 0, NO WHERE filter)
-    let loadedPage = 0;
-    let res = await loadObjectData(targetObj, 0, {
-      whereClause: "",
-      orderBy: "",
-      orderDir: "ASC",
-    });
-    let matchIdx = findMatch(res);
-
-    // If not found on page 0 and table has multiple pages, locate the exact page containing the row
-    if (matchIdx < 0 && res && (res.totalRows ?? res.rows.length) > pageSize && isSql) {
-      try {
-        const qTbl = qualifyTableName(dbTab.engine, targetObj.namespace, targetObj.name);
-        const qCol = quoteSqlIdentifier(dbTab.engine, refColumn);
-        const lit =
-          typeof value === "number" && Number.isFinite(value)
-            ? String(value)
-            : formatSqlLiteral(value);
-        const cntRes = await api.dbExecuteQuery(
-          dbTab.runtimeId,
-          `SELECT COUNT(*) FROM ${qTbl} WHERE ${qCol} < ${lit}`,
-          targetObj.namespace || null
-        );
-        const beforeCount = Number(cntRes.rows[0]?.[0] ?? 0);
-        if (Number.isFinite(beforeCount) && beforeCount >= 0) {
-          const estPage = Math.floor(beforeCount / pageSize);
-          const candidates = Array.from(
-            new Set([estPage, Math.max(0, estPage - 1), estPage + 1].filter((p) => p > 0))
-          );
-          for (const candPage of candidates) {
-            const pageRes = await loadObjectData(targetObj, candPage, {
-              whereClause: "",
-              orderBy: "",
-              orderDir: "ASC",
-            });
-            const found = findMatch(pageRes);
-            if (found >= 0) {
-              res = pageRes;
-              loadedPage = candPage;
-              matchIdx = found;
-              break;
-            }
-          }
+    const snap: FkNavSnapshot | null = selectedObj
+      ? {
+          namespace: selectedNs,
+          obj: selectedObj,
+          page,
+          pageSize,
+          serverWhere,
+          serverOrderBy,
+          serverOrderDir,
+          gridFilter,
+          sortCol,
+          sortDir,
+          cellSelection,
+          inspectorRowOrigIdx,
+          fkMatchedRowOrigIdx,
+          scrollTop: gridContainerRef.current?.scrollTop ?? 0,
+          colWidths,
+          frozenCols,
+          hiddenCols,
         }
-      } catch {
-        // Fallback: stay on full table page 0
-      }
-    }
+      : null;
 
-    if (matchIdx >= 0 && res) {
-      setFkMatchedRowOrigIdx(matchIdx);
-      setCellSelection({
-        startRow: matchIdx,
-        startCol: 0,
-        endRow: matchIdx,
-        endCol: Math.max(0, res.columns.length - 1),
-      });
-      const estRowHeight = Math.max(24, Math.round(gridFontPx * 1.55 + cellPadY * 2 + 2));
-      requestAnimationFrame(() => {
-        const el = gridContainerRef.current;
-        if (el) {
-          el.scrollTop = Math.max(0, matchIdx * estRowHeight - el.clientHeight / 3);
-        }
-      });
-      pushToast(
-        "info",
-        t("db.fkLocatedRow", {
-          table: targetObj.name,
-          row: loadedPage * pageSize + matchIdx + 1,
-          col: refColumn,
-          val: String(value),
-        })
+    setLoadingData(true);
+    setQueryError(null);
+    try {
+      const located = await api.dbLocateFkRow(
+        dbTab.runtimeId,
+        targetNs,
+        group.refTable,
+        pairs,
+        pageSize
       );
-    } else {
-      pushToast("warning", t("db.fkRowNotFound", { table: targetObj.name, col: refColumn, val: String(value) }));
+      if (reqId !== navReqIdRef.current) return;
+
+      if (targetNs && targetNs !== selectedNs) {
+        if (hideSystemNs && isSystemNamespace(dbTab.engine, targetNs)) {
+          setHideSystemNs(false);
+        }
+        skipNsResetRef.current = true;
+        setSelectedNs(targetNs);
+      }
+
+      const targetObj: DbObjectItem =
+        (targetNs === selectedNs
+          ? objects.find((o) => o.name.toLowerCase() === group.refTable.toLowerCase())
+          : undefined) ?? { name: group.refTable, namespace: targetNs, kind: "table" };
+
+      if (snap) {
+        setFkBackStack((prev) => [...prev.slice(-15), snap]);
+      }
+
+      setSelectedObj(targetObj);
+      setActiveView("data");
+      setServerWhere("");
+      setServerOrderBy("");
+      setServerOrderDir("ASC");
+      setGridFilter("");
+      setSortCol(null);
+      setColWidths({});
+      setFrozenCols(0);
+      setHiddenCols([]);
+      setColVisOpen(false);
+      setInspectorRowOrigIdx(null);
+      resetPendingEdits();
+      setPreviewResult(located.data);
+      setPage(located.page);
+      setPageJumpInput("");
+
+      const metaInfo = await api
+        .dbGetTableMetadata(dbTab.runtimeId, targetNs, group.refTable)
+        .catch(async () => {
+          const cols = await api
+            .dbDescribeObject(dbTab.runtimeId, targetNs, group.refTable)
+            .catch(() => [] as DbColumnInfo[]);
+          return { columns: cols, indexes: [], foreignKeys: [] };
+        });
+      if (reqId !== navReqIdRef.current) return;
+      setColumnsSchema(metaInfo.columns);
+      setTableIndexes(metaInfo.indexes);
+      setTableForeignKeys(metaInfo.foreignKeys);
+
+      const matchIdx = located.found ? (located.rowIndexInPage ?? -1) : -1;
+      const labelCols = pairs.map((p) => p.column).join(", ");
+      const labelVals = pairs.map((p) => String(p.value)).join(", ");
+      const tableDisplay =
+        targetNs && targetNs !== selectedNs ? `${targetNs}.${group.refTable}` : group.refTable;
+
+      if (matchIdx >= 0) {
+        setFkMatchedRowOrigIdx(matchIdx);
+        setCellSelection({
+          startRow: matchIdx,
+          startCol: 0,
+          endRow: matchIdx,
+          endCol: Math.max(0, located.data.columns.length - 1),
+        });
+        const estRowHeight = Math.max(24, Math.round(gridFontPx * 1.55 + cellPadY * 2 + 2));
+        requestAnimationFrame(() => {
+          const el = gridContainerRef.current;
+          if (!el) return;
+          const targetTop = Math.max(0, matchIdx * estRowHeight - el.clientHeight / 3);
+          el.scrollTop = targetTop;
+          setGridScrollTop(targetTop);
+        });
+        pushToast(
+          "info",
+          t("db.fkLocatedRow", {
+            table: tableDisplay,
+            row: (located.absoluteRowIndex ?? located.page * pageSize + matchIdx) + 1,
+            col: labelCols,
+            val: labelVals,
+          })
+        );
+      } else {
+        setFkMatchedRowOrigIdx(null);
+        setCellSelection(null);
+        pushToast(
+          "warning",
+          t("db.fkRowNotFound", { table: tableDisplay, col: labelCols, val: labelVals })
+        );
+      }
+    } catch (err) {
+      if (reqId === navReqIdRef.current) {
+        pushToast("error", String(err));
+      }
+    } finally {
+      if (reqId === navReqIdRef.current) {
+        setLoadingData(false);
+      }
     }
   };
 
   const handleFkGoBack = async () => {
     if (fkBackStack.length === 0) return;
+    const reqId = ++navReqIdRef.current;
     const prev = fkBackStack[fkBackStack.length - 1]!;
     setFkBackStack((s) => s.slice(0, -1));
+
+    if (prev.namespace && prev.namespace !== selectedNs) {
+      skipNsResetRef.current = true;
+      setSelectedNs(prev.namespace);
+    }
+
     setSelectedObj(prev.obj);
     setActiveView("data");
+    setPageSize(prev.pageSize);
     setServerWhere(prev.serverWhere);
     setServerOrderBy(prev.serverOrderBy);
     setServerOrderDir(prev.serverOrderDir);
+    setColWidths(prev.colWidths);
+    setFrozenCols(prev.frozenCols);
+    setHiddenCols(prev.hiddenCols);
+    setColVisOpen(false);
     setFkMatchedRowOrigIdx(null);
-    await loadObjectData(prev.obj, prev.page, {
+
+    const res = await loadObjectData(prev.obj, prev.page, {
+      limit: prev.pageSize,
       whereClause: prev.serverWhere,
       orderBy: prev.serverOrderBy,
       orderDir: prev.serverOrderDir,
     });
+    if (reqId !== navReqIdRef.current) return;
+
+    setGridFilter(prev.gridFilter);
+    setSortCol(prev.sortCol);
+    setSortDir(prev.sortDir);
+    setFkMatchedRowOrigIdx(
+      prev.fkMatchedRowOrigIdx !== null && res && prev.fkMatchedRowOrigIdx < res.rows.length
+        ? prev.fkMatchedRowOrigIdx
+        : null
+    );
     setCellSelection(prev.cellSelection);
-    setInspectorRowOrigIdx(prev.inspectorRowOrigIdx);
+    setInspectorRowOrigIdx(
+      prev.inspectorRowOrigIdx !== null && res && prev.inspectorRowOrigIdx < res.rows.length
+        ? prev.inspectorRowOrigIdx
+        : null
+    );
     requestAnimationFrame(() => {
       if (gridContainerRef.current) {
         gridContainerRef.current.scrollTop = prev.scrollTop;
+        setGridScrollTop(prev.scrollTop);
       }
     });
   };
@@ -1883,13 +1949,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
   }, [normSel, activeGridResult]);
 
-  const fkByColName = useMemo(() => {
-    const map = new Map<string, DbForeignKeyInfo>();
-    for (const fk of tableForeignKeys) {
-      map.set(fk.column.toLowerCase(), fk);
-    }
-    return map;
-  }, [tableForeignKeys]);
+  const fkGroupsByCol = useMemo(
+    () => groupForeignKeysByColumn(tableForeignKeys),
+    [tableForeignKeys]
+  );
 
   const totalPages = useMemo(() => {
     if (previewResult?.totalRows === undefined || previewResult?.totalRows === null) return null;
@@ -2542,9 +2605,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     const isNull =
                       !hasEdit && (cell === null || cell === undefined);
                     const text = hasEdit ? editedCells[editKey]! : formatCell(cell);
-                    const fkInfo =
+                    const fkGroups =
                       isSql && res === previewResult && !isNull
-                        ? fkByColName.get(colName.toLowerCase())
+                        ? fkGroupsByCol.get(colName.toLowerCase())
                         : undefined;
                     const isEditingThis =
                       editable &&
@@ -2689,20 +2752,32 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             }}
                             className="w-full min-w-[72px] select-text rounded-sm border border-accent bg-app px-1.5 py-0.5 font-mono text-text-primary focus:outline-none"
                           />
-                        ) : fkInfo ? (
+                        ) : fkGroups && fkGroups.length > 0 ? (
                           <div className="flex items-center justify-between gap-1">
                             <span className="truncate">{text}</span>
-                            <button
-                              type="button"
-                              title={`FK → ${fkInfo.refTable}.${fkInfo.refColumn}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleJumpForeignKey(fkInfo.refTable, fkInfo.refColumn, displayVal);
-                              }}
-                              className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-accent/15 px-1 py-0.5 text-[9px] font-semibold text-accent hover:bg-accent hover:text-white"
-                            >
-                              <ExternalLink className="h-2.5 w-2.5" />
-                            </button>
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              {fkGroups.map((grp) => {
+                                const pairs = buildForeignKeyMatchPairs(grp, res.columns, row);
+                                if (!pairs) return null;
+                                const targetLabel = `${
+                                  grp.refSchema ? `${grp.refSchema}.` : ""
+                                }${grp.refTable}(${grp.columns.map((c) => c.refColumn).join(", ")})`;
+                                return (
+                                  <button
+                                    key={`${grp.name}-${grp.refTable}`}
+                                    type="button"
+                                    title={`FK → ${targetLabel}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleJumpForeignKey(grp, pairs);
+                                    }}
+                                    className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-accent/15 px-1 py-0.5 text-[9px] font-semibold text-accent hover:bg-accent hover:text-white"
+                                  >
+                                    <ExternalLink className="h-2.5 w-2.5" />
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
                         ) : (
                           text

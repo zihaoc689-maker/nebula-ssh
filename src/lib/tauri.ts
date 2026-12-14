@@ -12,6 +12,8 @@ import type {
   DbConnection,
   DbErDiagram,
   DbGroup,
+  DbKeyMatchPair,
+  DbLocateRowResult,
   DbNamespace,
   DbObjectItem,
   DbQueryResult,
@@ -493,6 +495,20 @@ export const api = {
       namespace,
       keyword,
       maxRowsPerTable,
+    }),
+  dbLocateFkRow: (
+    runtimeId: string,
+    namespace: string,
+    table: string,
+    pairs: DbKeyMatchPair[],
+    pageSize: number
+  ) =>
+    invoke<DbLocateRowResult>("db_locate_fk_row", {
+      runtimeId,
+      namespace,
+      table,
+      pairs,
+      pageSize,
     }),
   getAppLockStatus: () => invoke<AppLockStatus>("get_app_lock_status"),
   setAppLockPassword: (currentPassword: string | null, newPassword: string) =>

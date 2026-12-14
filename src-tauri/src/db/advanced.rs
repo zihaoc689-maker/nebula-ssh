@@ -96,8 +96,9 @@ pub async fn mysql_table_metadata(
     // Foreign Keys
     let fk_rows = sqlx::query(
         "SELECT CAST(kcu.CONSTRAINT_NAME AS CHAR), CAST(kcu.TABLE_NAME AS CHAR), \
-                CAST(kcu.COLUMN_NAME AS CHAR), CAST(kcu.REFERENCED_TABLE_NAME AS CHAR), \
-                CAST(kcu.REFERENCED_COLUMN_NAME AS CHAR), \
+                CAST(kcu.COLUMN_NAME AS CHAR), CAST(kcu.REFERENCED_TABLE_SCHEMA AS CHAR), \
+                CAST(kcu.REFERENCED_TABLE_NAME AS CHAR), CAST(kcu.REFERENCED_COLUMN_NAME AS CHAR), \
+                CAST(kcu.ORDINAL_POSITION AS UNSIGNED), \
                 CAST(rc.DELETE_RULE AS CHAR), CAST(rc.UPDATE_RULE AS CHAR) \
          FROM information_schema.KEY_COLUMN_USAGE kcu \
          LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
@@ -120,10 +121,15 @@ pub async fn mysql_table_metadata(
             name: mysql_str(&r, 0),
             table: mysql_str(&r, 1),
             column: mysql_str(&r, 2),
-            ref_table: mysql_str(&r, 3),
-            ref_column: mysql_str(&r, 4),
-            on_delete: mysql_opt_str(&r, 5),
-            on_update: mysql_opt_str(&r, 6),
+            ref_schema: mysql_opt_str(&r, 3),
+            ref_table: mysql_str(&r, 4),
+            ref_column: mysql_str(&r, 5),
+            ordinal_position: r
+                .try_get::<u64, _>(6)
+                .or_else(|_| r.try_get::<i64, _>(6).map(|v| v.max(1) as u64))
+                .unwrap_or(1) as u32,
+            on_delete: mysql_opt_str(&r, 7),
+            on_update: mysql_opt_str(&r, 8),
         })
         .collect();
 
@@ -143,15 +149,16 @@ pub async fn pg_table_metadata(
 
     let idx_rows = sqlx::query(
         "SELECT i.relname AS index_name, a.attname AS col_name, ix.indisunique, ix.indisprimary, \
-                am.amname AS idx_type \
+                am.amname AS idx_type, k.ord \
          FROM pg_class t \
          JOIN pg_namespace n ON n.oid = t.relnamespace \
          JOIN pg_index ix ON t.oid = ix.indrelid \
          JOIN pg_class i ON i.oid = ix.indexrelid \
          JOIN pg_am am ON am.oid = i.relam \
-         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
+         JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true \
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
          WHERE n.nspname = $1 AND t.relname = $2 \
-         ORDER BY i.relname",
+         ORDER BY i.relname, k.ord",
     )
     .bind(namespace)
     .bind(table)
@@ -178,19 +185,30 @@ pub async fn pg_table_metadata(
         }
     }
 
+    // Use pg_constraint + unnest(conkey, confkey) WITH ORDINALITY to preserve
+    // exact composite key pairing AND cross-schema referenced table namespaces.
     let fk_rows = sqlx::query(
-        "SELECT tc.constraint_name, tc.table_name, kcu.column_name, \
-                ccu.table_name AS ref_table, ccu.column_name AS ref_column, \
-                rc.delete_rule, rc.update_rule \
-         FROM information_schema.table_constraints tc \
-         JOIN information_schema.key_column_usage kcu \
-           ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema \
-         JOIN information_schema.constraint_column_usage ccu \
-           ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema \
-         LEFT JOIN information_schema.referential_constraints rc \
-           ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema \
-         WHERE tc.constraint_type = 'FOREIGN KEY' \
-           AND tc.table_schema = $1 AND tc.table_name = $2",
+        "SELECT c.conname::text, t.relname::text, la.attname::text, \
+                fn.nspname::text AS ref_schema, ft.relname::text AS ref_table, \
+                fa.attname::text AS ref_column, cols.ord::int4, \
+                CASE c.confdeltype \
+                  WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' \
+                  WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                END AS delete_rule, \
+                CASE c.confupdtype \
+                  WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' \
+                  WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                END AS update_rule \
+         FROM pg_constraint c \
+         JOIN pg_class t ON t.oid = c.conrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         JOIN pg_class ft ON ft.oid = c.confrelid \
+         JOIN pg_namespace fn ON fn.oid = ft.relnamespace \
+         JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(lnum, fnum, ord) ON true \
+         JOIN pg_attribute la ON la.attrelid = t.oid AND la.attnum = cols.lnum \
+         JOIN pg_attribute fa ON fa.attrelid = ft.oid AND fa.attnum = cols.fnum \
+         WHERE c.contype = 'f' AND n.nspname = $1 AND t.relname = $2 \
+         ORDER BY c.conname, cols.ord",
     )
     .bind(namespace)
     .bind(table)
@@ -204,10 +222,12 @@ pub async fn pg_table_metadata(
             name: r.try_get(0).unwrap_or_default(),
             table: r.try_get(1).unwrap_or_default(),
             column: r.try_get(2).unwrap_or_default(),
-            ref_table: r.try_get(3).unwrap_or_default(),
-            ref_column: r.try_get(4).unwrap_or_default(),
-            on_delete: r.try_get(5).ok(),
-            on_update: r.try_get(6).ok(),
+            ref_schema: r.try_get::<String, _>(3).ok().filter(|s| !s.is_empty()),
+            ref_table: r.try_get(4).unwrap_or_default(),
+            ref_column: r.try_get(5).unwrap_or_default(),
+            ordinal_position: r.try_get::<i32, _>(6).unwrap_or(1).max(1) as u32,
+            on_delete: r.try_get(7).ok(),
+            on_update: r.try_get(8).ok(),
         })
         .collect();
 
@@ -259,26 +279,62 @@ pub async fn sqlite_table_metadata(
     let mut foreign_keys = Vec::new();
     let fk_sql = format!("PRAGMA foreign_key_list({})", q_tbl);
     if let Ok(mut stmt) = c.prepare(&fk_sql) {
-        if let Ok(mapped) = stmt.query_map([], |r| {
-            let id: i64 = r.get(0)?;
-            let ref_table: String = r.get(2)?;
-            let from_col: String = r.get(3)?;
-            let to_col: String = r.get(4)?;
-            let on_update: String = r.get(5)?;
-            let on_delete: String = r.get(6)?;
-            Ok(DbForeignKeyInfo {
+        let raw_fks: Vec<(i64, i64, String, String, Option<String>, String, String)> = stmt
+            .query_map([], |r| {
+                let id: i64 = r.get(0)?;
+                let seq: i64 = r.get(1)?;
+                let ref_table: String = r.get(2)?;
+                let from_col: String = r.get(3)?;
+                let to_col: Option<String> = r.get(4)?;
+                let on_update: String = r.get(5)?;
+                let on_delete: String = r.get(6)?;
+                Ok((id, seq, ref_table, from_col, to_col, on_update, on_delete))
+            })
+            .ok()
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+
+        // Resolve implicit `REFERENCES parent` (where PRAGMA `to` column is NULL) using parent PK ordinal order
+        let mut parent_pk_cache: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, seq, ref_table, from_col, to_col_opt, on_update, on_delete) in raw_fks {
+            let ref_column = match to_col_opt.filter(|s| !s.is_empty()) {
+                Some(col) => col,
+                None => {
+                    let pks = parent_pk_cache.entry(ref_table.clone()).or_insert_with(|| {
+                        let p_sql = format!("PRAGMA table_info({})", quote_pg_ident(&ref_table));
+                        let mut pk_cols: Vec<(i64, String)> = c
+                            .prepare(&p_sql)
+                            .ok()
+                            .and_then(|mut s| {
+                                s.query_map([], |r| Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?)))
+                                    .ok()
+                                    .map(|it| {
+                                        it.filter_map(Result::ok)
+                                            .filter(|(pk, _)| *pk > 0)
+                                            .collect()
+                                    })
+                            })
+                            .unwrap_or_default();
+                        pk_cols.sort_by_key(|(ord, _)| *ord);
+                        pk_cols.into_iter().map(|(_, name)| name).collect()
+                    });
+                    match pks.get(seq.max(0) as usize) {
+                        Some(col) => col.clone(),
+                        None => continue,
+                    }
+                }
+            };
+            foreign_keys.push(DbForeignKeyInfo {
                 name: format!("fk_{}_{}", table, id),
                 table: table.to_string(),
                 column: from_col,
+                ref_schema: Some("main".to_string()),
                 ref_table,
-                ref_column: to_col,
+                ref_column,
+                ordinal_position: (seq.max(0) + 1) as u32,
                 on_delete: Some(on_delete),
                 on_update: Some(on_update),
-            })
-        }) {
-            for fk in mapped.flatten() {
-                foreign_keys.push(fk);
-            }
+            });
         }
     }
 
@@ -322,9 +378,11 @@ pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<Db
 
     let fk_rows = sqlx::query(
         "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
-                CAST(REFERENCED_TABLE_NAME AS CHAR), CAST(REFERENCED_COLUMN_NAME AS CHAR) \
+                CAST(REFERENCED_TABLE_SCHEMA AS CHAR), CAST(REFERENCED_TABLE_NAME AS CHAR), \
+                CAST(REFERENCED_COLUMN_NAME AS CHAR), CAST(ORDINAL_POSITION AS UNSIGNED) \
          FROM information_schema.KEY_COLUMN_USAGE \
-         WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL",
+         WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
+         ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
     )
     .bind(namespace)
     .fetch_all(pool)
@@ -337,8 +395,13 @@ pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<Db
             name: mysql_str(&r, 0),
             table: mysql_str(&r, 1),
             column: mysql_str(&r, 2),
-            ref_table: mysql_str(&r, 3),
-            ref_column: mysql_str(&r, 4),
+            ref_schema: mysql_opt_str(&r, 3),
+            ref_table: mysql_str(&r, 4),
+            ref_column: mysql_str(&r, 5),
+            ordinal_position: r
+                .try_get::<u64, _>(6)
+                .or_else(|_| r.try_get::<i64, _>(6).map(|v| v.max(1) as u64))
+                .unwrap_or(1) as u32,
             on_delete: None,
             on_update: None,
         })

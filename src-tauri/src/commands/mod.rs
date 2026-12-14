@@ -12,12 +12,12 @@ use crate::error::{AppError, AppResult};
 use crate::local_pty::LocalPtyManager;
 use crate::models::{
     AppLockStatus, AppSettings, BatchExecResult, ConnectionInfo, DbColumnInfo, DbConnectResponse,
-    DbConnection, DbErDiagram, DbGroup, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem,
-    DbSearchHit, DbSecretInput, DbTableMetadata, DbTestResult, EncryptedBackupSummary,
-    HistoryEntry, KnownHostEntry, LocalShellInfo, MongoIndexInfo, ParsedSshConfigHost,
-    PortForwardRule, PortForwardState, QuickConnectRequest, RedisKeyDetail, ServerMetrics, Session,
-    SessionExportBundle, SessionGroup, SessionSecretInput, SftpEntry, Snippet, SshKeyEntry,
-    TestConnectionResult, TransferTask, UpdateCheckResult,
+    DbConnection, DbErDiagram, DbGroup, DbKeyMatchPair, DbLocateRowResult, DbNamespace,
+    DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbTableMetadata,
+    DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry, LocalShellInfo,
+    MongoIndexInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState, QuickConnectRequest,
+    RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup, SessionSecretInput,
+    SftpEntry, Snippet, SshKeyEntry, TestConnectionResult, TransferTask, UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
@@ -1544,6 +1544,21 @@ pub async fn db_search_database(
             &keyword,
             max_rows_per_table.unwrap_or(5),
         )
+        .await
+}
+
+#[tauri::command]
+pub async fn db_locate_fk_row(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    table: String,
+    pairs: Vec<DbKeyMatchPair>,
+    page_size: u64,
+) -> AppResult<DbLocateRowResult> {
+    state
+        .databases
+        .locate_foreign_key_row(&runtime_id, &namespace, &table, &pairs, page_size)
         .await
 }
 

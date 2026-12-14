@@ -441,10 +441,25 @@ export interface DbForeignKeyInfo {
   name: string;
   table: string;
   column: string;
+  refSchema?: string | null;
   refTable: string;
   refColumn: string;
+  ordinalPosition?: number;
   onDelete?: string | null;
   onUpdate?: string | null;
+}
+
+export interface DbKeyMatchPair {
+  column: string;
+  value: unknown;
+}
+
+export interface DbLocateRowResult {
+  found: boolean;
+  page: number;
+  rowIndexInPage?: number | null;
+  absoluteRowIndex?: number | null;
+  data: DbQueryResult;
 }
 
 export interface DbTableMetadata {

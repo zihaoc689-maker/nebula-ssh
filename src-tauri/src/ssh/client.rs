@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use russh::client::{self, Handle};
+use russh::client::{self, ChannelOpenHandle, Handle};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::{self, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::Channel;
-use russh_keys::key::PublicKey;
 use tauri::AppHandle;
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
@@ -44,14 +44,14 @@ pub struct NebulaSshHandler {
     pub remote_forwards: RemoteForwardMap,
 }
 
-#[async_trait]
 impl client::Handler for NebulaSshHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let public_key = server_public_key.public_key();
         let accepted = self
             .verifier
             .verify_host_key(
@@ -60,7 +60,7 @@ impl client::Handler for NebulaSshHandler {
                 &self.host,
                 self.port,
                 self.hop_label.clone(),
-                server_public_key,
+                &public_key,
             )
             .await
             .unwrap_or(false);
@@ -74,6 +74,7 @@ impl client::Handler for NebulaSshHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let target = {
@@ -86,6 +87,7 @@ impl client::Handler for NebulaSshHandler {
         };
 
         if let Some((target_host, target_port)) = target {
+            reply.accept().await;
             tokio::spawn(async move {
                 if let Ok(mut local_stream) =
                     TcpStream::connect((target_host.as_str(), target_port)).await
@@ -244,7 +246,7 @@ pub async fn authenticate_handle(
                 .authenticate_password(&auth.username, password)
                 .await
                 .map_err(|e| AppError::Ssh(format!("Password auth error: {}", e)))?;
-            if !ok {
+            if !ok.success() {
                 return Err(AppError::Ssh(
                     "Password authentication rejected by server".to_string(),
                 ));
@@ -258,18 +260,25 @@ pub async fn authenticate_handle(
                 .filter(|p| !p.trim().is_empty())
                 .ok_or_else(|| AppError::InvalidInput("Private key path is required".into()))?;
             let expanded = expand_tilde(key_path);
-            let key_pair = russh_keys::load_secret_key(&expanded, auth.passphrase.as_deref())
+            let key_pair = keys::load_secret_key(&expanded, auth.passphrase.as_deref())
                 .map_err(|e| {
                     AppError::Ssh(format!(
                         "Failed to load private key ({}): {}",
                         expanded, e
                     ))
                 })?;
+            let hash_alg = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg);
             let ok = handle
-                .authenticate_publickey(&auth.username, Arc::new(key_pair))
+                .authenticate_publickey(&auth.username, key_with_alg)
                 .await
                 .map_err(|e| AppError::Ssh(format!("Public key auth error: {}", e)))?;
-            if !ok {
+            if !ok.success() {
                 return Err(AppError::Ssh(
                     "Public key authentication rejected by server".to_string(),
                 ));
@@ -285,9 +294,12 @@ async fn authenticate_via_agent(
     handle: &mut Handle<NebulaSshHandler>,
     username: &str,
 ) -> AppResult<()> {
-    let mut agent = russh_keys::agent::client::AgentClient::connect_env()
+    let mut agent = keys::agent::client::AgentClient::connect_env()
         .await
         .map_err(|e| AppError::Ssh(format!("SSH Agent unavailable (SSH_AUTH_SOCK): {}", e)))?;
+    if let Some(binding) = handle.agent_session_binding() {
+        let _ = agent.bind_session(binding, false).await;
+    }
     let identities = agent
         .request_identities()
         .await
@@ -297,11 +309,26 @@ async fn authenticate_via_agent(
             "SSH Agent has no loaded identities".to_string(),
         ));
     }
-    for key in identities {
-        let (returned_agent, res) = handle.authenticate_future(username, key, agent).await;
-        agent = returned_agent;
-        if let Ok(true) = res {
-            return Ok(());
+    let hash_alg = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for identity in identities {
+        let key = match identity {
+            AgentIdentity::PublicKey { key, .. } => key,
+            AgentIdentity::Certificate { certificate, .. } => {
+                PublicKey::new(certificate.public_key().clone(), "")
+            }
+        };
+        if let Ok(res) = handle
+            .authenticate_publickey_with(username, key, hash_alg, &mut agent)
+            .await
+        {
+            if res.success() {
+                return Ok(());
+            }
         }
     }
     Err(AppError::Ssh(
@@ -324,7 +351,10 @@ async fn authenticate_via_agent(
                 e
             ))
         })?;
-    let mut agent = russh_keys::agent::client::AgentClient::connect(pipe);
+    let mut agent = keys::agent::client::AgentClient::connect(pipe);
+    if let Some(binding) = handle.agent_session_binding() {
+        let _ = agent.bind_session(binding, false).await;
+    }
     let identities = agent
         .request_identities()
         .await
@@ -334,11 +364,26 @@ async fn authenticate_via_agent(
             "SSH Agent has no loaded identities".to_string(),
         ));
     }
-    for key in identities {
-        let (returned_agent, res) = handle.authenticate_future(username, key, agent).await;
-        agent = returned_agent;
-        if let Ok(true) = res {
-            return Ok(());
+    let hash_alg = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for identity in identities {
+        let key = match identity {
+            AgentIdentity::PublicKey { key, .. } => key,
+            AgentIdentity::Certificate { certificate, .. } => {
+                PublicKey::new(certificate.public_key().clone(), "")
+            }
+        };
+        if let Ok(res) = handle
+            .authenticate_publickey_with(username, key, hash_alg, &mut agent)
+            .await
+        {
+            if res.success() {
+                return Ok(());
+            }
         }
     }
     Err(AppError::Ssh(

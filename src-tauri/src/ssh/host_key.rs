@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
-use russh_keys::key::PublicKey;
-use russh_keys::PublicKeyBase64;
+use russh::keys::{HashAlg, PublicKey, PublicKeyBase64};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
@@ -35,8 +34,8 @@ impl HostKeyVerifier {
         server_key: &PublicKey,
     ) -> AppResult<bool> {
         let host_port = format!("{}:{}", host, port);
-        let key_type = server_key.name().to_string();
-        let fingerprint = format!("SHA256:{}", server_key.fingerprint());
+        let key_type = server_key.algorithm().as_str().to_string();
+        let fingerprint = server_key.fingerprint(HashAlg::Sha256).to_string();
         let pub_b64 = server_key.public_key_base64();
 
         let existing = self.store.load_known_hosts()?;
