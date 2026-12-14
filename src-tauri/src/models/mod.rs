@@ -250,6 +250,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_restore_workspace")]
     pub restore_workspace_on_startup: bool,
+    #[serde(default)]
+    pub app_lock_enabled: bool,
+    #[serde(default)]
+    pub auto_lock_minutes: u32,
     pub default_reconnect_attempts: u32,
     pub default_reconnect_interval_ms: u64,
 }
@@ -333,6 +337,8 @@ impl Default for AppSettings {
             log_highlight_enabled: default_log_highlight_enabled(),
             minimize_to_tray: false,
             restore_workspace_on_startup: default_restore_workspace(),
+            app_lock_enabled: false,
+            auto_lock_minutes: 0,
             default_reconnect_attempts: 3,
             default_reconnect_interval_ms: 2000,
         }
@@ -793,4 +799,36 @@ pub struct EncryptedBackupSummary {
     pub db_connections: usize,
     pub db_groups: usize,
     pub snippets: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExecResult {
+    pub session_id: String,
+    pub session_name: String,
+    pub host: String,
+    pub ok: bool,
+    pub exit_code: Option<u32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSearchHit {
+    pub table: String,
+    pub matched_rows: u64,
+    pub matched_columns: Vec<String>,
+    pub sample_columns: Vec<String>,
+    pub sample_rows: Vec<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLockStatus {
+    pub enabled: bool,
+    pub has_password: bool,
+    pub auto_lock_minutes: u32,
 }

@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Columns3,
   Copy,
   Database,
   Download,
@@ -36,6 +37,7 @@ import {
   Network,
   PanelRightOpen,
   Pencil,
+  Pin,
   Play,
   Plus,
   RefreshCw,
@@ -111,6 +113,53 @@ const DbMongoToolkit = lazy(() =>
 const DbEsInspectorBar = lazy(() =>
   import("./DbMongoEsExtras").then((m) => ({ default: m.DbEsInspectorBar }))
 );
+const DbFindInDatabaseModal = lazy(() =>
+  import("./DbFindInDatabaseModal").then((m) => ({ default: m.DbFindInDatabaseModal }))
+);
+
+function parseClipboardTsv(text: string): string[][] {
+  const clean = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell.length === 0) {
+      inQuotes = true;
+    } else if (ch === "\t") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  // Strip trailing completely empty line caused by Excel's trailing newline
+  while (rows.length > 0 && rows[rows.length - 1]!.every((c) => c === "")) {
+    rows.pop();
+  }
+  return rows;
+}
 
 interface RedisTreeNode {
   name: string;
@@ -518,10 +567,16 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [gridFilter, setGridFilter] = useState("");
 
-  // Advanced DB Modals & Dialogs (Create Table, ER Diagram, SQL Dump, Create DB, Param Prompt)
+  // Advanced DB Modals & Dialogs (Create Table, ER Diagram, SQL Dump, Find in DB, Save As, Create DB, Param Prompt)
   const [createTableOpen, setCreateTableOpen] = useState(false);
   const [erModalOpen, setErModalOpen] = useState(false);
   const [dumpModalOpen, setDumpModalOpen] = useState(false);
+  const [findInDbOpen, setFindInDbOpen] = useState(false);
+  const [saveAsModal, setSaveAsModal] = useState<{
+    mode: "view" | "table";
+    name: string;
+    sql: string;
+  } | null>(null);
   const [createDbOpen, setCreateDbOpen] = useState(false);
   const [newDbName, setNewDbName] = useState("");
   const [sqlParamPrompt, setSqlParamPrompt] = useState<{
@@ -529,6 +584,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     params: string[];
     values: Record<string, string>;
   } | null>(null);
+
+  // Data Grid Pro: Column widths, frozen left columns, hidden columns
+  const [colWidths, setColWidths] = useState<Record<string, number>>({});
+  const [frozenCols, setFrozenCols] = useState<number>(0);
+  const [hiddenCols, setHiddenCols] = useState<string[]>([]);
+  const [colVisOpen, setColVisOpen] = useState(false);
 
   // Manual Transaction Mode (SQL)
   const [txMode, setTxMode] = useState<"auto" | "manual">("auto");
@@ -873,6 +934,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
     const onWindowClick = () => {
       setGridContextMenu(null);
+      setColVisOpen(false);
     };
     window.addEventListener("mouseup", onMouseUp);
     window.addEventListener("click", onWindowClick);
@@ -1055,6 +1117,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     setInspectorRowOrigIdx(null);
     setFkBackStack([]);
     setFkMatchedRowOrigIdx(null);
+    setColWidths({});
+    setFrozenCols(0);
+    setHiddenCols([]);
+    setColVisOpen(false);
     setServerWhere("");
     setServerOrderBy("");
     setServerOrderDir("ASC");
@@ -2101,6 +2167,105 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
 
     const editable = canEditSqlTable && res === previewResult;
+    const isDataTab = res === previewResult;
+    const hiddenSet = isDataTab ? new Set(hiddenCols) : new Set<string>();
+    const visibleColEntries = res.columns
+      .map((name, origColIdx) => ({ name, origColIdx }))
+      .filter((c) => !hiddenSet.has(c.name));
+    const effectiveFrozen = isDataTab ? Math.min(frozenCols, visibleColEntries.length) : 0;
+
+    // Precompute sticky left offsets for frozen columns
+    const ROW_NUM_W = 44;
+    const frozenLefts: number[] = [];
+    let runningLeft = ROW_NUM_W;
+    for (let i = 0; i < effectiveFrozen; i++) {
+      frozenLefts.push(runningLeft);
+      const colName = visibleColEntries[i]!.name;
+      runningLeft += colWidths[colName] ?? 140;
+    }
+
+    const startColResize = (colName: string, currentW: number, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      document.body.style.cursor = "col-resize";
+      const onMove = (ev: MouseEvent) => {
+        const nextW = Math.min(640, Math.max(64, Math.round(currentW + (ev.clientX - startX))));
+        setColWidths((prev) => ({ ...prev, [colName]: nextW }));
+      };
+      const onUp = () => {
+        document.body.style.cursor = "";
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    };
+
+    const autoFitCol = (colName: string, origColIdx: number) => {
+      let maxChars = colName.length + 4;
+      const sample = res.rows.slice(0, 120);
+      for (const r of sample) {
+        const txt = formatCell(r[origColIdx]);
+        // Weight CJK chars slightly wider
+        let len = 0;
+        for (let k = 0; k < Math.min(txt.length, 80); k++) {
+          len += txt.charCodeAt(k) > 255 ? 1.85 : 1;
+        }
+        if (len > maxChars) maxChars = len;
+      }
+      const computed = Math.min(480, Math.max(76, Math.round(maxChars * (gridFontPx * 0.65) + 28)));
+      setColWidths((prev) => ({ ...prev, [colName]: computed }));
+    };
+
+    const handleGridPaste = (e: React.ClipboardEvent) => {
+      if (!editable) return;
+      // Don't hijack paste inside an active cell input
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (!text.trim()) return;
+      const matrix = parseClipboardTsv(text);
+      if (matrix.length === 0) return;
+      e.preventDefault();
+
+      // Auto-detect if first row is column headers (at least 2 matching column names)
+      const colLowerMap = new Map<string, string>();
+      res.columns.forEach((c) => colLowerMap.set(c.toLowerCase(), c));
+      const firstRowMatches = matrix[0]!.filter((h) => colLowerMap.has(h.trim().toLowerCase()));
+      const hasHeaderRow = firstRowMatches.length >= 2 && matrix.length > 1;
+      const startColOffset = normSel ? Math.min(normSel.minC, Math.max(0, visibleColEntries.length - 1)) : 0;
+
+      const dataRows = hasHeaderRow ? matrix.slice(1) : matrix;
+      const headerCols = hasHeaderRow
+        ? matrix[0]!.map((h) => colLowerMap.get(h.trim().toLowerCase()) ?? null)
+        : null;
+
+      const newDrafts: Record<string, string>[] = [];
+      for (const vals of dataRows) {
+        if (vals.every((v) => v.trim() === "")) continue;
+        const draft: Record<string, string> = {};
+        res.columns.forEach((c) => {
+          draft[c] = "";
+        });
+        vals.forEach((cellVal, idx) => {
+          if (headerCols) {
+            const targetCol = headerCols[idx];
+            if (targetCol) draft[targetCol] = cellVal;
+          } else {
+            const entry = visibleColEntries[startColOffset + idx];
+            if (entry) draft[entry.name] = cellVal;
+          }
+        });
+        newDrafts.push(draft);
+      }
+
+      if (newDrafts.length > 0) {
+        setInsertedRows((prev) => [...newDrafts, ...prev]);
+        pushToast("success", t("db.pastedRows", { count: newDrafts.length }));
+      }
+    };
+
     const estRowHeight = Math.max(24, Math.round(gridFontPx * 1.55 + cellPadY * 2 + 2));
     const useVirtual = indexedRows.length > 80;
     const overscan = 14;
@@ -2117,6 +2282,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       <div
         ref={gridContainerRef}
         tabIndex={0}
+        onPaste={handleGridPaste}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (el.clientHeight > 0 && Math.abs(el.clientHeight - gridViewportHeight) > 20) {
@@ -2131,7 +2297,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           style={{ fontSize: `${gridFontPx}px` }}
           className="w-full border-collapse text-left font-mono"
         >
-          <thead className="sticky top-0 z-10 bg-sidebar text-text-secondary">
+          <thead className="sticky top-0 z-20 bg-sidebar text-text-secondary">
             <tr>
               <th
                 title={t("db.selectAll")}
@@ -2140,42 +2306,63 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     startRow: 0,
                     startCol: 0,
                     endRow: Math.max(0, displayRes.rows.length - 1),
-                    endCol: res.columns.length - 1,
+                    endCol: Math.max(0, visibleColEntries.length - 1),
                   })
                 }
-                style={{ padding: `${cellPadY}px ${cellPadX}px` }}
-                className="w-10 cursor-pointer border-b border-r border-border text-center text-[10px] text-text-muted hover:bg-hover hover:text-accent"
+                style={{
+                  padding: `${cellPadY}px ${cellPadX}px`,
+                  width: ROW_NUM_W,
+                  minWidth: ROW_NUM_W,
+                  position: effectiveFrozen > 0 ? "sticky" : undefined,
+                  left: effectiveFrozen > 0 ? 0 : undefined,
+                  zIndex: effectiveFrozen > 0 ? 30 : undefined,
+                }}
+                className="cursor-pointer border-b border-r border-border bg-sidebar text-center text-[10px] text-text-muted hover:bg-hover hover:text-accent"
               >
                 #
               </th>
-              {res.columns.map((col, cIdx) => {
+              {visibleColEntries.map(({ name: col, origColIdx }, visIdx) => {
                 const colSelected =
-                  normSel !== null && cIdx >= normSel.minC && cIdx <= normSel.maxC;
-                const isSorted = sortCol === cIdx;
+                  normSel !== null && origColIdx >= normSel.minC && origColIdx <= normSel.maxC;
+                const isSorted = sortCol === origColIdx;
+                const isFrozen = visIdx < effectiveFrozen;
+                const isLastFrozen = isFrozen && visIdx === effectiveFrozen - 1;
+                const customW = colWidths[col] ?? (isFrozen ? 140 : undefined);
                 return (
                   <th
                     key={col}
                     onClick={() =>
                       setCellSelection({
                         startRow: 0,
-                        startCol: cIdx,
+                        startCol: origColIdx,
                         endRow: Math.max(0, displayRes.rows.length - 1),
-                        endCol: cIdx,
+                        endCol: origColIdx,
                       })
                     }
-                    style={{ padding: `${cellPadY}px ${cellPadX}px` }}
-                    className={`max-w-[260px] cursor-pointer border-b border-r border-border font-semibold hover:bg-hover ${
+                    style={{
+                      padding: `${cellPadY}px ${cellPadX}px`,
+                      width: customW,
+                      minWidth: customW ?? 88,
+                      maxWidth: customW ?? 280,
+                      position: isFrozen ? "sticky" : "relative",
+                      left: isFrozen ? frozenLefts[visIdx] : undefined,
+                      zIndex: isFrozen ? 30 : undefined,
+                      boxShadow: isLastFrozen
+                        ? "2px 0 6px -2px rgba(0, 0, 0, 0.35)"
+                        : undefined,
+                    }}
+                    className={`group/colhdr cursor-pointer border-b border-r border-border bg-sidebar font-semibold hover:bg-hover ${
                       colSelected ? "bg-accent/15 text-accent" : ""
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center justify-between gap-1.5 pr-1">
                       <span className="truncate">{col}</span>
                       <button
                         type="button"
                         title={t("db.sortColTip")}
                         onClick={(e) => {
                           e.stopPropagation();
-                          toggleSort(cIdx);
+                          toggleSort(origColIdx);
                         }}
                         className={`shrink-0 rounded-sm p-0.5 hover:bg-panel ${
                           isSorted ? "text-accent" : "text-text-muted/60 hover:text-text-primary"
@@ -2192,6 +2379,22 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         )}
                       </button>
                     </div>
+                    {/* Draggable column width resize handle (double-click to auto-fit) */}
+                    <div
+                      role="separator"
+                      title={t("db.colResizeTip")}
+                      onMouseDown={(e) => {
+                        const thW =
+                          e.currentTarget.parentElement?.getBoundingClientRect().width ?? 140;
+                        startColResize(col, customW ?? thW, e);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        autoFitCol(col, origColIdx);
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-0 right-0 top-0 w-1.5 cursor-col-resize bg-transparent hover:bg-accent/60"
+                    />
                   </th>
                 );
               })}
@@ -2209,8 +2412,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   className="border-b border-border/60"
                 >
                   <td
-                    style={{ padding: `${cellPadY}px ${cellPadX}px` }}
-                    className="border-r border-border/50 text-center text-[10px] font-bold text-success"
+                    style={{
+                      padding: `${cellPadY}px ${cellPadX}px`,
+                      position: effectiveFrozen > 0 ? "sticky" : undefined,
+                      left: effectiveFrozen > 0 ? 0 : undefined,
+                      zIndex: effectiveFrozen > 0 ? 15 : undefined,
+                    }}
+                    className="border-r border-border/50 bg-sidebar text-center text-[10px] font-bold text-success"
                   >
                     <button
                       type="button"
@@ -2223,32 +2431,40 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       +{insIdx + 1}
                     </button>
                   </td>
-                  {res.columns.map((colName) => (
-                    <td
-                      key={colName}
-                      style={{ padding: "2px 4px" }}
-                      className="border-r border-border/50"
-                    >
-                      <input
-                        type="text"
-                        value={draftRow[colName] ?? ""}
-                        placeholder="NULL"
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setInsertedRows((prev) =>
-                            prev.map((r, idx) => (idx === insIdx ? { ...r, [colName]: v } : r))
-                          );
+                  {visibleColEntries.map(({ name: colName }, visIdx) => {
+                    const isFrozen = visIdx < effectiveFrozen;
+                    return (
+                      <td
+                        key={colName}
+                        style={{
+                          padding: "2px 4px",
+                          position: isFrozen ? "sticky" : undefined,
+                          left: isFrozen ? frozenLefts[visIdx] : undefined,
+                          zIndex: isFrozen ? 15 : undefined,
                         }}
-                        className="w-full min-w-[60px] select-text rounded-sm border border-success/40 bg-app px-1.5 py-0.5 font-mono text-text-primary focus:border-accent focus:outline-none"
-                      />
-                    </td>
-                  ))}
+                        className="border-r border-border/50 bg-app"
+                      >
+                        <input
+                          type="text"
+                          value={draftRow[colName] ?? ""}
+                          placeholder="NULL"
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setInsertedRows((prev) =>
+                              prev.map((r, idx) => (idx === insIdx ? { ...r, [colName]: v } : r))
+                            );
+                          }}
+                          className="w-full min-w-[60px] select-text rounded-sm border border-success/40 bg-app px-1.5 py-0.5 font-mono text-text-primary focus:border-accent focus:outline-none"
+                        />
+                      </td>
+                    );
+                  })}
                 </tr>
               ))}
 
             {topSpacerPx > 0 && (
               <tr aria-hidden="true">
-                <td colSpan={res.columns.length + 1} style={{ height: topSpacerPx, padding: 0 }} />
+                <td colSpan={visibleColEntries.length + 1} style={{ height: topSpacerPx, padding: 0 }} />
               </tr>
             )}
 
@@ -2289,8 +2505,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       if (res === previewResult) setInspectorRowOrigIdx(origIdx);
                     }}
                     title={t("db.rowInspector")}
-                    style={{ padding: `${cellPadY}px ${cellPadX}px` }}
-                    className={`group/rownum cursor-pointer border-r border-border/50 text-center text-[10px] hover:bg-hover ${
+                    style={{
+                      padding: `${cellPadY}px ${cellPadX}px`,
+                      position: effectiveFrozen > 0 ? "sticky" : undefined,
+                      left: effectiveFrozen > 0 ? 0 : undefined,
+                      zIndex: effectiveFrozen > 0 ? 15 : undefined,
+                    }}
+                    className={`group/rownum cursor-pointer border-r border-border/50 bg-sidebar text-center text-[10px] hover:bg-hover ${
                       rowSelected || inspectorRowOrigIdx === origIdx
                         ? "bg-accent/15 font-semibold text-accent"
                         : "text-text-muted"
@@ -2313,14 +2534,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       )}
                     </div>
                   </td>
-                  {row.map((cell, cIdx) => {
+                  {visibleColEntries.map(({ name: colName, origColIdx: cIdx }, visIdx) => {
+                    const cell = row[cIdx];
                     const editKey = `${origIdx}:${cIdx}`;
                     const hasEdit = editable && editKey in editedCells;
                     const displayVal = hasEdit ? editedCells[editKey]! : cell;
                     const isNull =
                       !hasEdit && (cell === null || cell === undefined);
                     const text = hasEdit ? editedCells[editKey]! : formatCell(cell);
-                    const colName = res.columns[cIdx] ?? "";
                     const fkInfo =
                       isSql && res === previewResult && !isNull
                         ? fkByColName.get(colName.toLowerCase())
@@ -2335,12 +2556,18 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       rIdx <= normSel.maxR &&
                       cIdx >= normSel.minC &&
                       cIdx <= normSel.maxC;
+                    const isFrozen = visIdx < effectiveFrozen;
+                    const isLastFrozen = isFrozen && visIdx === effectiveFrozen - 1;
+                    const customW = colWidths[colName] ?? (isFrozen ? 140 : undefined);
                     const boxShadows: string[] = [];
                     if (inSelection && normSel) {
                       if (rIdx === normSel.minR) boxShadows.push("inset 0 1.5px 0 0 var(--accent)");
                       if (rIdx === normSel.maxR) boxShadows.push("inset 0 -1.5px 0 0 var(--accent)");
                       if (cIdx === normSel.minC) boxShadows.push("inset 1.5px 0 0 0 var(--accent)");
                       if (cIdx === normSel.maxC) boxShadows.push("inset -1.5px 0 0 0 var(--accent)");
+                    }
+                    if (isLastFrozen) {
+                      boxShadows.push("2px 0 6px -2px rgba(0, 0, 0, 0.35)");
                     }
 
                     return (
@@ -2404,14 +2631,22 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         }}
                         style={{
                           padding: isEditingThis ? "2px 4px" : `${cellPadY}px ${cellPadX}px`,
+                          width: customW,
+                          minWidth: customW,
+                          maxWidth: customW ?? 340,
+                          position: isFrozen ? "sticky" : undefined,
+                          left: isFrozen ? frozenLefts[visIdx] : undefined,
+                          zIndex: isFrozen ? 15 : undefined,
                           boxShadow: boxShadows.length > 0 ? boxShadows.join(", ") : undefined,
                           backgroundColor: hasEdit
-                            ? "color-mix(in srgb, var(--warning) 20%, transparent)"
+                            ? "color-mix(in srgb, var(--warning) 20%, var(--bg-app))"
                             : inSelection
-                              ? "color-mix(in srgb, var(--accent) 20%, transparent)"
-                              : undefined,
+                              ? "color-mix(in srgb, var(--accent) 20%, var(--bg-app))"
+                              : isFrozen
+                                ? "var(--bg-app)"
+                                : undefined,
                         }}
-                        className={`max-w-[340px] cursor-cell truncate border-r border-border/50 ${
+                        className={`cursor-cell truncate border-r border-border/50 ${
                           isNull
                             ? "italic text-text-muted"
                             : typeof displayVal === "number"
@@ -2462,7 +2697,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               title={`FK → ${fkInfo.refTable}.${fkInfo.refColumn}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleJumpForeignKey(fkInfo.refTable, fkInfo.refColumn, displayVal);
+                                void handleJumpForeignKey(fkInfo.refTable, fkInfo.refColumn, displayVal);
                               }}
                               className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-accent/15 px-1 py-0.5 text-[9px] font-semibold text-accent hover:bg-accent hover:text-white"
                             >
@@ -2481,7 +2716,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
             {bottomSpacerPx > 0 && (
               <tr aria-hidden="true">
-                <td colSpan={res.columns.length + 1} style={{ height: bottomSpacerPx, padding: 0 }} />
+                <td colSpan={visibleColEntries.length + 1} style={{ height: bottomSpacerPx, padding: 0 }} />
               </tr>
             )}
           </tbody>
@@ -2794,6 +3029,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   )}
                   {isSql && selectedNs && (
                     <>
+                      <button
+                        type="button"
+                        title={t("db.findInDbTitle")}
+                        onClick={() => setFindInDbOpen(true)}
+                        className="rounded-sm p-0.5 hover:bg-hover hover:text-accent"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         type="button"
                         title={t("db.erDiagram")}
@@ -3463,16 +3706,107 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
                       <div className="flex flex-wrap items-center gap-1.5">
                         {previewResult && resultFormat === "table" && (
-                          <div className="relative flex items-center">
-                            <Filter className="pointer-events-none absolute left-1.5 h-3 w-3 text-text-muted" />
-                            <input
-                              type="text"
-                              value={gridFilter}
-                              onChange={(e) => setGridFilter(e.target.value)}
-                              placeholder={t("db.quickFilterRows")}
-                              className="h-6 w-28 rounded-sm border border-border bg-app pl-5 pr-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:w-40 focus:border-accent focus:outline-none"
-                            />
-                          </div>
+                          <>
+                            <div className="relative flex items-center">
+                              <Filter className="pointer-events-none absolute left-1.5 h-3 w-3 text-text-muted" />
+                              <input
+                                type="text"
+                                value={gridFilter}
+                                onChange={(e) => setGridFilter(e.target.value)}
+                                placeholder={t("db.quickFilterRows")}
+                                className="h-6 w-28 rounded-sm border border-border bg-app pl-5 pr-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:w-40 focus:border-accent focus:outline-none"
+                              />
+                            </div>
+                            {/* Freeze First N Columns */}
+                            <div
+                              title={t("db.freezeColsTip")}
+                              className="inline-flex h-6 items-center gap-1 rounded-sm border border-border bg-app px-1.5 text-[10.5px] text-text-secondary"
+                            >
+                              <Pin className={`h-3 w-3 ${frozenCols > 0 ? "text-accent" : "text-text-muted"}`} />
+                              <select
+                                value={frozenCols}
+                                onChange={(e) => setFrozenCols(Number(e.target.value) || 0)}
+                                className="bg-transparent font-mono text-[10.5px] text-text-primary focus:outline-none"
+                              >
+                                <option value={0}>{t("db.freezeNone")}</option>
+                                <option value={1}>1 {t("db.colShort")}</option>
+                                <option value={2}>2 {t("db.colShort")}</option>
+                                <option value={3}>3 {t("db.colShort")}</option>
+                              </select>
+                            </div>
+                            {/* Column Visibility Picker */}
+                            <div className="relative">
+                              <button
+                                type="button"
+                                title={t("db.colVisibilityTip")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setColVisOpen((v) => !v);
+                                }}
+                                className={`inline-flex h-6 items-center gap-1 rounded-sm border px-2 text-[11px] ${
+                                  hiddenCols.length > 0
+                                    ? "border-accent bg-accent/15 text-accent"
+                                    : "border-border bg-app text-text-secondary hover:bg-hover hover:text-text-primary"
+                                }`}
+                              >
+                                <Columns3 className="h-3 w-3" />
+                                {hiddenCols.length > 0 && (
+                                  <span className="font-mono text-[10px]">
+                                    {previewResult.columns.length - hiddenCols.length}/
+                                    {previewResult.columns.length}
+                                  </span>
+                                )}
+                              </button>
+                              {colVisOpen && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute right-0 top-full z-40 mt-1 w-56 rounded-md border border-border bg-panel p-2 text-xs shadow-2xl"
+                                >
+                                  <div className="mb-1.5 flex items-center justify-between border-b border-border/60 pb-1 text-[11px]">
+                                    <span className="font-semibold text-text-primary">
+                                      {t("db.colVisibilityTip")}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setHiddenCols([])}
+                                      className="text-[10.5px] text-accent hover:underline"
+                                    >
+                                      {t("common.reset")}
+                                    </button>
+                                  </div>
+                                  <div className="max-h-56 space-y-1 overflow-y-auto">
+                                    {previewResult.columns.map((cName) => {
+                                      const visible = !hiddenCols.includes(cName);
+                                      return (
+                                        <label
+                                          key={cName}
+                                          className="flex cursor-pointer items-center gap-2 rounded-sm px-1.5 py-0.5 hover:bg-hover"
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={visible}
+                                            onChange={() => {
+                                              setHiddenCols((prev) =>
+                                                prev.includes(cName)
+                                                  ? prev.filter((x) => x !== cName)
+                                                  : prev.length < previewResult.columns.length - 1
+                                                    ? [...prev, cName]
+                                                    : prev
+                                              );
+                                            }}
+                                            className="accent-accent"
+                                          />
+                                          <span className="truncate font-mono text-[11px] text-text-primary">
+                                            {cName}
+                                          </span>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </>
                         )}
                         {canEditSqlTable && resultFormat === "table" && previewResult && (
                           <>
@@ -5076,6 +5410,46 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         compact
                         onSelect={(fmt) => handleExport(queryResult, fmt)}
                       />
+                      {isSql && queryResult.columns.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const baseSql = (
+                                activeResultEntry?.sql ||
+                                selectedSqlText.trim() ||
+                                queryText.trim()
+                              ).replace(/;+$/, "");
+                              if (!baseSql) return;
+                              setSaveAsModal({ mode: "view", name: "v_query_result", sql: baseSql });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[10.5px] text-text-secondary hover:bg-hover hover:text-accent"
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>{t("db.saveAsView")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const baseSql = (
+                                activeResultEntry?.sql ||
+                                selectedSqlText.trim() ||
+                                queryText.trim()
+                              ).replace(/;+$/, "");
+                              if (!baseSql) return;
+                              setSaveAsModal({
+                                mode: "table",
+                                name: "t_query_result",
+                                sql: baseSql,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[10.5px] text-text-secondary hover:bg-hover hover:text-accent"
+                          >
+                            <Table2 className="h-3 w-3" />
+                            <span>{t("db.saveAsTable")}</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -5475,6 +5849,106 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             namespace={selectedNs}
           />
         </Suspense>
+      )}
+
+      {/* Global Find in Database Modal */}
+      {isSql && findInDbOpen && (
+        <Suspense fallback={null}>
+          <DbFindInDatabaseModal
+            open={findInDbOpen}
+            onClose={() => setFindInDbOpen(false)}
+            runtimeId={dbTab.runtimeId}
+            namespace={selectedNs}
+            onJumpToHit={(table, kw, matchedCols) => {
+              const targetObj =
+                objects.find((o) => o.name.toLowerCase() === table.toLowerCase()) ??
+                ({ name: table, namespace: selectedNs, kind: "table" } as DbObjectItem);
+              const escaped = kw.replace(/'/g, "''");
+              const whereParts = matchedCols.map((c) => {
+                const qCol = quoteSqlIdentifier(dbTab.engine, c);
+                if (dbTab.engine === "postgres") {
+                  return `CAST(${qCol} AS TEXT) ILIKE '%${escaped}%'`;
+                }
+                const castType = dbTab.engine === "sqlite" ? "TEXT" : "CHAR";
+                return `LOWER(CAST(${qCol} AS ${castType})) LIKE LOWER('%${escaped}%')`;
+              });
+              const whereClause = whereParts.join(" OR ");
+              setSelectedObj(targetObj);
+              setActiveView("data");
+              setServerWhere(whereClause);
+              setServerOrderBy("");
+              setServerOrderDir("ASC");
+              void loadObjectData(targetObj, 0, {
+                whereClause,
+                orderBy: "",
+                orderDir: "ASC",
+              });
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* Save Query Result as View / New Table Modal */}
+      {saveAsModal && isSql && (
+        <div
+          onClick={() => setSaveAsModal(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const targetName = saveAsModal.name.trim();
+              if (!targetName) return;
+              const qTarget = qualifyTableName(dbTab.engine, selectedNs, targetName);
+              const ddl =
+                saveAsModal.mode === "view"
+                  ? `CREATE VIEW ${qTarget} AS\n${saveAsModal.sql};`
+                  : `CREATE TABLE ${qTarget} AS\n${saveAsModal.sql};`;
+              try {
+                await api.dbExecuteQuery(dbTab.runtimeId, ddl, selectedNs || null);
+                setSaveAsModal(null);
+                pushToast("success", t("db.alterSuccess"));
+                await loadObjects(selectedNs);
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            className="w-full max-w-lg space-y-3 rounded-lg border border-border bg-panel p-4 shadow-2xl"
+          >
+            <div className="text-sm font-semibold text-text-primary">
+              {saveAsModal.mode === "view" ? t("db.saveAsView") : t("db.saveAsTable")}
+            </div>
+            <input
+              autoFocus
+              required
+              value={saveAsModal.name}
+              onChange={(e) => setSaveAsModal({ ...saveAsModal, name: e.target.value })}
+              placeholder={saveAsModal.mode === "view" ? "v_result" : "t_result"}
+              className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-xs text-text-primary focus:border-accent focus:outline-none"
+            />
+            <pre className="max-h-36 overflow-auto rounded-sm border border-border bg-app p-2 font-mono text-[11px] text-accent">
+              {saveAsModal.mode === "view"
+                ? `CREATE VIEW ${qualifyTableName(dbTab.engine, selectedNs, saveAsModal.name.trim() || "v_result")} AS\n${saveAsModal.sql};`
+                : `CREATE TABLE ${qualifyTableName(dbTab.engine, selectedNs, saveAsModal.name.trim() || "t_result")} AS\n${saveAsModal.sql};`}
+            </pre>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSaveAsModal(null)}
+                className="rounded-sm border border-border bg-app px-3 py-1 text-xs text-text-secondary hover:bg-hover"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="submit"
+                className="rounded-sm bg-accent px-3 py-1 text-xs font-medium text-white hover:bg-accent-hover"
+              >
+                {t("common.create")}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* Logical SQL Dump Modal */}

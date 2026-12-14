@@ -16,8 +16,8 @@ use crate::db::sql_drivers::*;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbErDiagram, DbNamespace,
-    DbObjectItem, DbQueryResult, DbRoutineItem, DbSecretInput, DbTableMetadata, DbTestResult,
-    MongoIndexInfo, RedisKeyDetail,
+    DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbTableMetadata,
+    DbTestResult, MongoIndexInfo, RedisKeyDetail,
 };
 use crate::ssh::manager::{ConnectionManager, SshTunnelHandle};
 use crate::storage::json_store::JsonStore;
@@ -1283,6 +1283,30 @@ impl DbManager {
                 mongo_create_index(client, namespace, collection, keys_json, unique).await
             }
             _ => Err(AppError::InvalidInput("Not a MongoDB connection".into())),
+        }
+    }
+
+    pub async fn search_database(
+        &self,
+        runtime_id: &str,
+        namespace: &str,
+        keyword: &str,
+        max_rows_per_table: u32,
+    ) -> AppResult<Vec<DbSearchHit>> {
+        let client = self.get_client(runtime_id).await?;
+        match client.as_ref() {
+            ActiveDbClient::Mysql(pool) => {
+                mysql_search_database(pool, namespace, keyword, max_rows_per_table).await
+            }
+            ActiveDbClient::Postgres(pool) => {
+                pg_search_database(pool, namespace, keyword, max_rows_per_table).await
+            }
+            ActiveDbClient::Sqlite(conn) => {
+                sqlite_search_database(conn.clone(), keyword, max_rows_per_table).await
+            }
+            _ => Err(AppError::InvalidInput(
+                "Global database keyword search is supported for MySQL, MariaDB, PostgreSQL, and SQLite".into(),
+            )),
         }
     }
 

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect } from "react";
+import React, { Suspense, lazy, useEffect, useRef } from "react";
 import { AlertCircle, CheckCircle2, ExternalLink, Info, X } from "lucide-react";
 import { isModKey } from "./lib/shortcuts";
 import { api } from "./lib/tauri";
@@ -12,6 +12,7 @@ import { BottomPanel } from "./components/layout/BottomPanel";
 import { StatusBar } from "./components/layout/StatusBar";
 import { HostKeyModal } from "./components/modals/HostKeyModal";
 import { ConfirmModal } from "./components/modals/ConfirmModal";
+import { AppLockOverlay } from "./components/modals/AppLockOverlay";
 
 const NewConnectionModal = lazy(() =>
   import("./components/modals/NewConnectionModal").then((m) => ({ default: m.NewConnectionModal }))
@@ -40,6 +41,9 @@ const SettingsModal = lazy(() =>
 const KeyManagerModal = lazy(() =>
   import("./components/modals/KeyManagerModal").then((m) => ({ default: m.KeyManagerModal }))
 );
+const BatchExecModal = lazy(() =>
+  import("./components/modals/BatchExecModal").then((m) => ({ default: m.BatchExecModal }))
+);
 const UpdateModal = lazy(() =>
   import("./components/modals/UpdateModal").then((m) => ({ default: m.UpdateModal }))
 );
@@ -56,7 +60,43 @@ export const App: React.FC = () => {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const keyManagerModalOpen = useAppStore((s) => s.keyManagerModalOpen);
   const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const batchExecModalOpen = useAppStore((s) => s.batchExecModalOpen);
+  const setBatchExecModalOpen = useAppStore((s) => s.setBatchExecModalOpen);
+  const appLocked = useAppStore((s) => s.appLocked);
+  const appLockHasPassword = useAppStore((s) => s.appLockHasPassword);
+  const setAppLocked = useAppStore((s) => s.setAppLocked);
+  const autoLockMinutes = useAppStore((s) => s.settings.autoLockMinutes);
   const tabs = useAppStore((s) => s.tabs);
+  const lastActivityRef = useRef<number>(Date.now());
+
+  // Idle auto-lock tracker (keeps SSH/DB sessions & tunnels alive behind the lock screen)
+  useEffect(() => {
+    if (!appLockHasPassword || !autoLockMinutes || autoLockMinutes <= 0) return;
+    lastActivityRef.current = Date.now();
+    const markActive = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const events: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "mousedown",
+      "keydown",
+      "wheel",
+      "touchstart",
+    ];
+    events.forEach((ev) => window.addEventListener(ev, markActive, { passive: true }));
+    const timer = window.setInterval(() => {
+      const state = useAppStore.getState();
+      if (state.appLocked || !state.appLockHasPassword) return;
+      const idleMs = Date.now() - lastActivityRef.current;
+      if (idleMs >= autoLockMinutes * 60_000) {
+        setAppLocked(true);
+      }
+    }, 10_000);
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, markActive));
+      window.clearInterval(timer);
+    };
+  }, [appLockHasPassword, autoLockMinutes, appLocked, setAppLocked]);
 
   // Persist open saved tabs snapshot for startup workspace restoration
   useEffect(() => {
@@ -115,6 +155,7 @@ export const App: React.FC = () => {
       if (!isModKey(e)) return;
       const key = e.key.toLowerCase();
       const state = useAppStore.getState();
+      if (state.appLocked) return;
 
       if (key === "b") {
         e.preventDefault();
@@ -137,7 +178,8 @@ export const App: React.FC = () => {
           void state.closeTab(state.activeTabId);
         }
       } else if (key === "f") {
-        if (state.activeTabId) {
+        const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
+        if (activeTab && activeTab.kind !== "database") {
           e.preventDefault();
           state.togglePaneSearch();
         }
@@ -147,6 +189,11 @@ export const App: React.FC = () => {
       } else if (key === "k") {
         e.preventDefault();
         state.setCommandPaletteOpen(!state.commandPaletteOpen);
+      } else if (key === "l" && e.shiftKey) {
+        if (state.appLockHasPassword) {
+          e.preventDefault();
+          state.setAppLocked(true);
+        }
       }
     };
 
@@ -189,10 +236,17 @@ export const App: React.FC = () => {
           open={keyManagerModalOpen}
           onClose={() => setKeyManagerModalOpen(false)}
         />
+        <BatchExecModal
+          open={batchExecModalOpen}
+          onClose={() => setBatchExecModalOpen(false)}
+        />
         <UpdateModal />
         <CommandPaletteModal />
         <SshConfigImportModal />
       </Suspense>
+
+      {/* Master Password Lock Screen Overlay */}
+      <AppLockOverlay />
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

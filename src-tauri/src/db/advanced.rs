@@ -18,7 +18,7 @@ use crate::db::sql_drivers::{
 use crate::error::{AppError, AppResult};
 use crate::models::{
     DbColumnInfo, DbErDiagram, DbErTableNode, DbForeignKeyInfo, DbIndexInfo, DbQueryResult,
-    DbRoutineItem, DbTableMetadata, MongoIndexInfo,
+    DbRoutineItem, DbSearchHit, DbTableMetadata, MongoIndexInfo,
 };
 
 fn mysql_str(r: &sqlx::mysql::MySqlRow, idx: usize) -> String {
@@ -1371,4 +1371,252 @@ pub async fn mongo_create_index(
         .await
         .map_err(|e| AppError::Db(e.to_string()))?;
     Ok(idx_name)
+}
+
+// ==================== Global Find in Database (SQL) ====================
+
+fn escape_like_sql_literal(keyword: &str) -> String {
+    keyword
+        .replace('\\', "\\\\")
+        .replace('\'', "''")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn is_searchable_column(data_type: &str) -> bool {
+    let lower = data_type.to_lowercase();
+    !lower.contains("blob")
+        && !lower.contains("binary")
+        && !lower.contains("bytea")
+        && !lower.contains("geometry")
+}
+
+fn detect_matched_columns(
+    columns: &[String],
+    rows: &[Vec<Value>],
+    keyword_lower: &str,
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    for (c_idx, col) in columns.iter().enumerate() {
+        let hit = rows.iter().any(|r| {
+            r.get(c_idx).map_or(false, |v| match v {
+                Value::Null => false,
+                Value::String(s) => s.to_lowercase().contains(keyword_lower),
+                other => other.to_string().to_lowercase().contains(keyword_lower),
+            })
+        });
+        if hit {
+            matched.push(col.clone());
+        }
+    }
+    matched
+}
+
+pub async fn mysql_search_database(
+    pool: &MySqlPool,
+    namespace: &str,
+    keyword: &str,
+    max_rows_per_table: u32,
+) -> AppResult<Vec<DbSearchHit>> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw_lower = kw.to_lowercase();
+    let escaped = escape_like_sql_literal(kw);
+    let like_pat = format!("'%{}%'", escaped);
+    let limit = max_rows_per_table.clamp(1, 20);
+
+    let objects = mysql_list_objects(pool, namespace).await?;
+    let mut hits = Vec::new();
+
+    for obj in objects.into_iter().filter(|o| o.kind != "view").take(150) {
+        let cols = match mysql_describe_object(pool, namespace, &obj.name).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let search_cols: Vec<String> = cols
+            .iter()
+            .filter(|c| is_searchable_column(&c.data_type))
+            .map(|c| {
+                format!(
+                    "LOWER(CAST({} AS CHAR)) LIKE LOWER({}) ESCAPE '\\\\'",
+                    quote_mysql_ident(&c.name),
+                    like_pat
+                )
+            })
+            .collect();
+        if search_cols.is_empty() {
+            continue;
+        }
+        let q_tbl = format!(
+            "{}.{}",
+            quote_mysql_ident(namespace),
+            quote_mysql_ident(&obj.name)
+        );
+        let where_clause = search_cols.join(" OR ");
+        let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
+        let matched_rows: u64 = match sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool).await
+        {
+            Ok(n) if n > 0 => n as u64,
+            _ => continue,
+        };
+        let sample_sql = format!(
+            "SELECT * FROM {} WHERE {} LIMIT {}",
+            q_tbl, where_clause, limit
+        );
+        if let Ok(res) = mysql_execute_query(pool, Some(namespace), &sample_sql).await {
+            let matched_columns = detect_matched_columns(&res.columns, &res.rows, &kw_lower);
+            hits.push(DbSearchHit {
+                table: obj.name,
+                matched_rows,
+                matched_columns,
+                sample_columns: res.columns,
+                sample_rows: res.rows,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| b.matched_rows.cmp(&a.matched_rows));
+    Ok(hits)
+}
+
+pub async fn pg_search_database(
+    pool: &PgPool,
+    namespace: &str,
+    keyword: &str,
+    max_rows_per_table: u32,
+) -> AppResult<Vec<DbSearchHit>> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw_lower = kw.to_lowercase();
+    let escaped = escape_like_sql_literal(kw);
+    let like_pat = format!("'%{}%'", escaped);
+    let limit = max_rows_per_table.clamp(1, 20);
+
+    let objects = pg_list_objects(pool, namespace).await?;
+    let mut hits = Vec::new();
+
+    for obj in objects.into_iter().filter(|o| o.kind != "view").take(150) {
+        let cols = match pg_describe_object(pool, namespace, &obj.name).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let search_cols: Vec<String> = cols
+            .iter()
+            .filter(|c| is_searchable_column(&c.data_type))
+            .map(|c| {
+                format!(
+                    "CAST({} AS TEXT) ILIKE {} ESCAPE '\\'",
+                    quote_pg_ident(&c.name),
+                    like_pat
+                )
+            })
+            .collect();
+        if search_cols.is_empty() {
+            continue;
+        }
+        let q_tbl = format!(
+            "{}.{}",
+            quote_pg_ident(namespace),
+            quote_pg_ident(&obj.name)
+        );
+        let where_clause = search_cols.join(" OR ");
+        let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
+        let matched_rows: u64 = match sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool).await
+        {
+            Ok(n) if n > 0 => n as u64,
+            _ => continue,
+        };
+        let sample_sql = format!(
+            "SELECT * FROM {} WHERE {} LIMIT {}",
+            q_tbl, where_clause, limit
+        );
+        if let Ok(res) = pg_execute_query(pool, Some(namespace), &sample_sql).await {
+            let matched_columns = detect_matched_columns(&res.columns, &res.rows, &kw_lower);
+            hits.push(DbSearchHit {
+                table: obj.name,
+                matched_rows,
+                matched_columns,
+                sample_columns: res.columns,
+                sample_rows: res.rows,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| b.matched_rows.cmp(&a.matched_rows));
+    Ok(hits)
+}
+
+pub async fn sqlite_search_database(
+    conn: Arc<Mutex<rusqlite::Connection>>,
+    keyword: &str,
+    max_rows_per_table: u32,
+) -> AppResult<Vec<DbSearchHit>> {
+    let kw = keyword.trim().to_string();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw_lower = kw.to_lowercase();
+    let escaped = escape_like_sql_literal(&kw);
+    let like_pat = format!("'%{}%'", escaped);
+    let limit = max_rows_per_table.clamp(1, 20);
+
+    let objects = sqlite_list_objects(&conn).await?;
+    let mut hits = Vec::new();
+
+    for obj in objects.into_iter().filter(|o| o.kind != "view").take(150) {
+        let cols = match sqlite_describe_object(&conn, &obj.name).await {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let search_cols: Vec<String> = cols
+            .iter()
+            .filter(|c| is_searchable_column(&c.data_type))
+            .map(|c| {
+                format!(
+                    "LOWER(CAST({} AS TEXT)) LIKE LOWER({}) ESCAPE '\\'",
+                    quote_pg_ident(&c.name),
+                    like_pat
+                )
+            })
+            .collect();
+        if search_cols.is_empty() {
+            continue;
+        }
+        let q_tbl = quote_pg_ident(&obj.name);
+        let where_clause = search_cols.join(" OR ");
+        let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
+        let matched_rows: u64 = match sqlite_execute_query(&conn, &count_sql).await {
+            Ok(r) => r
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        if matched_rows == 0 {
+            continue;
+        }
+        let sample_sql = format!(
+            "SELECT * FROM {} WHERE {} LIMIT {}",
+            q_tbl, where_clause, limit
+        );
+        if let Ok(res) = sqlite_execute_query(&conn, &sample_sql).await {
+            let matched_columns = detect_matched_columns(&res.columns, &res.rows, &kw_lower);
+            hits.push(DbSearchHit {
+                table: obj.name,
+                matched_rows,
+                matched_columns,
+                sample_columns: res.columns,
+                sample_rows: res.rows,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| b.matched_rows.cmp(&a.matched_rows));
+    Ok(hits)
 }

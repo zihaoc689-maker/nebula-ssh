@@ -75,6 +75,15 @@ const SettingsModalInner: React.FC<{
   const [knownHosts, setKnownHosts] = useState<KnownHostEntry[]>([]);
   const [applying, setApplying] = useState(false);
 
+  // Master Lock Password UI state
+  const appLockHasPassword = useAppStore((s) => s.appLockHasPassword);
+  const refreshAppLockStatus = useAppStore((s) => s.refreshAppLockStatus);
+  const setAppLocked = useAppStore((s) => s.setAppLocked);
+  const [lockCurPwd, setLockCurPwd] = useState("");
+  const [lockNewPwd, setLockNewPwd] = useState("");
+  const [lockConfirmPwd, setLockConfirmPwd] = useState("");
+  const [lockBusy, setLockBusy] = useState(false);
+
   useEffect(() => {
     if (tab === "knownHosts") {
       void api
@@ -952,6 +961,149 @@ const SettingsModalInner: React.FC<{
                   className="h-4 w-4 shrink-0 accent-accent"
                 />
               </label>
+            </div>
+
+            <div className="rounded-md border border-border bg-app p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-text-primary">
+                  <Shield className="h-3.5 w-3.5 text-accent" />
+                  <span>{t("lock.settingsTitle")}</span>
+                  <span
+                    className={`rounded-sm px-1.5 py-0.5 text-[10px] font-medium ${
+                      appLockHasPassword
+                        ? "bg-success/15 text-success"
+                        : "bg-panel text-text-muted"
+                    }`}
+                  >
+                    {appLockHasPassword ? t("lock.statusSet") : t("lock.statusUnset")}
+                  </span>
+                </div>
+                {appLockHasPassword && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      setAppLocked(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-sm border border-border bg-panel px-2 py-1 text-[11px] text-warning hover:bg-hover"
+                  >
+                    <Lock className="h-3 w-3" />
+                    <span>{t("lock.lockNow")}</span>
+                  </button>
+                )}
+              </div>
+              <div className="text-[11px] text-text-muted">{t("lock.settingsDesc")}</div>
+
+              {/* Password setup / update / clear */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {appLockHasPassword && (
+                  <input
+                    type="password"
+                    value={lockCurPwd}
+                    onChange={(e) => setLockCurPwd(e.target.value)}
+                    placeholder={t("lock.currentPwdPlaceholder")}
+                    className="rounded-sm border border-border bg-panel px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted"
+                  />
+                )}
+                <input
+                  type="password"
+                  value={lockNewPwd}
+                  onChange={(e) => setLockNewPwd(e.target.value)}
+                  placeholder={t("lock.newPwdPlaceholder")}
+                  className="rounded-sm border border-border bg-panel px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted"
+                />
+                <input
+                  type="password"
+                  value={lockConfirmPwd}
+                  onChange={(e) => setLockConfirmPwd(e.target.value)}
+                  placeholder={t("lock.confirmPwdPlaceholder")}
+                  className="rounded-sm border border-border bg-panel px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={lockBusy || lockNewPwd.length < 4 || lockNewPwd !== lockConfirmPwd}
+                  onClick={async () => {
+                    setLockBusy(true);
+                    try {
+                      await api.setAppLockPassword(
+                        appLockHasPassword ? lockCurPwd : null,
+                        lockNewPwd
+                      );
+                      await refreshAppLockStatus();
+                      patchDraft({ appLockEnabled: true });
+                      setLockCurPwd("");
+                      setLockNewPwd("");
+                      setLockConfirmPwd("");
+                      pushToast("success", t("lock.passwordSaved"));
+                    } catch (err) {
+                      pushToast("error", String(err));
+                    } finally {
+                      setLockBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-sm bg-accent px-2.5 py-1 text-[11px] font-medium text-white hover:bg-accent-hover disabled:opacity-40"
+                >
+                  <Lock className="h-3 w-3" />
+                  <span>
+                    {appLockHasPassword ? t("lock.changePwdBtn") : t("lock.setPwdBtn")}
+                  </span>
+                </button>
+                {appLockHasPassword && (
+                  <button
+                    type="button"
+                    disabled={lockBusy || !lockCurPwd}
+                    onClick={async () => {
+                      setLockBusy(true);
+                      try {
+                        await api.clearAppLockPassword(lockCurPwd);
+                        await refreshAppLockStatus();
+                        patchDraft({ appLockEnabled: false, autoLockMinutes: 0 });
+                        setLockCurPwd("");
+                        pushToast("success", t("lock.passwordCleared"));
+                      } catch (err) {
+                        pushToast("error", String(err));
+                      } finally {
+                        setLockBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-sm border border-error/40 bg-panel px-2.5 py-1 text-[11px] text-error hover:bg-error/10 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    <span>{t("lock.clearPwdBtn")}</span>
+                  </button>
+                )}
+              </div>
+
+              {appLockHasPassword && (
+                <div className="grid grid-cols-1 gap-2 border-t border-border/60 pt-2.5 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center justify-between gap-2 text-xs text-text-secondary">
+                    <span>{t("lock.lockOnStartup")}</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.appLockEnabled}
+                      onChange={(e) => patchDraft({ appLockEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-accent"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-text-secondary">
+                    <span>{t("lock.autoLockIdle")}</span>
+                    <select
+                      value={draft.autoLockMinutes ?? 0}
+                      onChange={(e) => patchDraft({ autoLockMinutes: Number(e.target.value) || 0 })}
+                      className="rounded-sm border border-border bg-panel px-2 py-1 text-xs text-text-primary"
+                    >
+                      <option value={0}>{t("lock.idleNever")}</option>
+                      <option value={5}>5 {t("lock.minutes")}</option>
+                      <option value={15}>15 {t("lock.minutes")}</option>
+                      <option value={30}>30 {t("lock.minutes")}</option>
+                      <option value={60}>60 {t("lock.minutes")}</option>
+                    </select>
+                  </label>
+                </div>
+              )}
             </div>
 
             <div className="rounded-md border border-border bg-app p-3 space-y-2.5">

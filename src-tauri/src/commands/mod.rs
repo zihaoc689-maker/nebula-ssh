@@ -11,13 +11,13 @@ use crate::db::DbManager;
 use crate::error::{AppError, AppResult};
 use crate::local_pty::LocalPtyManager;
 use crate::models::{
-    AppSettings, ConnectionInfo, DbColumnInfo, DbConnectResponse, DbConnection, DbErDiagram,
-    DbGroup, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem, DbSecretInput,
-    DbTableMetadata, DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry,
-    LocalShellInfo, MongoIndexInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState,
-    QuickConnectRequest, RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup,
-    SessionSecretInput, SftpEntry, Snippet, SshKeyEntry, TestConnectionResult, TransferTask,
-    UpdateCheckResult,
+    AppLockStatus, AppSettings, BatchExecResult, ConnectionInfo, DbColumnInfo, DbConnectResponse,
+    DbConnection, DbErDiagram, DbGroup, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem,
+    DbSearchHit, DbSecretInput, DbTableMetadata, DbTestResult, EncryptedBackupSummary,
+    HistoryEntry, KnownHostEntry, LocalShellInfo, MongoIndexInfo, ParsedSshConfigHost,
+    PortForwardRule, PortForwardState, QuickConnectRequest, RedisKeyDetail, ServerMetrics, Session,
+    SessionExportBundle, SessionGroup, SessionSecretInput, SftpEntry, Snippet, SshKeyEntry,
+    TestConnectionResult, TransferTask, UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
 use crate::ssh::host_key::HostKeyVerifier;
@@ -1502,4 +1502,129 @@ pub fn import_encrypted_backup(
     password: String,
 ) -> AppResult<EncryptedBackupSummary> {
     backup::import_encrypted_backup(&state.store, &content, &password)
+}
+
+// ==================== Multi-Host Batch Exec ====================
+
+#[tauri::command]
+pub async fn ssh_batch_exec(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+    command: String,
+    timeout_secs: Option<u64>,
+) -> AppResult<Vec<BatchExecResult>> {
+    if session_ids.is_empty() {
+        return Err(AppError::InvalidInput("Please select at least one SSH session".into()));
+    }
+    if command.trim().is_empty() {
+        return Err(AppError::InvalidInput("Command cannot be empty".into()));
+    }
+    Ok(state
+        .connections
+        .batch_exec(app, session_ids, command, timeout_secs.unwrap_or(30))
+        .await)
+}
+
+// ==================== Global Find in Database ====================
+
+#[tauri::command]
+pub async fn db_search_database(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    keyword: String,
+    max_rows_per_table: Option<u32>,
+) -> AppResult<Vec<DbSearchHit>> {
+    state
+        .databases
+        .search_database(
+            &runtime_id,
+            &namespace,
+            &keyword,
+            max_rows_per_table.unwrap_or(5),
+        )
+        .await
+}
+
+// ==================== App Master Lock Password ====================
+
+#[tauri::command]
+pub fn get_app_lock_status(state: State<'_, AppState>) -> AppResult<AppLockStatus> {
+    let settings = state.store.load_settings().unwrap_or_default();
+    let has_password = KeychainStore::get_secret(KeychainStore::app_lock_hash_key())
+        .ok()
+        .flatten()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    Ok(AppLockStatus {
+        enabled: settings.app_lock_enabled && has_password,
+        has_password,
+        auto_lock_minutes: settings.auto_lock_minutes,
+    })
+}
+
+#[tauri::command]
+pub fn set_app_lock_password(
+    state: State<'_, AppState>,
+    current_password: Option<String>,
+    new_password: String,
+) -> AppResult<AppLockStatus> {
+    if new_password.len() < 4 {
+        return Err(AppError::InvalidInput(
+            "Lock password must be at least 4 characters".into(),
+        ));
+    }
+    if let Some(existing) = KeychainStore::get_secret(KeychainStore::app_lock_hash_key())? {
+        if !existing.is_empty() {
+            let cur = current_password.unwrap_or_default();
+            if !KeychainStore::verify_app_lock_hash(&cur, &existing) {
+                return Err(AppError::InvalidInput("Current lock password is incorrect".into()));
+            }
+        }
+    }
+    let hashed = KeychainStore::hash_app_lock_password(&new_password);
+    KeychainStore::set_secret(KeychainStore::app_lock_hash_key(), &hashed)?;
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.app_lock_enabled = true;
+    state.store.save_settings(&settings)?;
+    Ok(AppLockStatus {
+        enabled: true,
+        has_password: true,
+        auto_lock_minutes: settings.auto_lock_minutes,
+    })
+}
+
+#[tauri::command]
+pub fn verify_app_lock_password(password: String) -> AppResult<bool> {
+    let Some(stored) = KeychainStore::get_secret(KeychainStore::app_lock_hash_key())? else {
+        return Ok(true);
+    };
+    if stored.is_empty() {
+        return Ok(true);
+    }
+    Ok(KeychainStore::verify_app_lock_hash(&password, &stored))
+}
+
+#[tauri::command]
+pub fn clear_app_lock_password(
+    state: State<'_, AppState>,
+    current_password: String,
+) -> AppResult<AppLockStatus> {
+    if let Some(existing) = KeychainStore::get_secret(KeychainStore::app_lock_hash_key())? {
+        if !existing.is_empty() && !KeychainStore::verify_app_lock_hash(&current_password, &existing)
+        {
+            return Err(AppError::InvalidInput("Current lock password is incorrect".into()));
+        }
+    }
+    KeychainStore::delete_secret(KeychainStore::app_lock_hash_key())?;
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.app_lock_enabled = false;
+    settings.auto_lock_minutes = 0;
+    state.store.save_settings(&settings)?;
+    Ok(AppLockStatus {
+        enabled: false,
+        has_password: false,
+        auto_lock_minutes: 0,
+    })
 }

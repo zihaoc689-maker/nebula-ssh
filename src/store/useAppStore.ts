@@ -67,6 +67,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   logHighlightEnabled: true,
   minimizeToTray: false,
   restoreWorkspaceOnStartup: true,
+  appLockEnabled: false,
+  autoLockMinutes: 0,
   defaultReconnectAttempts: 3,
   defaultReconnectIntervalMs: 2000,
 };
@@ -190,6 +192,9 @@ interface AppStoreState {
   snippetParamModal: Snippet | null;
   settingsModalOpen: boolean;
   keyManagerModalOpen: boolean;
+  batchExecModalOpen: boolean;
+  appLocked: boolean;
+  appLockHasPassword: boolean;
   updateModalOpen: boolean;
   commandPaletteOpen: boolean;
   sshConfigImportOpen: boolean;
@@ -346,6 +351,9 @@ interface AppStoreState {
   setSnippetParamModal: (snippet: Snippet | null) => void;
   setSettingsModalOpen: (open: boolean) => void;
   setKeyManagerModalOpen: (open: boolean) => void;
+  setBatchExecModalOpen: (open: boolean) => void;
+  setAppLocked: (locked: boolean) => void;
+  refreshAppLockStatus: () => Promise<void>;
   setUpdateModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSshConfigImportOpen: (open: boolean) => void;
@@ -445,6 +453,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   snippetParamModal: null,
   settingsModalOpen: false,
   keyManagerModalOpen: false,
+  batchExecModalOpen: false,
+  appLocked: false,
+  appLockHasPassword: false,
   updateModalOpen: false,
   commandPaletteOpen: false,
   sshConfigImportOpen: false,
@@ -464,18 +475,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
     try {
-      const [sg, dbGroups, dbConnections, localShells, snippets, settings, history, transfers, appVersion] =
-        await Promise.all([
-          api.listSessionsAndGroups(),
-          api.listDbGroups().catch(() => [] as DbGroup[]),
-          api.listDbConnections().catch(() => [] as DbConnection[]),
-          api.listLocalShells().catch(() => [] as LocalShellInfo[]),
-          api.listSnippets(),
-          api.getSettings(),
-          api.searchHistory(null, "", 200),
-          api.sftpListTransfers(),
-          api.getAppVersion().catch(() => "0.3.0"),
-        ]);
+      const [
+        sg,
+        dbGroups,
+        dbConnections,
+        localShells,
+        snippets,
+        settings,
+        history,
+        transfers,
+        appVersion,
+        lockStatus,
+      ] = await Promise.all([
+        api.listSessionsAndGroups(),
+        api.listDbGroups().catch(() => [] as DbGroup[]),
+        api.listDbConnections().catch(() => [] as DbConnection[]),
+        api.listLocalShells().catch(() => [] as LocalShellInfo[]),
+        api.listSnippets(),
+        api.getSettings(),
+        api.searchHistory(null, "", 200),
+        api.sftpListTransfers(),
+        api.getAppVersion().catch(() => "0.3.0"),
+        api
+          .getAppLockStatus()
+          .catch(() => ({ enabled: false, hasPassword: false, autoLockMinutes: 0 })),
+      ]);
       const mergedSettings: AppSettings = {
         ...DEFAULT_SETTINGS,
         ...settings,
@@ -497,6 +521,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         history,
         transfers,
         appVersion,
+        appLockHasPassword: lockStatus.hasPassword,
+        appLocked: lockStatus.enabled && lockStatus.hasPassword,
       });
 
       // Restore previous workspace tabs on startup if enabled
@@ -2145,6 +2171,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSnippetParamModal: (snippet) => set({ snippetParamModal: snippet }),
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
   setKeyManagerModalOpen: (open) => set({ keyManagerModalOpen: open }),
+  setBatchExecModalOpen: (open) => set({ batchExecModalOpen: open }),
+  setAppLocked: (locked) => set({ appLocked: locked }),
+  refreshAppLockStatus: async () => {
+    try {
+      const st = await api.getAppLockStatus();
+      set({ appLockHasPassword: st.hasPassword });
+    } catch {
+      // ignore
+    }
+  },
   setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setSshConfigImportOpen: (open) => set({ sshConfigImportOpen: open }),

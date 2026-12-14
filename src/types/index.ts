@@ -147,6 +147,8 @@ export interface AppSettings {
   logHighlightEnabled: boolean;
   minimizeToTray: boolean;
   restoreWorkspaceOnStartup: boolean;
+  appLockEnabled: boolean;
+  autoLockMinutes: number;
   defaultReconnectAttempts: number;
   defaultReconnectIntervalMs: number;
 }
@@ -565,6 +567,32 @@ export interface EncryptedBackupSummary {
   dbConnections: number;
   dbGroups: number;
   snippets: number;
+}
+
+export interface BatchExecResult {
+  sessionId: string;
+  sessionName: string;
+  host: string;
+  ok: boolean;
+  exitCode?: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface DbSearchHit {
+  table: string;
+  matchedRows: number;
+  matchedColumns: string[];
+  sampleColumns: string[];
+  sampleRows: unknown[][];
+}
+
+export interface AppLockStatus {
+  enabled: boolean;
+  hasPassword: boolean;
+  autoLockMinutes: number;
 }
 
 export interface SavedSqlQuery {

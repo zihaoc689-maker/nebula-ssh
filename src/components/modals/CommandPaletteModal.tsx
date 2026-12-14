@@ -6,6 +6,7 @@ import {
   FileCode2,
   FolderSync,
   KeyRound,
+  Lock,
   Moon,
   Network,
   Play,
@@ -48,6 +49,9 @@ export const CommandPaletteModal: React.FC = () => {
   const openDbModal = useAppStore((s) => s.openDbModal);
   const openLocalTerminalInTab = useAppStore((s) => s.openLocalTerminalInTab);
   const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const setBatchExecModalOpen = useAppStore((s) => s.setBatchExecModalOpen);
+  const appLockHasPassword = useAppStore((s) => s.appLockHasPassword);
+  const setAppLocked = useAppStore((s) => s.setAppLocked);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleBroadcast = useAppStore((s) => s.toggleBroadcast);
@@ -113,6 +117,25 @@ export const CommandPaletteModal: React.FC = () => {
         icon: <Radio className="h-3.5 w-3.5 text-warning" />,
         run: () => toggleBroadcast(),
       },
+      {
+        id: "act:batch-exec",
+        label: t("batch.title"),
+        category: t("palette.catAction"),
+        icon: <Terminal className="h-3.5 w-3.5 text-accent" />,
+        run: () => setBatchExecModalOpen(true),
+      },
+      ...(appLockHasPassword
+        ? [
+            {
+              id: "act:lock-app",
+              label: t("lock.lockNow"),
+              sublabel: "Ctrl/Cmd+Shift+L",
+              category: t("palette.catAction"),
+              icon: <Lock className="h-3.5 w-3.5 text-warning" />,
+              run: () => setAppLocked(true),
+            },
+          ]
+        : []),
       {
         id: "act:sidebar",
         label: t("palette.actToggleSidebar"),

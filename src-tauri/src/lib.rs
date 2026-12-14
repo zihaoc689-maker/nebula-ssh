@@ -229,6 +229,12 @@ pub fn run() {
             commands::export_encrypted_backup_to_file,
             commands::import_encrypted_backup,
             commands::save_text_file,
+            commands::ssh_batch_exec,
+            commands::db_search_database,
+            commands::get_app_lock_status,
+            commands::set_app_lock_password,
+            commands::verify_app_lock_password,
+            commands::clear_app_lock_password,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nebula SSH");

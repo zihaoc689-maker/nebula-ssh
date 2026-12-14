@@ -2,7 +2,9 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
+  AppLockStatus,
   AppSettings,
+  BatchExecResult,
   ConnectionInfo,
   ConnectionStateEvent,
   DbColumnInfo,
@@ -14,6 +16,7 @@ import type {
   DbObjectItem,
   DbQueryResult,
   DbRoutineItem,
+  DbSearchHit,
   DbSecretInput,
   DbTableMetadata,
   DbTestResult,
@@ -475,6 +478,29 @@ export const api = {
     invoke<EncryptedBackupSummary>("import_encrypted_backup", { content, password }),
   saveTextFile: (path: string, content: string) =>
     invoke<string>("save_text_file", { path, content }),
+
+  // Multi-Host Batch Exec, Global DB Search & App Master Lock
+  sshBatchExec: (sessionIds: string[], command: string, timeoutSecs = 30) =>
+    invoke<BatchExecResult[]>("ssh_batch_exec", { sessionIds, command, timeoutSecs }),
+  dbSearchDatabase: (
+    runtimeId: string,
+    namespace: string,
+    keyword: string,
+    maxRowsPerTable = 5
+  ) =>
+    invoke<DbSearchHit[]>("db_search_database", {
+      runtimeId,
+      namespace,
+      keyword,
+      maxRowsPerTable,
+    }),
+  getAppLockStatus: () => invoke<AppLockStatus>("get_app_lock_status"),
+  setAppLockPassword: (currentPassword: string | null, newPassword: string) =>
+    invoke<AppLockStatus>("set_app_lock_password", { currentPassword, newPassword }),
+  verifyAppLockPassword: (password: string) =>
+    invoke<boolean>("verify_app_lock_password", { password }),
+  clearAppLockPassword: (currentPassword: string) =>
+    invoke<AppLockStatus>("clear_app_lock_password", { currentPassword }),
 
   // Native File & Directory Dialogs
   pickFile: async (title: string): Promise<string | null> => {

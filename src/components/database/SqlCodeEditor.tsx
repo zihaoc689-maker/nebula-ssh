@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, Replace, Search, X } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import {
   getSqlSyntaxPalette,
@@ -62,11 +63,11 @@ const COLUMN_CONTEXT_KEYWORDS = new Set([
   "ELSE",
 ]);
 
-/** Extract simple `FROM/JOIN tableName [AS] alias` pairs from the SQL text */
+/** Extract simple `FROM/JOIN [schema.]tableName [AS] alias` pairs from the SQL text */
 function extractTableAliases(sql: string): Map<string, string> {
   const map = new Map<string, string>();
   const re =
-    /\b(?:FROM|JOIN|UPDATE|INTO)\s+[`"]?([A-Za-z_][A-Za-z0-9_$]*)[`"]?(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_$]*))?/gi;
+    /\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:[`"]?[A-Za-z_][A-Za-z0-9_$]*[`"]?\.)?[`"]?([A-Za-z_][A-Za-z0-9_$]*)[`"]?(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_$]*))?/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(sql)) !== null) {
     const tbl = m[1];
@@ -137,6 +138,93 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [dotColumns, setDotColumns] = useState<Record<string, DbColumnInfo[]>>({});
   const requestedTablesRef = useRef<Set<string>>(new Set());
+
+  // Inline Find & Replace state (Ctrl+H / Ctrl+F inside SQL editor)
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+
+  const findMatches = useMemo(() => {
+    if (!findOpen || !findQuery) return [] as { start: number; end: number }[];
+    const haystack = findCaseSensitive ? value : value.toLowerCase();
+    const needle = findCaseSensitive ? findQuery : findQuery.toLowerCase();
+    const out: { start: number; end: number }[] = [];
+    let pos = 0;
+    while (pos <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, pos);
+      if (idx < 0) break;
+      out.push({ start: idx, end: idx + needle.length });
+      pos = idx + Math.max(1, needle.length);
+      if (out.length >= 1000) break;
+    }
+    return out;
+  }, [findOpen, findQuery, findCaseSensitive, value]);
+
+  const jumpToMatch = useCallback(
+    (idx: number) => {
+      if (findMatches.length === 0) return;
+      const wrapped = ((idx % findMatches.length) + findMatches.length) % findMatches.length;
+      setFindMatchIdx(wrapped);
+      const m = findMatches[wrapped]!;
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(m.start, m.end);
+      }
+    },
+    [findMatches]
+  );
+
+  const handleReplaceCurrent = () => {
+    if (findMatches.length === 0) return;
+    const clamped = Math.min(findMatchIdx, findMatches.length - 1);
+    const m = findMatches[clamped]!;
+    const next = `${value.slice(0, m.start)}${replaceText}${value.slice(m.end)}`;
+    onChange(next);
+  };
+
+  const handleReplaceAll = () => {
+    if (!findQuery || findMatches.length === 0) return;
+    let out = "";
+    let last = 0;
+    for (const m of findMatches) {
+      out += value.slice(last, m.start) + replaceText;
+      last = m.end;
+    }
+    out += value.slice(last);
+    onChange(out);
+    setFindMatchIdx(0);
+  };
+
+  const toggleLineComment = (ta: HTMLTextAreaElement) => {
+    const start = ta.selectionStart ?? 0;
+    const end = ta.selectionEnd ?? 0;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    const nextNl = value.indexOf("\n", end);
+    const lineEnd = nextNl === -1 ? value.length : nextNl;
+    const block = value.slice(lineStart, lineEnd);
+    const lines = block.split("\n");
+    const nonEmpty = lines.filter((l) => l.trim().length > 0);
+    const allCommented =
+      nonEmpty.length > 0 && nonEmpty.every((l) => /^\s*--/.test(l));
+    const toggled = lines.map((line) => {
+      if (allCommented) {
+        return line.replace(/^(\s*)--\s?/, "$1");
+      }
+      return line.trim().length === 0 ? line : `-- ${line}`;
+    });
+    const replaced = toggled.join("\n");
+    const next = `${value.slice(0, lineStart)}${replaced}${value.slice(lineEnd)}`;
+    onChange(next);
+    const nextEnd = lineStart + replaced.length;
+    setCaretPos(nextEnd);
+    requestAnimationFrame(() => {
+      ta.setSelectionRange(lineStart, nextEnd);
+    });
+  };
 
   const lineHeightPx = Math.round(fontSizePx * 1.55);
   const tokens = useMemo(() => tokenizeSql(value), [value]);
@@ -423,6 +511,27 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+      e.preventDefault();
+      toggleLineComment(e.currentTarget);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "h" || e.key.toLowerCase() === "f")) {
+      e.preventDefault();
+      const ta = e.currentTarget;
+      const sel =
+        ta.selectionEnd > ta.selectionStart
+          ? value.slice(ta.selectionStart, ta.selectionEnd)
+          : "";
+      if (sel && !sel.includes("\n")) {
+        setFindQuery(sel);
+      }
+      setFindOpen(true);
+      setTimeout(() => findInputRef.current?.focus(), 0);
+      return;
+    }
+
     if (e.ctrlKey && e.code === "Space") {
       e.preventDefault();
       const pos = e.currentTarget.selectionStart ?? value.length;
@@ -490,9 +599,119 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   return (
     <div
       ref={containerRef}
-      className="relative flex h-full w-full overflow-hidden bg-app"
-      style={{ fontSize: `${fontSizePx}px`, lineHeight: `${lineHeightPx}px` }}
+      className="relative flex h-full w-full flex-col overflow-hidden bg-app"
     >
+      {/* Inline Find & Replace Bar (Ctrl+H / Ctrl+F) */}
+      {findOpen && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-sidebar px-2 py-1 text-[11px]">
+          <div className="flex items-center rounded-sm border border-border bg-app px-1.5 focus-within:border-accent">
+            <Search className="mr-1 h-3 w-3 text-text-muted" />
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                setFindMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  jumpToMatch(e.shiftKey ? findMatchIdx - 1 : findMatchIdx + 1);
+                } else if (e.key === "Escape") {
+                  setFindOpen(false);
+                  textareaRef.current?.focus();
+                }
+              }}
+              placeholder={t("db.sqlFindPlaceholder")}
+              className="h-5 w-32 bg-transparent font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none"
+            />
+          </div>
+          <div className="flex items-center rounded-sm border border-border bg-app px-1.5 focus-within:border-accent">
+            <Replace className="mr-1 h-3 w-3 text-text-muted" />
+            <input
+              type="text"
+              value={replaceText}
+              onChange={(e) => setReplaceText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleReplaceCurrent();
+                } else if (e.key === "Escape") {
+                  setFindOpen(false);
+                  textareaRef.current?.focus();
+                }
+              }}
+              placeholder={t("db.sqlReplacePlaceholder")}
+              className="h-5 w-32 bg-transparent font-mono text-[11px] text-text-primary placeholder:text-text-muted focus:outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            title="Match Case"
+            onClick={() => setFindCaseSensitive((v) => !v)}
+            className={`rounded-sm border px-1.5 py-0.5 font-mono text-[10px] ${
+              findCaseSensitive
+                ? "border-accent bg-accent/15 text-accent"
+                : "border-border bg-app text-text-muted hover:text-text-primary"
+            }`}
+          >
+            Aa
+          </button>
+          <span className="font-mono text-[10.5px] text-text-muted">
+            {findMatches.length > 0
+              ? `${Math.min(findMatchIdx + 1, findMatches.length)}/${findMatches.length}`
+              : "0/0"}
+          </span>
+          <button
+            type="button"
+            onClick={() => jumpToMatch(findMatchIdx - 1)}
+            disabled={findMatches.length === 0}
+            className="rounded-sm border border-border bg-app p-0.5 text-text-secondary hover:bg-hover disabled:opacity-40"
+          >
+            <ChevronUp className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpToMatch(findMatchIdx + 1)}
+            disabled={findMatches.length === 0}
+            className="rounded-sm border border-border bg-app p-0.5 text-text-secondary hover:bg-hover disabled:opacity-40"
+          >
+            <ChevronDown className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={handleReplaceCurrent}
+            disabled={findMatches.length === 0}
+            className="rounded-sm border border-border bg-app px-1.5 py-0.5 text-[10.5px] text-text-secondary hover:bg-hover hover:text-text-primary disabled:opacity-40"
+          >
+            {t("db.sqlReplaceOne")}
+          </button>
+          <button
+            type="button"
+            onClick={handleReplaceAll}
+            disabled={findMatches.length === 0}
+            className="rounded-sm bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent hover:text-white disabled:opacity-40"
+          >
+            {t("db.sqlReplaceAll")}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFindOpen(false);
+              textareaRef.current?.focus();
+            }}
+            className="ml-auto rounded-sm p-0.5 text-text-muted hover:bg-hover hover:text-text-primary"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
+      <div
+        className="relative flex min-h-0 flex-1 overflow-hidden"
+        style={{ fontSize: `${fontSizePx}px`, lineHeight: `${lineHeightPx}px` }}
+      >
       {/* Line numbers gutter */}
       <div
         ref={gutterRef}
@@ -583,9 +802,22 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
           }}
         />
 
-        {/* Subtle editor hint badge */}
-        <div className="pointer-events-none absolute bottom-1.5 right-2.5 rounded-sm bg-panel/85 px-1.5 py-0.5 text-[10px] text-text-muted backdrop-blur-sm">
-          {engine.toUpperCase()} · {t("db.sqlEditorHint")}
+        {/* Subtle editor hint badge + Find/Replace toggle */}
+        <div className="absolute bottom-1.5 right-2.5 flex items-center gap-1.5">
+          <button
+            type="button"
+            title="Ctrl+H"
+            onClick={() => {
+              setFindOpen((v) => !v);
+              setTimeout(() => findInputRef.current?.focus(), 0);
+            }}
+            className="rounded-sm bg-panel/85 p-1 text-text-muted backdrop-blur-sm hover:text-accent"
+          >
+            <Search className="h-3 w-3" />
+          </button>
+          <div className="pointer-events-none rounded-sm bg-panel/85 px-1.5 py-0.5 text-[10px] text-text-muted backdrop-blur-sm">
+            {engine.toUpperCase()} · {t("db.sqlEditorHint")}
+          </div>
         </div>
       </div>
 
@@ -658,6 +890,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

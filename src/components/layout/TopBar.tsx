@@ -11,6 +11,7 @@ import {
   FolderOpen,
   History,
   KeyRound,
+  Lock,
   Minus,
   Moon,
   PanelLeft,
@@ -20,6 +21,7 @@ import {
   Settings,
   Square,
   Sun,
+  Terminal,
   X,
   Zap,
 } from "lucide-react";
@@ -91,6 +93,9 @@ export const TopBar: React.FC = () => {
   const openQuickConnect = useAppStore((s) => s.openQuickConnect);
   const openQuickDbConnect = useAppStore((s) => s.openQuickDbConnect);
   const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const setBatchExecModalOpen = useAppStore((s) => s.setBatchExecModalOpen);
+  const appLockHasPassword = useAppStore((s) => s.appLockHasPassword);
+  const setAppLocked = useAppStore((s) => s.setAppLocked);
   const setNewConnectionModalOpen = useAppStore((s) => s.setNewConnectionModalOpen);
   const splitActiveTab = useAppStore((s) => s.splitActiveTab);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
@@ -626,12 +631,30 @@ export const TopBar: React.FC = () => {
           </button>
           <button
             type="button"
+            title={t("batch.title")}
+            onClick={() => setBatchExecModalOpen(true)}
+            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-accent"
+          >
+            <Terminal className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             title={t("keys.title")}
             onClick={() => setKeyManagerModalOpen(true)}
             className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-accent"
           >
             <KeyRound className="h-3.5 w-3.5" />
           </button>
+          {appLockHasPassword && (
+            <button
+              type="button"
+              title={t("lock.lockNowTip")}
+              onClick={() => setAppLocked(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-warning"
+            >
+              <Lock className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             title={t("topbar.commandPaletteTip")}

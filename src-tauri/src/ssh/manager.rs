@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AuthMethod, ConnectionInfo, ConnectionState, ConnectionStateEvent, PortForwardRule,
-    PortForwardState, QuickConnectRequest, Session, TerminalOutputEvent,
+    AuthMethod, BatchExecResult, ConnectionInfo, ConnectionState, ConnectionStateEvent,
+    PortForwardRule, PortForwardState, QuickConnectRequest, Session, TerminalOutputEvent,
 };
 use crate::ssh::client::{
     connect_with_proxy_jumps, AuthCredentials, ConnectedChain, HopSpec, RemoteForwardMap,
@@ -944,6 +944,200 @@ impl ConnectionManager {
         })
     }
 
+    pub async fn batch_exec(
+        self: &Arc<Self>,
+        app: AppHandle,
+        session_ids: Vec<String>,
+        command: String,
+        timeout_secs: u64,
+    ) -> Vec<BatchExecResult> {
+        let timeout = Duration::from_secs(timeout_secs.clamp(5, 300));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (idx, sid) in session_ids.into_iter().enumerate() {
+            let mgr = self.clone();
+            let app_clone = app.clone();
+            let cmd_clone = command.clone();
+            join_set.spawn(async move {
+                let res = mgr.exec_single_session(&app_clone, &sid, &cmd_clone, timeout).await;
+                (idx, res)
+            });
+        }
+
+        let mut indexed: Vec<(usize, BatchExecResult)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                indexed.push(item);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, r)| r).collect()
+    }
+
+    async fn exec_single_session(
+        &self,
+        app: &AppHandle,
+        session_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> BatchExecResult {
+        let start = std::time::Instant::now();
+        let session = match self.store.get_session(session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return BatchExecResult {
+                    session_id: session_id.to_string(),
+                    session_name: session_id.to_string(),
+                    host: String::new(),
+                    ok: false,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: Some("Session not found".into()),
+                };
+            }
+            Err(e) => {
+                return BatchExecResult {
+                    session_id: session_id.to_string(),
+                    session_name: session_id.to_string(),
+                    host: String::new(),
+                    ok: false,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+
+        let host_label = format!("{}@{}:{}", session.username, session.host, session.port);
+
+        // Reuse an already-connected handle for this session if available
+        let existing_handle: Option<SharedSshHandle> = {
+            let conns = self.connections.read().await;
+            let mut found = None;
+            for conn in conns.values() {
+                if conn.profile.session_id.as_deref() == Some(session_id) {
+                    let chain_guard = conn.chain.lock().await;
+                    if let Some(ch) = chain_guard.as_ref() {
+                        found = Some(ch.target_handle.clone());
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        let mut temp_chain: Option<ConnectedChain> = None;
+        let handle = if let Some(h) = existing_handle {
+            h
+        } else {
+            let profile = match self.profile_from_session(&session) {
+                Ok(p) => p,
+                Err(e) => {
+                    return BatchExecResult {
+                        session_id: session.id,
+                        session_name: session.name,
+                        host: host_label,
+                        ok: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let remote_map: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
+            let temp_conn_id = format!("batch-{}", session.id);
+            let connect_res = tokio::time::timeout(
+                Duration::from_secs(20),
+                connect_with_proxy_jumps(
+                    app,
+                    &temp_conn_id,
+                    self.verifier.clone(),
+                    remote_map,
+                    &profile.jumps,
+                    &profile.target,
+                    profile.keepalive_interval_sec,
+                    || {},
+                ),
+            )
+            .await;
+
+            match connect_res {
+                Ok(Ok(chain)) => {
+                    let h = chain.target_handle.clone();
+                    temp_chain = Some(chain);
+                    h
+                }
+                Ok(Err(e)) => {
+                    return BatchExecResult {
+                        session_id: session.id,
+                        session_name: session.name,
+                        host: host_label,
+                        ok: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    };
+                }
+                Err(_) => {
+                    return BatchExecResult {
+                        session_id: session.id,
+                        session_name: session.name,
+                        host: host_label,
+                        ok: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        error: Some("SSH connection timed out".into()),
+                    };
+                }
+            }
+        };
+
+        let exec_res = run_exec_on_handle(handle, command, timeout).await;
+        drop(temp_chain);
+
+        match exec_res {
+            Ok((exit_code, stdout, stderr)) => {
+                let ok = exit_code.map(|c| c == 0).unwrap_or(true);
+                BatchExecResult {
+                    session_id: session.id,
+                    session_name: session.name,
+                    host: host_label,
+                    ok,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    error: if ok {
+                        None
+                    } else {
+                        Some(format!("Exited with status {}", exit_code.unwrap_or(1)))
+                    },
+                }
+            }
+            Err(e) => BatchExecResult {
+                session_id: session.id,
+                session_name: session.name,
+                host: host_label,
+                ok: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+
     fn profile_from_session(&self, session: &Session) -> AppResult<ConnectionProfile> {
         let password = if session.has_password {
             KeychainStore::get_secret(&KeychainStore::session_password_key(&session.id))?
@@ -1041,6 +1235,61 @@ const UNIFIED_SHELL_INIT_SCRIPT: &str = concat!(
     "LS_COLORS='di=1;34:ln=36:ex=1;32:so=35:pi=33:bd=1;33:cd=1;33:or=1;31:mi=1;31:*.tar=31:*.tgz=31:*.zip=31:*.gz=31:*.sh=32:*.py=33:*.rs=33:*.js=33:*.ts=36:*.json=36:*.yml=36:*.yaml=36:*.md=35:*.log=33'; ",
     "alias ls='ls --color=auto' grep='grep --color=auto' 2>/dev/null; clear\n"
 );
+
+async fn run_exec_on_handle(
+    handle: SharedSshHandle,
+    command: &str,
+    timeout: Duration,
+) -> AppResult<(Option<u32>, String, String)> {
+    let mut channel = {
+        let guard = handle.read().await;
+        guard
+            .channel_open_session()
+            .await
+            .map_err(|e| AppError::Ssh(format!("Exec channel open failed: {}", e)))?
+    };
+
+    channel
+        .exec(true, command.as_bytes())
+        .await
+        .map_err(|e| AppError::Ssh(format!("Exec command failed: {}", e)))?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+
+    let collect = async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if stdout.len() < 512 * 1024 {
+                        stdout.extend_from_slice(&data);
+                    }
+                }
+                ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    if stderr.len() < 256 * 1024 {
+                        stderr.extend_from_slice(&data);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    };
+
+    tokio::time::timeout(timeout, collect)
+        .await
+        .map_err(|_| AppError::Ssh(format!("Command timed out after {}s", timeout.as_secs())))?;
+
+    Ok((
+        exit_code,
+        String::from_utf8_lossy(&stdout).to_string(),
+        String::from_utf8_lossy(&stderr).to_string(),
+    ))
+}
 
 fn emit_terminal_bytes(app: &AppHandle, connection_id: &str, bytes: &[u8]) {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
