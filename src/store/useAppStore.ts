@@ -247,7 +247,7 @@ interface AppStoreState {
   reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) => Promise<void>;
   openDbInTab: (conn: DbConnection) => Promise<void>;
   openQuickDbConnect: (conn: DbConnection, password?: string) => Promise<void>;
-  reconnectDbTab: (tabId: string) => Promise<void>;
+  reconnectDbTab: (tabId: string, opts?: { disableTls?: boolean }) => Promise<void>;
   setSidebarMode: (mode: "ssh" | "database") => void;
   openDbModal: (conn?: DbConnection | null, defaultGroupId?: string | null) => void;
   closeDbModal: () => void;
@@ -972,7 +972,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  reconnectDbTab: async (tabId) => {
+  reconnectDbTab: async (tabId, opts) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab?.dbTab) return;
     const { runtimeId, dbId } = tab.dbTab;
@@ -986,6 +986,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await api.disconnectDb(runtimeId).catch(() => {});
     try {
       const quickCfg = quickDbConfigs.get(runtimeId);
+      if (opts?.disableTls) {
+        if (quickCfg) {
+          quickCfg.conn = { ...quickCfg.conn, useTls: false, sslMode: "disabled" };
+        } else {
+          const saved = get().dbConnections.find((c) => c.id === dbId);
+          if (saved) {
+            await get().saveDbConnection(
+              { ...saved, useTls: false, sslMode: "disabled" },
+              { clearPassword: false }
+            );
+          }
+        }
+      }
       const res = quickCfg
         ? await api.quickConnectDb(
             runtimeId,

@@ -356,6 +356,8 @@ export type DbEngine =
   | "mongodb"
   | "elasticsearch";
 
+export type DbSslMode = "disabled" | "preferred" | "required" | "verify_ca" | "verify_identity";
+
 export interface DbConnection {
   id: string;
   name: string;
@@ -367,6 +369,7 @@ export interface DbConnection {
   database: string;
   filePath?: string | null;
   useTls: boolean;
+  sslMode?: DbSslMode | null;
   redisDb: number;
   authSource?: string | null;
   groupId?: string | null;

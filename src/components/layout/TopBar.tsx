@@ -36,7 +36,7 @@ import {
 import { api, isTauriRuntime } from "../../lib/tauri";
 import { getCounterpartThemeId, getUiTheme, isLightUiTheme } from "../../lib/themes";
 import { useAppStore } from "../../store/useAppStore";
-import type { AuthMethod, DbEngine, QuickConnectHistoryItem } from "../../types";
+import type { AuthMethod, DbEngine, DbSslMode, QuickConnectHistoryItem } from "../../types";
 import { AnimatedPopover } from "../modals/AnimatedModal";
 
 type QuickProtocol = "ssh" | DbEngine;
@@ -77,7 +77,7 @@ export const TopBar: React.FC = () => {
   const [quickAuthOpen, setQuickAuthOpen] = useState(false);
   const [quickAuthMethod, setQuickAuthMethod] = useState<AuthMethod>("agent");
   const [quickPassword, setQuickPassword] = useState("");
-  const [quickDbTls, setQuickDbTls] = useState(false);
+  const [quickDbSslMode, setQuickDbSslMode] = useState<DbSslMode>("disabled");
   const [isMaximized, setIsMaximized] = useState(false);
   const quickFormRef = useRef<HTMLFormElement>(null);
 
@@ -201,7 +201,7 @@ export const TopBar: React.FC = () => {
     if (isDbProtocol) {
       const { connection, password } = buildQuickDbConnection(target, effectiveProtocol, {
         password: pw,
-        useTls: quickDbTls,
+        sslMode: quickDbSslMode,
       });
       await openQuickDbConnect(connection, password);
       return;
@@ -537,14 +537,17 @@ export const TopBar: React.FC = () => {
                     <span>
                       {activeDbMeta?.name} · {t("topbar.quickDbAuth")}
                     </span>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-normal text-text-secondary">
-                      <input
-                        type="checkbox"
-                        checked={quickDbTls}
-                        onChange={(e) => setQuickDbTls(e.target.checked)}
-                        className="accent-accent"
-                      />
-                      <span>TLS / SSL</span>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-normal text-text-secondary">
+                      <span>TLS:</span>
+                      <select
+                        value={quickDbSslMode}
+                        onChange={(e) => setQuickDbSslMode(e.target.value as DbSslMode)}
+                        className="rounded-sm border border-border bg-app px-1.5 py-0.5 text-[11px] text-text-primary"
+                      >
+                        <option value="disabled">{t("db.sslDisabledShort")}</option>
+                        <option value="preferred">{t("db.sslPreferredShort")}</option>
+                        <option value="required">{t("db.sslRequiredShort")}</option>
+                      </select>
                     </label>
                   </div>
                   <input

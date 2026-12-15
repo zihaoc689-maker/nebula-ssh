@@ -1,6 +1,6 @@
 [package]
 name = "nebula-ssh"
-version = "0.6.2"
+version = "0.6.3"
 description = "Modern desktop SSH client built with Rust, Tauri 2, and React"
 authors = ["Nebula SSH"]
 edition = "2021"

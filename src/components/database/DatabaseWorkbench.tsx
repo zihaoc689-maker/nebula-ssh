@@ -3032,14 +3032,40 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               <div className="max-w-lg select-text break-all rounded-md border border-error/40 bg-error/10 px-4 py-2.5 font-mono text-xs text-error">
                 {dbTab.errorMessage || t("conn.disconnected")}
               </div>
-              <button
-                type="button"
-                onClick={() => void reconnectDbTab(tabId)}
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-hover"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {t("common.reconnect")}
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void reconnectDbTab(tabId)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-hover"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {t("common.reconnect")}
+                </button>
+                {/tls|ssl/i.test(dbTab.errorMessage || "") && (
+                  <button
+                    type="button"
+                    onClick={() => void reconnectDbTab(tabId, { disableTls: true })}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-warning/60 bg-warning/15 px-3.5 py-1.5 font-medium text-warning hover:bg-warning/25"
+                  >
+                    {t("db.retryWithoutTls")}
+                  </button>
+                )}
+                {!dbTab.dbId.startsWith("quick-") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = useAppStore
+                        .getState()
+                        .dbConnections.find((c) => c.id === dbTab.dbId);
+                      if (saved) openDbModal(saved);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 font-medium text-text-primary hover:bg-hover"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    {t("db.editConnSettings")}
+                  </button>
+                )}
+              </div>
             </>
           )}
         </div>

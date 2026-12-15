@@ -533,6 +533,16 @@ pub enum DbEngine {
     Elasticsearch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSslMode {
+    Disabled,
+    Preferred,
+    Required,
+    VerifyCa,
+    VerifyIdentity,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DbConnection {
@@ -553,6 +563,8 @@ pub struct DbConnection {
     pub file_path: Option<String>,
     #[serde(default)]
     pub use_tls: bool,
+    #[serde(default)]
+    pub ssl_mode: Option<DbSslMode>,
     #[serde(default)]
     pub redis_db: i64,
     #[serde(default)]

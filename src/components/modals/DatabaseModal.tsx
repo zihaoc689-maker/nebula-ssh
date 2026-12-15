@@ -14,7 +14,7 @@ import { DB_ENGINES, getDbEngineMeta, parseDbConnectionUri } from "../../lib/dbE
 import { ENV_OPTIONS } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
-import type { DbConnection, DbEngine, DbSecretInput, EnvTag } from "../../types";
+import type { DbConnection, DbEngine, DbSecretInput, DbSslMode, EnvTag } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const DatabaseModal: React.FC = () => {
@@ -81,7 +81,10 @@ const DatabaseModalInner: React.FC<{
   const [clearPassword, setClearPassword] = useState(false);
   const [database, setDatabase] = useState(editing?.database ?? initialMeta.defaultDb);
   const [filePath, setFilePath] = useState(editing?.filePath ?? "");
-  const [useTls, setUseTls] = useState(editing?.useTls ?? false);
+  const initialSslMode: DbSslMode =
+    editing?.sslMode ?? (editing?.useTls ? "required" : "disabled");
+  const [sslMode, setSslMode] = useState<DbSslMode>(initialSslMode);
+  const [useTls, setUseTls] = useState(initialSslMode !== "disabled");
   const [redisDb, setRedisDb] = useState(String(editing?.redisDb ?? 0));
   const [authSource, setAuthSource] = useState(editing?.authSource ?? "");
   const [notes, setNotes] = useState(editing?.notes ?? "");
@@ -105,6 +108,10 @@ const DatabaseModalInner: React.FC<{
     if (!editing && (database === prevMeta.defaultDb || !database)) {
       setDatabase(nextMeta.defaultDb);
     }
+    if (!editing) {
+      setSslMode("disabled");
+      setUseTls(false);
+    }
   };
 
   const handleParseUri = () => {
@@ -123,7 +130,13 @@ const DatabaseModalInner: React.FC<{
     }
     if (parsed.database !== undefined) setDatabase(parsed.database);
     if (parsed.filePath !== undefined) setFilePath(parsed.filePath);
-    if (parsed.useTls !== undefined) setUseTls(parsed.useTls);
+    if (parsed.sslMode !== undefined) {
+      setSslMode(parsed.sslMode);
+      setUseTls(parsed.sslMode !== "disabled");
+    } else if (parsed.useTls !== undefined) {
+      setUseTls(parsed.useTls);
+      setSslMode(parsed.useTls ? "preferred" : "disabled");
+    }
     if (parsed.redisDb !== undefined) setRedisDb(String(parsed.redisDb));
     pushToast("success", t("db.uriParsed"));
   };
@@ -135,6 +148,12 @@ const DatabaseModalInner: React.FC<{
         ? filePath.split(/[\\/]/).pop() || "SQLite DB"
         : `${meta.name} (${host.trim() || "127.0.0.1"}:${Number(port) || meta.defaultPort})`;
 
+    const isSqlSslEngine = engine === "mysql" || engine === "mariadb" || engine === "postgres";
+    const resolvedSslMode: DbSslMode = isSqlSslEngine
+      ? sslMode
+      : useTls
+        ? "required"
+        : "disabled";
     const conn: DbConnection = {
       id: editing?.id ?? "",
       name: name.trim() || fallbackName,
@@ -145,7 +164,8 @@ const DatabaseModalInner: React.FC<{
       hasPassword: editing?.hasPassword ?? false,
       database: database.trim(),
       filePath: engine === "sqlite" ? filePath.trim() || null : null,
-      useTls,
+      useTls: resolvedSslMode !== "disabled",
+      sslMode: resolvedSslMode,
       redisDb: Math.max(0, Number(redisDb) || 0),
       authSource: engine === "mongodb" ? authSource.trim() || null : null,
       groupId: groupId || null,
@@ -452,12 +472,34 @@ const DatabaseModalInner: React.FC<{
                     className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
                   />
                 </label>
+              ) : engine === "mysql" || engine === "mariadb" || engine === "postgres" ? (
+                <label className="space-y-1">
+                  <span className="text-text-secondary">{t("db.sslMode")}</span>
+                  <select
+                    value={sslMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as DbSslMode;
+                      setSslMode(nextMode);
+                      setUseTls(nextMode !== "disabled");
+                    }}
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 text-text-primary"
+                  >
+                    <option value="disabled">{t("db.sslDisabled")}</option>
+                    <option value="preferred">{t("db.sslPreferred")}</option>
+                    <option value="required">{t("db.sslRequired")}</option>
+                    <option value="verify_ca">{t("db.sslVerifyCa")}</option>
+                    <option value="verify_identity">{t("db.sslVerifyIdentity")}</option>
+                  </select>
+                </label>
               ) : (
                 <label className="flex cursor-pointer items-center gap-2 pt-5">
                   <input
                     type="checkbox"
                     checked={useTls}
-                    onChange={(e) => setUseTls(e.target.checked)}
+                    onChange={(e) => {
+                      setUseTls(e.target.checked);
+                      setSslMode(e.target.checked ? "required" : "disabled");
+                    }}
                     className="h-4 w-4 accent-accent"
                   />
                   <span className="text-text-primary">{t("db.useTls")}</span>

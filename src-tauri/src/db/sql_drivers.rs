@@ -9,8 +9,51 @@ use tokio::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbTestResult,
+    DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbSslMode, DbTestResult,
 };
+
+pub fn resolve_effective_ssl_mode(conn: &DbConnection) -> DbSslMode {
+    if let Some(mode) = conn.ssl_mode {
+        return mode;
+    }
+    if conn.use_tls {
+        DbSslMode::Required
+    } else {
+        DbSslMode::Disabled
+    }
+}
+
+pub fn to_mysql_ssl_mode(mode: DbSslMode) -> MySqlSslMode {
+    match mode {
+        DbSslMode::Disabled => MySqlSslMode::Disabled,
+        DbSslMode::Preferred => MySqlSslMode::Preferred,
+        DbSslMode::Required => MySqlSslMode::Required,
+        DbSslMode::VerifyCa => MySqlSslMode::VerifyCa,
+        DbSslMode::VerifyIdentity => MySqlSslMode::VerifyIdentity,
+    }
+}
+
+pub fn to_pg_ssl_mode(mode: DbSslMode) -> PgSslMode {
+    match mode {
+        DbSslMode::Disabled => PgSslMode::Disable,
+        DbSslMode::Preferred => PgSslMode::Prefer,
+        DbSslMode::Required => PgSslMode::Require,
+        DbSslMode::VerifyCa => PgSslMode::VerifyCa,
+        DbSslMode::VerifyIdentity => PgSslMode::VerifyFull,
+    }
+}
+
+fn format_tls_connect_error(engine: &str, err: &sqlx::Error) -> String {
+    let raw = err.to_string();
+    if raw.to_ascii_lowercase().contains("server does not support tls") {
+        format!(
+            "{} connection failed: {} (Tip: the target server does not have SSL/TLS enabled — switch SSL/TLS mode to Disabled or Preferred in connection settings)",
+            engine, raw
+        )
+    } else {
+        format!("{} connection failed: {}", engine, raw)
+    }
+}
 
 pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 
@@ -63,19 +106,16 @@ fn is_select_like(sql: &str) -> bool {
 
 // ==================== MySQL / MariaDB ====================
 
-pub async fn connect_mysql_pool(
+fn build_mysql_connect_options(
     conn: &DbConnection,
     password: Option<&str>,
-) -> AppResult<MySqlPool> {
+    ssl_mode: MySqlSslMode,
+) -> MySqlConnectOptions {
     let mut opts = MySqlConnectOptions::new()
         .host(&conn.host)
         .port(if conn.port == 0 { 3306 } else { conn.port })
         .username(&conn.username)
-        .ssl_mode(if conn.use_tls {
-            MySqlSslMode::Required
-        } else {
-            MySqlSslMode::Preferred
-        });
+        .ssl_mode(ssl_mode);
     if let Some(pw) = password {
         if !pw.is_empty() {
             opts = opts.password(pw);
@@ -84,12 +124,37 @@ pub async fn connect_mysql_pool(
     if !conn.database.trim().is_empty() {
         opts = opts.database(conn.database.trim());
     }
-    MySqlPoolOptions::new()
+    opts
+}
+
+pub async fn connect_mysql_pool(
+    conn: &DbConnection,
+    password: Option<&str>,
+) -> AppResult<MySqlPool> {
+    let mode = resolve_effective_ssl_mode(conn);
+    let opts = build_mysql_connect_options(conn, password, to_mysql_ssl_mode(mode));
+    let res = MySqlPoolOptions::new()
         .max_connections(4)
         .acquire_timeout(Duration::from_secs(12))
         .connect_with(opts)
-        .await
-        .map_err(|e| AppError::Db(format!("MySQL connection failed: {}", e)))
+        .await;
+
+    match res {
+        Ok(pool) => Ok(pool),
+        Err(err) if mode == DbSslMode::Preferred && matches!(err, sqlx::Error::Tls(_)) => {
+            // In Preferred mode, fall back cleanly to plaintext if TLS handshake fails
+            // (e.g., legacy TLS 1.0/1.1 or incompatible server cipher suites)
+            let fallback_opts =
+                build_mysql_connect_options(conn, password, MySqlSslMode::Disabled);
+            MySqlPoolOptions::new()
+                .max_connections(4)
+                .acquire_timeout(Duration::from_secs(12))
+                .connect_with(fallback_opts)
+                .await
+                .map_err(|e| AppError::Db(format_tls_connect_error("MySQL", &e)))
+        }
+        Err(err) => Err(AppError::Db(format_tls_connect_error("MySQL", &err))),
+    }
 }
 
 pub async fn test_mysql(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
@@ -393,19 +458,16 @@ pub async fn mysql_execute_query(
 
 // ==================== PostgreSQL ====================
 
-pub async fn connect_pg_pool(
+fn build_pg_connect_options(
     conn: &DbConnection,
     password: Option<&str>,
-) -> AppResult<PgPool> {
+    ssl_mode: PgSslMode,
+) -> PgConnectOptions {
     let mut opts = PgConnectOptions::new()
         .host(&conn.host)
         .port(if conn.port == 0 { 5432 } else { conn.port })
         .username(&conn.username)
-        .ssl_mode(if conn.use_tls {
-            PgSslMode::Require
-        } else {
-            PgSslMode::Prefer
-        });
+        .ssl_mode(ssl_mode);
     if let Some(pw) = password {
         if !pw.is_empty() {
             opts = opts.password(pw);
@@ -416,13 +478,34 @@ pub async fn connect_pg_pool(
     } else {
         conn.database.trim()
     };
-    opts = opts.database(db);
-    PgPoolOptions::new()
+    opts.database(db)
+}
+
+pub async fn connect_pg_pool(
+    conn: &DbConnection,
+    password: Option<&str>,
+) -> AppResult<PgPool> {
+    let mode = resolve_effective_ssl_mode(conn);
+    let opts = build_pg_connect_options(conn, password, to_pg_ssl_mode(mode));
+    let res = PgPoolOptions::new()
         .max_connections(4)
         .acquire_timeout(Duration::from_secs(12))
         .connect_with(opts)
-        .await
-        .map_err(|e| AppError::Db(format!("PostgreSQL connection failed: {}", e)))
+        .await;
+
+    match res {
+        Ok(pool) => Ok(pool),
+        Err(err) if mode == DbSslMode::Preferred && matches!(err, sqlx::Error::Tls(_)) => {
+            let fallback_opts = build_pg_connect_options(conn, password, PgSslMode::Disable);
+            PgPoolOptions::new()
+                .max_connections(4)
+                .acquire_timeout(Duration::from_secs(12))
+                .connect_with(fallback_opts)
+                .await
+                .map_err(|e| AppError::Db(format_tls_connect_error("PostgreSQL", &e)))
+        }
+        Err(err) => Err(AppError::Db(format_tls_connect_error("PostgreSQL", &err))),
+    }
 }
 
 pub async fn test_pg(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
@@ -1063,5 +1146,64 @@ pub async fn test_clickhouse(conn: &DbConnection, password: Option<&str>) -> DbT
             server_version: None,
             message: e.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DbEngine;
+
+    fn sample_conn(use_tls: bool, ssl_mode: Option<DbSslMode>) -> DbConnection {
+        DbConnection {
+            id: "test".into(),
+            name: "test".into(),
+            engine: DbEngine::Mysql,
+            host: "127.0.0.1".into(),
+            port: 3306,
+            username: "root".into(),
+            has_password: false,
+            database: String::new(),
+            file_path: None,
+            use_tls,
+            ssl_mode,
+            redis_db: 0,
+            auth_source: None,
+            group_id: None,
+            ssh_tunnel_session_id: None,
+            environment: None,
+            notes: None,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_ssl_mode_with_safe_navicat_compatible_defaults() {
+        assert_eq!(
+            resolve_effective_ssl_mode(&sample_conn(false, None)),
+            DbSslMode::Disabled
+        );
+        assert_eq!(
+            resolve_effective_ssl_mode(&sample_conn(true, None)),
+            DbSslMode::Required
+        );
+        assert_eq!(
+            resolve_effective_ssl_mode(&sample_conn(true, Some(DbSslMode::Preferred))),
+            DbSslMode::Preferred
+        );
+        assert_eq!(
+            resolve_effective_ssl_mode(&sample_conn(false, Some(DbSslMode::VerifyCa))),
+            DbSslMode::VerifyCa
+        );
+    }
+
+    #[test]
+    fn formats_actionable_hint_for_server_without_tls() {
+        let err = sqlx::Error::Tls("server does not support TLS".into());
+        let msg = format_tls_connect_error("MySQL", &err);
+        assert!(msg.contains("server does not support TLS"));
+        assert!(msg.contains("Disabled or Preferred"));
     }
 }

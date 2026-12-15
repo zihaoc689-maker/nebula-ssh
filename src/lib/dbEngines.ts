@@ -1,4 +1,4 @@
-import type { DbConnection, DbEngine } from "../types";
+import type { DbConnection, DbEngine, DbSslMode } from "../types";
 
 export interface DbEngineMeta {
   id: DbEngine;
@@ -119,8 +119,58 @@ export interface ParsedDbUri {
   password?: string;
   database?: string;
   useTls?: boolean;
+  sslMode?: DbSslMode;
   redisDb?: number;
   filePath?: string;
+}
+
+function parseSslModeQuery(params: URLSearchParams): { sslMode?: DbSslMode; useTls?: boolean } {
+  const rawMode = (
+    params.get("ssl-mode") ??
+    params.get("sslMode") ??
+    params.get("sslmode") ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  if (rawMode) {
+    if (rawMode === "disabled" || rawMode === "disable" || rawMode === "off" || rawMode === "false") {
+      return { sslMode: "disabled", useTls: false };
+    }
+    if (rawMode === "preferred" || rawMode === "prefer" || rawMode === "allow") {
+      return { sslMode: "preferred", useTls: true };
+    }
+    if (rawMode === "required" || rawMode === "require") {
+      return { sslMode: "required", useTls: true };
+    }
+    if (rawMode === "verify_ca" || rawMode === "verify-ca") {
+      return { sslMode: "verify_ca", useTls: true };
+    }
+    if (
+      rawMode === "verify_identity" ||
+      rawMode === "verify-identity" ||
+      rawMode === "verify-full" ||
+      rawMode === "verify_full"
+    ) {
+      return { sslMode: "verify_identity", useTls: true };
+    }
+  }
+  const rawBool = (
+    params.get("useSSL") ??
+    params.get("usessl") ??
+    params.get("ssl") ??
+    params.get("tls") ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  if (rawBool === "false" || rawBool === "0" || rawBool === "no" || rawBool === "off") {
+    return { sslMode: "disabled", useTls: false };
+  }
+  if (rawBool === "true" || rawBool === "1" || rawBool === "yes" || rawBool === "on") {
+    return { sslMode: "preferred", useTls: true };
+  }
+  return {};
 }
 
 export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
@@ -163,13 +213,18 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
     const normalized = input.replace(/^[a-zA-Z0-9+.-]+:\/\//, "http://");
     const u = new URL(normalized);
     const pathClean = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+    const parsedSsl = parseSslModeQuery(u.searchParams);
+    const resolvedUseTls = parsedSsl.useTls !== undefined ? parsedSsl.useTls : useTls;
+    const resolvedSslMode: DbSslMode | undefined =
+      parsedSsl.sslMode ?? (useTls ? "required" : undefined);
     const res: ParsedDbUri = {
       engine,
       host: u.hostname || undefined,
       port: u.port ? Number(u.port) : engine ? getDbEngineMeta(engine).defaultPort : undefined,
       username: u.username ? decodeURIComponent(u.username) : undefined,
       password: u.password ? decodeURIComponent(u.password) : undefined,
-      useTls: useTls || u.searchParams.get("ssl") === "true" || u.searchParams.get("tls") === "true",
+      useTls: parsedSsl.useTls !== undefined || useTls ? resolvedUseTls : undefined,
+      sslMode: resolvedSslMode,
     };
     if (engine === "redis" && pathClean) {
       const idx = Number(pathClean);
@@ -186,7 +241,7 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
 export function buildQuickDbConnection(
   rawInput: string,
   selectedEngine: DbEngine,
-  opts?: { password?: string; useTls?: boolean }
+  opts?: { password?: string; useTls?: boolean; sslMode?: DbSslMode }
 ): { connection: DbConnection; password?: string } {
   const input = rawInput.trim();
   const uriParsed = parseDbConnectionUri(input);
@@ -198,7 +253,8 @@ export function buildQuickDbConnection(
   let username = meta.defaultUser;
   let password = opts?.password?.trim() ? opts.password : undefined;
   let database = meta.defaultDb;
-  let useTls = Boolean(opts?.useTls);
+  let sslMode: DbSslMode = opts?.sslMode ?? (opts?.useTls ? "preferred" : "disabled");
+  let useTls = sslMode !== "disabled";
   let redisDb = 0;
   let filePath: string | null = null;
 
@@ -208,13 +264,21 @@ export function buildQuickDbConnection(
     host = "";
     port = 0;
     username = "";
+    sslMode = "disabled";
+    useTls = false;
   } else if (uriParsed) {
     host = uriParsed.host || "127.0.0.1";
     port = uriParsed.port ?? meta.defaultPort;
     if (uriParsed.username !== undefined) username = uriParsed.username;
     if (uriParsed.password !== undefined) password = uriParsed.password;
     if (uriParsed.database !== undefined) database = uriParsed.database;
-    if (uriParsed.useTls !== undefined) useTls = uriParsed.useTls || useTls;
+    if (uriParsed.sslMode !== undefined) {
+      sslMode = uriParsed.sslMode;
+      useTls = sslMode !== "disabled";
+    } else if (uriParsed.useTls !== undefined) {
+      useTls = uriParsed.useTls;
+      sslMode = useTls ? "preferred" : "disabled";
+    }
     if (uriParsed.redisDb !== undefined) redisDb = uriParsed.redisDb;
   } else {
     // Parse shorthand: [user[:pass]@]host[:port][/db]
@@ -226,6 +290,13 @@ export function buildQuickDbConnection(
       if (parsedShorthand.username !== undefined) username = parsedShorthand.username;
       if (parsedShorthand.password !== undefined) password = parsedShorthand.password;
       if (parsedShorthand.database !== undefined) database = parsedShorthand.database;
+      if (parsedShorthand.sslMode !== undefined) {
+        sslMode = parsedShorthand.sslMode;
+        useTls = sslMode !== "disabled";
+      } else if (parsedShorthand.useTls !== undefined) {
+        useTls = parsedShorthand.useTls;
+        sslMode = useTls ? "preferred" : "disabled";
+      }
       if (parsedShorthand.redisDb !== undefined) redisDb = parsedShorthand.redisDb;
     } else {
       host = input || "127.0.0.1";
@@ -248,6 +319,7 @@ export function buildQuickDbConnection(
     username,
     database,
     useTls,
+    sslMode,
     hasPassword: Boolean(password),
     filePath,
     redisDb,
