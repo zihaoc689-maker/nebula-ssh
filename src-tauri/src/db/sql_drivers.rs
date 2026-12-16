@@ -79,6 +79,10 @@ pub fn quote_mysql_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+pub fn quote_mysql_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 pub fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -111,11 +115,19 @@ fn build_mysql_connect_options(
     password: Option<&str>,
     ssl_mode: MySqlSslMode,
 ) -> MySqlConnectOptions {
+    // Disable sqlx's default post-handshake `SET sql_mode=(SELECT CONCAT(@@sql_mode, ...)),
+    // time_zone='+00:00', NAMES ... COLLATE ...` so MySQL-wire-compatible engines like
+    // Apache Doris, StarRocks, TiDB, OceanBase, and proxies connect cleanly without mutating
+    // session sql_mode or timezone. UTF-8 (utf8mb4) is still negotiated in the handshake packet.
     let mut opts = MySqlConnectOptions::new()
         .host(&conn.host)
         .port(if conn.port == 0 { 3306 } else { conn.port })
         .username(&conn.username)
-        .ssl_mode(ssl_mode);
+        .ssl_mode(ssl_mode)
+        .pipes_as_concat(false)
+        .no_engine_substitution(false)
+        .timezone(None)
+        .set_names(false);
     if let Some(pw) = password {
         if !pw.is_empty() {
             opts = opts.password(pw);
@@ -161,9 +173,10 @@ pub async fn test_mysql(conn: &DbConnection, password: Option<&str>) -> DbTestRe
     let start = Instant::now();
     match connect_mysql_pool(conn, password).await {
         Ok(pool) => {
-            let ver: Result<String, _> = sqlx::query_scalar("SELECT VERSION()")
-                .fetch_one(&pool)
-                .await;
+            let ver = pool
+                .fetch_one("SELECT VERSION()")
+                .await
+                .map(|r| mysql_text_col(&r, 0));
             pool.close().await;
             let ms = start.elapsed().as_millis() as u64;
             match ver {
@@ -191,21 +204,24 @@ pub async fn test_mysql(conn: &DbConnection, password: Option<&str>) -> DbTestRe
 }
 
 pub async fn mysql_server_version(pool: &MySqlPool) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT VERSION()")
-        .fetch_one(pool)
+    pool.fetch_one("SELECT VERSION()")
         .await
         .ok()
+        .map(|r| mysql_text_col(&r, 0))
+        .filter(|s| !s.is_empty())
 }
 
 pub async fn mysql_list_namespaces(pool: &MySqlPool) -> AppResult<Vec<DbNamespace>> {
-    let rows = sqlx::query("SHOW DATABASES")
-        .fetch_all(pool)
+    let rows = pool
+        .fetch_all("SHOW DATABASES")
         .await
         .map_err(|e| AppError::Db(e.to_string()))?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let name: String = r.try_get(0).unwrap_or_default();
-        out.push(DbNamespace { name, meta: None });
+        let name = mysql_text_col(&r, 0);
+        if !name.is_empty() {
+            out.push(DbNamespace { name, meta: None });
+        }
     }
     Ok(out)
 }
@@ -240,44 +256,94 @@ pub async fn mysql_list_objects(
     pool: &MySqlPool,
     namespace: &str,
 ) -> AppResult<Vec<DbObjectItem>> {
-    let rows = sqlx::query(
+    let info_sql = format!(
         "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR), TABLE_ROWS, DATA_LENGTH \
-         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| AppError::Db(e.to_string()))?;
-
-    let mut items = Vec::with_capacity(rows.len());
-    for r in rows {
-        let name = mysql_text_col(&r, 0);
-        let ttype = mysql_text_col(&r, 1);
-        let row_count: Option<u64> = r
-            .try_get::<Option<u64>, _>(2)
-            .ok()
-            .flatten()
-            .or_else(|| r.try_get::<Option<i64>, _>(2).ok().flatten().map(|v| v.max(0) as u64));
-        let size_bytes: Option<u64> = r
-            .try_get::<Option<u64>, _>(3)
-            .ok()
-            .flatten()
-            .or_else(|| r.try_get::<Option<i64>, _>(3).ok().flatten().map(|v| v.max(0) as u64));
-        let kind = if ttype.to_ascii_uppercase().contains("VIEW") {
-            "view"
-        } else {
-            "table"
-        };
-        items.push(DbObjectItem {
-            name,
-            kind: kind.to_string(),
-            namespace: namespace.to_string(),
-            row_count,
-            size_bytes,
-            extra: None,
-        });
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
+        quote_mysql_str(namespace)
+    );
+    match pool.fetch_all(info_sql.as_str()).await {
+        Ok(rows) => {
+            let mut items = Vec::with_capacity(rows.len());
+            for r in rows {
+                let name = mysql_text_col(&r, 0);
+                let ttype = mysql_text_col(&r, 1);
+                let row_count: Option<u64> = r
+                    .try_get::<Option<u64>, _>(2)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        r.try_get::<Option<i64>, _>(2)
+                            .ok()
+                            .flatten()
+                            .map(|v| v.max(0) as u64)
+                    })
+                    .or_else(|| mysql_opt_text_col(&r, 2).and_then(|s| s.parse::<u64>().ok()));
+                let size_bytes: Option<u64> = r
+                    .try_get::<Option<u64>, _>(3)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        r.try_get::<Option<i64>, _>(3)
+                            .ok()
+                            .flatten()
+                            .map(|v| v.max(0) as u64)
+                    })
+                    .or_else(|| mysql_opt_text_col(&r, 3).and_then(|s| s.parse::<u64>().ok()));
+                let kind = if ttype.to_ascii_uppercase().contains("VIEW") {
+                    "view"
+                } else {
+                    "table"
+                };
+                items.push(DbObjectItem {
+                    name,
+                    kind: kind.to_string(),
+                    namespace: namespace.to_string(),
+                    row_count,
+                    size_bytes,
+                    extra: None,
+                });
+            }
+            Ok(items)
+        }
+        Err(_) => {
+            // Fallback for MySQL-wire engines (e.g., older Doris / StarRocks / proxies)
+            let show_sql = format!("SHOW FULL TABLES FROM {}", quote_mysql_ident(namespace));
+            let rows = match pool.fetch_all(show_sql.as_str()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let simple_sql = format!("SHOW TABLES FROM {}", quote_mysql_ident(namespace));
+                    pool.fetch_all(simple_sql.as_str())
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?
+                }
+            };
+            let mut items = Vec::with_capacity(rows.len());
+            for r in rows {
+                let name = mysql_text_col(&r, 0);
+                let ttype = if r.len() > 1 {
+                    mysql_text_col(&r, 1)
+                } else {
+                    String::new()
+                };
+                let kind = if ttype.to_ascii_uppercase().contains("VIEW") {
+                    "view"
+                } else {
+                    "table"
+                };
+                if !name.is_empty() {
+                    items.push(DbObjectItem {
+                        name,
+                        kind: kind.to_string(),
+                        namespace: namespace.to_string(),
+                        row_count: None,
+                        size_bytes: None,
+                        extra: None,
+                    });
+                }
+            }
+            Ok(items)
+        }
     }
-    Ok(items)
 }
 
 pub async fn mysql_describe_object(
@@ -285,42 +351,76 @@ pub async fn mysql_describe_object(
     namespace: &str,
     object: &str,
 ) -> AppResult<Vec<DbColumnInfo>> {
-    let rows = sqlx::query(
+    let info_sql = format!(
         "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
                 CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_KEY AS CHAR), \
                 CAST(COLUMN_DEFAULT AS CHAR), CAST(EXTRA AS CHAR) \
          FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
          ORDER BY ORDINAL_POSITION",
-    )
-    .bind(namespace)
-    .bind(object)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| AppError::Db(e.to_string()))?;
-
-    let mut cols = Vec::with_capacity(rows.len());
-    for r in rows {
-        let name = mysql_text_col(&r, 0);
-        let data_type = mysql_text_col(&r, 1);
-        let nullable_str = mysql_text_col(&r, 2);
-        let key_str = mysql_text_col(&r, 3);
-        let default_value = mysql_opt_text_col(&r, 4);
-        let extra_str = mysql_text_col(&r, 5);
-        cols.push(DbColumnInfo {
-            name,
-            data_type,
-            nullable: nullable_str.eq_ignore_ascii_case("YES"),
-            key_kind: if key_str.is_empty() { None } else { Some(key_str) },
-            default_value,
-            extra: if extra_str.is_empty() {
-                None
-            } else {
-                Some(extra_str)
-            },
-        });
+        quote_mysql_str(namespace),
+        quote_mysql_str(object)
+    );
+    match pool.fetch_all(info_sql.as_str()).await {
+        Ok(rows) if !rows.is_empty() => {
+            let mut cols = Vec::with_capacity(rows.len());
+            for r in rows {
+                let name = mysql_text_col(&r, 0);
+                let data_type = mysql_text_col(&r, 1);
+                let nullable_str = mysql_text_col(&r, 2);
+                let key_str = mysql_text_col(&r, 3);
+                let default_value = mysql_opt_text_col(&r, 4);
+                let extra_str = mysql_text_col(&r, 5);
+                cols.push(DbColumnInfo {
+                    name,
+                    data_type,
+                    nullable: nullable_str.eq_ignore_ascii_case("YES"),
+                    key_kind: if key_str.is_empty() { None } else { Some(key_str) },
+                    default_value,
+                    extra: if extra_str.is_empty() {
+                        None
+                    } else {
+                        Some(extra_str)
+                    },
+                });
+            }
+            Ok(cols)
+        }
+        _ => {
+            // Fallback to DESCRIBE for engines where information_schema.COLUMNS differs
+            let desc_sql = format!(
+                "DESCRIBE {}.{}",
+                quote_mysql_ident(namespace),
+                quote_mysql_ident(object)
+            );
+            let rows = pool
+                .fetch_all(desc_sql.as_str())
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            let mut cols = Vec::with_capacity(rows.len());
+            for r in rows {
+                let name = mysql_text_col(&r, 0);
+                let data_type = if r.len() > 1 { mysql_text_col(&r, 1) } else { String::new() };
+                let nullable_str = if r.len() > 2 { mysql_text_col(&r, 2) } else { "YES".into() };
+                let key_str = if r.len() > 3 { mysql_text_col(&r, 3) } else { String::new() };
+                let default_value = if r.len() > 4 { mysql_opt_text_col(&r, 4) } else { None };
+                let extra_str = if r.len() > 5 { mysql_text_col(&r, 5) } else { String::new() };
+                cols.push(DbColumnInfo {
+                    name,
+                    data_type,
+                    nullable: nullable_str.eq_ignore_ascii_case("YES"),
+                    key_kind: if key_str.is_empty() || key_str.eq_ignore_ascii_case("false") {
+                        None
+                    } else {
+                        Some(key_str)
+                    },
+                    default_value,
+                    extra: if extra_str.is_empty() { None } else { Some(extra_str) },
+                });
+            }
+            Ok(cols)
+        }
     }
-    Ok(cols)
 }
 
 pub(crate) fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
@@ -417,8 +517,8 @@ pub async fn mysql_execute_query(
     }
 
     if is_select_like(sql) {
-        let rows = sqlx::query(sql)
-            .fetch_all(&mut *conn)
+        let rows = (&mut *conn)
+            .fetch_all(sql)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         let columns: Vec<String> = rows
@@ -440,8 +540,8 @@ pub async fn mysql_execute_query(
             total_rows: None,
         })
     } else {
-        let done = sqlx::query(sql)
-            .execute(&mut *conn)
+        let done = (&mut *conn)
+            .execute(sql)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         Ok(DbQueryResult {
@@ -1205,5 +1305,21 @@ mod tests {
         let msg = format_tls_connect_error("MySQL", &err);
         assert!(msg.contains("server does not support TLS"));
         assert!(msg.contains("Disabled or Preferred"));
+    }
+
+    #[test]
+    fn mysql_connect_options_skip_doris_incompatible_init_set_statements() {
+        let opts = build_mysql_connect_options(&sample_conn(false, None), Some("pw"), MySqlSslMode::Disabled);
+        let debug = format!("{:?}", opts);
+        assert!(debug.contains("pipes_as_concat: false"));
+        assert!(debug.contains("no_engine_substitution: false"));
+        assert!(debug.contains("timezone: None"));
+        assert!(debug.contains("set_names: false"));
+    }
+
+    #[test]
+    fn quotes_mysql_string_literals_safely() {
+        assert_eq!(quote_mysql_str("doris_db"), "'doris_db'");
+        assert_eq!(quote_mysql_str("a'b\\c"), "'a''b\\\\c'");
     }
 }

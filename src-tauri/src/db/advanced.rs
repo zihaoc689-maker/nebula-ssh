@@ -12,8 +12,8 @@ use tokio::sync::Mutex;
 use crate::db::nosql_drivers::redis_value_to_json;
 use crate::db::sql_drivers::{
     mysql_describe_object, mysql_execute_query, mysql_list_objects, pg_describe_object,
-    pg_execute_query, pg_list_objects, quote_mysql_ident, quote_pg_ident, sqlite_describe_object,
-    sqlite_execute_query, sqlite_list_objects,
+    pg_execute_query, pg_list_objects, quote_mysql_ident, quote_mysql_str, quote_pg_ident,
+    sqlite_describe_object, sqlite_execute_query, sqlite_list_objects,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -58,19 +58,17 @@ pub async fn mysql_table_metadata(
 ) -> AppResult<DbTableMetadata> {
     let columns = mysql_describe_object(pool, namespace, table).await?;
 
-    // Indexes
-    let idx_rows = sqlx::query(
+    // Indexes (text protocol COM_QUERY for full compatibility with MySQL, MariaDB, Doris, StarRocks, TiDB)
+    let idx_sql = format!(
         "SELECT CAST(INDEX_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), NON_UNIQUE, \
                 CAST(INDEX_TYPE AS CHAR), SEQ_IN_INDEX \
          FROM information_schema.STATISTICS \
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
          ORDER BY INDEX_NAME, SEQ_IN_INDEX",
-    )
-    .bind(namespace)
-    .bind(table)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+        quote_mysql_str(namespace),
+        quote_mysql_str(table)
+    );
+    let idx_rows = pool.fetch_all(idx_sql.as_str()).await.unwrap_or_default();
 
     let mut idx_map: BTreeMap<String, DbIndexInfo> = BTreeMap::new();
     for r in idx_rows {
@@ -94,7 +92,7 @@ pub async fn mysql_table_metadata(
     }
 
     // Foreign Keys
-    let fk_rows = sqlx::query(
+    let fk_sql = format!(
         "SELECT CAST(kcu.CONSTRAINT_NAME AS CHAR), CAST(kcu.TABLE_NAME AS CHAR), \
                 CAST(kcu.COLUMN_NAME AS CHAR), CAST(kcu.REFERENCED_TABLE_SCHEMA AS CHAR), \
                 CAST(kcu.REFERENCED_TABLE_NAME AS CHAR), CAST(kcu.REFERENCED_COLUMN_NAME AS CHAR), \
@@ -105,15 +103,13 @@ pub async fn mysql_table_metadata(
            ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
           AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
           AND rc.TABLE_NAME = kcu.TABLE_NAME \
-         WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? \
+         WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {} \
            AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
          ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
-    )
-    .bind(namespace)
-    .bind(table)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+        quote_mysql_str(namespace),
+        quote_mysql_str(table)
+    );
+    let fk_rows = pool.fetch_all(fk_sql.as_str()).await.unwrap_or_default();
 
     let foreign_keys = fk_rows
         .into_iter()
@@ -348,18 +344,19 @@ pub async fn sqlite_table_metadata(
 // ==================== ER Diagram ====================
 
 pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<DbErDiagram> {
-    let col_rows = sqlx::query(
+    let col_sql = format!(
         "SELECT CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
                 CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), \
                 CAST(EXTRA AS CHAR) \
          FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = ? \
+         WHERE TABLE_SCHEMA = {} \
          ORDER BY TABLE_NAME, ORDINAL_POSITION",
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| AppError::Db(e.to_string()))?;
+        quote_mysql_str(namespace)
+    );
+    let col_rows = pool
+        .fetch_all(col_sql.as_str())
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
 
     let mut tbl_map: BTreeMap<String, Vec<DbColumnInfo>> = BTreeMap::new();
     for r in col_rows {
@@ -376,18 +373,16 @@ pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<Db
         });
     }
 
-    let fk_rows = sqlx::query(
+    let fk_sql = format!(
         "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
                 CAST(REFERENCED_TABLE_SCHEMA AS CHAR), CAST(REFERENCED_TABLE_NAME AS CHAR), \
                 CAST(REFERENCED_COLUMN_NAME AS CHAR), CAST(ORDINAL_POSITION AS UNSIGNED) \
          FROM information_schema.KEY_COLUMN_USAGE \
-         WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
+         WHERE TABLE_SCHEMA = {} AND REFERENCED_TABLE_NAME IS NOT NULL \
          ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+        quote_mysql_str(namespace)
+    );
+    let fk_rows = pool.fetch_all(fk_sql.as_str()).await.unwrap_or_default();
 
     let relations = fk_rows
         .into_iter()
@@ -456,14 +451,12 @@ pub async fn mysql_list_routines(
 ) -> AppResult<Vec<DbRoutineItem>> {
     let mut out = Vec::new();
 
-    if let Ok(rows) = sqlx::query(
+    let rtn_sql = format!(
         "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
-         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME",
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await
-    {
+         FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {} ORDER BY ROUTINE_NAME",
+        quote_mysql_str(namespace)
+    );
+    if let Ok(rows) = pool.fetch_all(rtn_sql.as_str()).await {
         for r in rows {
             let name = mysql_str(&r, 0);
             let kind = mysql_str(&r, 1).to_ascii_lowercase();
@@ -479,14 +472,12 @@ pub async fn mysql_list_routines(
         }
     }
 
-    if let Ok(rows) = sqlx::query(
+    let trig_sql = format!(
         "SELECT CAST(TRIGGER_NAME AS CHAR) FROM information_schema.TRIGGERS \
-         WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME",
-    )
-    .bind(namespace)
-    .fetch_all(pool)
-    .await
-    {
+         WHERE TRIGGER_SCHEMA = {} ORDER BY TRIGGER_NAME",
+        quote_mysql_str(namespace)
+    );
+    if let Ok(rows) = pool.fetch_all(trig_sql.as_str()).await {
         for r in rows {
             out.push(DbRoutineItem {
                 name: mysql_str(&r, 0),
@@ -865,8 +856,8 @@ pub async fn mysql_exec_on_conn(
         || upper.starts_with("WITH ");
 
     if returns_rows {
-        let rows = sqlx::query(query)
-            .fetch_all(&mut **conn)
+        let rows = (&mut **conn)
+            .fetch_all(query)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         let columns: Vec<String> = rows
@@ -953,8 +944,8 @@ pub async fn pg_exec_on_conn(
         || upper.contains("RETURNING");
 
     if returns_rows {
-        let rows = sqlx::query(query)
-            .fetch_all(&mut **conn)
+        let rows = (&mut **conn)
+            .fetch_all(query)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         let columns: Vec<String> = rows
@@ -1519,9 +1510,17 @@ pub async fn mysql_search_database(
         );
         let where_clause = search_cols.join(" OR ");
         let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
-        let matched_rows: u64 = match sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool).await
-        {
-            Ok(n) if n > 0 => n as u64,
+        let matched_rows: u64 = match pool.fetch_one(count_sql.as_str()).await {
+            Ok(row) => {
+                let n = row
+                    .try_get::<i64, _>(0)
+                    .ok()
+                    .map(|v| v.max(0) as u64)
+                    .or_else(|| row.try_get::<u64, _>(0).ok())
+                    .or_else(|| mysql_str(&row, 0).parse::<u64>().ok())
+                    .unwrap_or(0);
+                if n > 0 { n } else { continue }
+            }
             _ => continue,
         };
         let sample_sql = format!(

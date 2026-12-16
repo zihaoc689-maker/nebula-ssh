@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "nebula-ssh"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",

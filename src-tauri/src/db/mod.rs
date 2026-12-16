@@ -665,12 +665,17 @@ impl DbManager {
                 let sql = format!("SELECT * FROM {}{}{} LIMIT {} OFFSET {}", tbl, where_sql, ord_sql, lim, offset);
                 let mut res = mysql_execute_query(pool, Some(namespace), &sql).await?;
                 let count_sql = format!("SELECT COUNT(*) FROM {}{}", tbl, where_sql);
-                if let Ok(row) = sqlx::query(&count_sql).fetch_one(pool).await {
+                if let Ok(row) = pool.fetch_one(count_sql.as_str()).await {
                     res.total_rows = row
                         .try_get::<i64, _>(0)
                         .ok()
                         .map(|v| v.max(0) as u64)
-                        .or_else(|| row.try_get::<u64, _>(0).ok());
+                        .or_else(|| row.try_get::<u64, _>(0).ok())
+                        .or_else(|| {
+                            row.try_get::<String, _>(0)
+                                .ok()
+                                .and_then(|s| s.parse::<u64>().ok())
+                        });
                 }
                 Ok(res)
             }
