@@ -83,11 +83,18 @@ export const TopBar: React.FC = () => {
 
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const activeTab = useAppStore((s) => s.getActiveTab());
-  const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const sshRightActiveTop = useAppStore((s) => s.sshRightActiveTop);
   const sshRightActiveBottom = useAppStore((s) => s.sshRightActiveBottom);
   const dbRightActiveTop = useAppStore((s) => s.dbRightActiveTop);
   const dbRightActiveBottom = useAppStore((s) => s.dbRightActiveBottom);
+  const isCurrentRightOpen =
+    activeTab?.kind === "database"
+      ? dbRightActiveTop !== null || dbRightActiveBottom !== null
+      : sshRightActiveTop !== null || sshRightActiveBottom !== null;
+  const isHistoryOpen =
+    activeTab?.kind === "database"
+      ? dbRightActiveTop === "dbHistory" || dbRightActiveBottom === "dbHistory"
+      : sshRightActiveTop === "history" || sshRightActiveBottom === "history";
   const settings = useAppStore((s) => s.settings);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setRightPanel = useAppStore((s) => s.setRightPanel);
@@ -590,135 +597,139 @@ export const TopBar: React.FC = () => {
         </form>
       </div>
 
-      {/* Right: Grouped Tool Controls + Custom Integrated Window Controls */}
+      {/* Right: Cleanly Grouped Toolbar + Right Panel Toggle + Integrated Window Controls */}
       <div className="flex h-full shrink-0 items-center">
-        <div className="flex items-center gap-0.5 rounded-md border border-border/80 bg-app/70 p-0.5">
-          <button
-            type="button"
-            title={t("topbar.splitVertical")}
-            onClick={() => void splitActiveTab("vertical")}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
-          >
-            <Columns2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title={t("topbar.splitHorizontal")}
-            onClick={() => void splitActiveTab("horizontal")}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
-          >
-            <Rows2 className="h-3.5 w-3.5" />
-          </button>
-          <div className="mx-0.5 h-3.5 w-px bg-border" />
-          <button
-            type="button"
-            title={activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
-            onClick={() => {
-              if (activeTab?.kind === "database") {
-                toggleRightRailItem("db", "dbHistory");
-              } else {
-                toggleRightRailItem("ssh", "history");
-              }
-            }}
-            className={`inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs ${
-              activeTab?.kind === "database"
-                ? dbRightActiveTop === "dbHistory" || dbRightActiveBottom === "dbHistory"
-                  ? "bg-hover text-accent"
-                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
-                : sshRightActiveTop === "history" || sshRightActiveBottom === "history"
-                  ? "bg-hover text-accent"
-                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
-            }`}
-          >
-            <History className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">
-              {activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
-            </span>
-          </button>
-          <button
-            type="button"
-            title={t("batch.title")}
-            onClick={() => setBatchExecModalOpen(true)}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-accent"
-          >
-            <Terminal className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            title={t("keys.title")}
-            onClick={() => setKeyManagerModalOpen(true)}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-accent"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-          </button>
-          {appLockHasPassword && (
+        <div className="flex items-center gap-1.5">
+          {/* Group 1: Split Layout */}
+          <div className="flex items-center gap-0.5 rounded-md border border-border/75 bg-app/70 p-0.5">
             <button
               type="button"
-              title={t("lock.lockNowTip")}
-              onClick={() => setAppLocked(true)}
-              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-warning"
+              title={t("topbar.splitVertical")}
+              onClick={() => void splitActiveTab("vertical")}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-text-primary"
             >
-              <Lock className="h-3.5 w-3.5" />
+              <Columns2 className="h-3.5 w-3.5" />
             </button>
-          )}
-          <button
-            type="button"
-            title={t("topbar.commandPaletteTip")}
-            onClick={() => setCommandPaletteOpen(true)}
-            className="inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-xs text-text-secondary hover:bg-hover hover:text-text-primary"
-          >
-            <Command className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">{t("topbar.commandPalette")}</span>
-          </button>
-          <button
-            type="button"
-            title={
-              updateInfo?.hasUpdate
-                ? t("topbar.updateAvailableTip", { version: updateInfo.latestVersion })
-                : t("topbar.checkUpdate")
-            }
-            onClick={() => setUpdateModalOpen(true)}
-            className={`relative flex h-6 w-6 items-center justify-center rounded-sm ${
-              updateInfo?.hasUpdate
-                ? "text-accent hover:bg-hover"
-                : "text-text-secondary hover:bg-hover hover:text-text-primary"
-            }`}
-          >
-            <ArrowUpCircle className="h-3.5 w-3.5" />
-            {updateInfo?.hasUpdate && (
-              <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-accent ring-1 ring-app" />
+            <button
+              type="button"
+              title={t("topbar.splitHorizontal")}
+              onClick={() => void splitActiveTab("horizontal")}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-text-primary"
+            >
+              <Rows2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {/* Group 2: Workspace Tools */}
+          <div className="flex items-center gap-0.5 rounded-md border border-border/75 bg-app/70 p-0.5">
+            <button
+              type="button"
+              title={t("topbar.commandPaletteTip")}
+              onClick={() => setCommandPaletteOpen(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-accent"
+            >
+              <Command className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={activeTab?.kind === "database" ? t("right.dbHistory") : t("right.history")}
+              onClick={() => {
+                if (activeTab?.kind === "database") {
+                  toggleRightRailItem("db", "dbHistory");
+                } else {
+                  toggleRightRailItem("ssh", "history");
+                }
+              }}
+              className={`flex h-6 w-6 items-center justify-center rounded-sm transition-colors ${
+                isHistoryOpen
+                  ? "bg-hover text-accent"
+                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={t("batch.title")}
+              onClick={() => setBatchExecModalOpen(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-accent"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={t("keys.title")}
+              onClick={() => setKeyManagerModalOpen(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-accent"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+            </button>
+            {appLockHasPassword && (
+              <button
+                type="button"
+                title={t("lock.lockNowTip")}
+                onClick={() => setAppLocked(true)}
+                className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-warning"
+              >
+                <Lock className="h-3.5 w-3.5" />
+              </button>
             )}
-          </button>
-          <button
-            type="button"
-            title={`${t("topbar.toggleTheme")} (${
-              getUiTheme(getCounterpartThemeId(settings.theme)).name
-            })`}
-            onClick={() => void toggleThemeMode()}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
-          >
-            {isLightUiTheme(settings.theme) ? (
-              <Moon className="h-3.5 w-3.5" />
-            ) : (
-              <Sun className="h-3.5 w-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            title={t("topbar.settings")}
-            onClick={() => setSettingsModalOpen(true)}
-            className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary hover:bg-hover hover:text-text-primary"
-          >
-            <Settings className="h-3.5 w-3.5" />
-          </button>
+          </div>
+
+          {/* Group 3: App Preferences */}
+          <div className="flex items-center gap-0.5 rounded-md border border-border/75 bg-app/70 p-0.5">
+            <button
+              type="button"
+              title={
+                updateInfo?.hasUpdate
+                  ? t("topbar.updateAvailableTip", { version: updateInfo.latestVersion })
+                  : t("topbar.checkUpdate")
+              }
+              onClick={() => setUpdateModalOpen(true)}
+              className={`relative flex h-6 w-6 items-center justify-center rounded-sm transition-colors ${
+                updateInfo?.hasUpdate
+                  ? "text-accent hover:bg-hover"
+                  : "text-text-secondary hover:bg-hover hover:text-text-primary"
+              }`}
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              {updateInfo?.hasUpdate && (
+                <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-accent ring-1 ring-app" />
+              )}
+            </button>
+            <button
+              type="button"
+              title={`${t("topbar.toggleTheme")} (${
+                getUiTheme(getCounterpartThemeId(settings.theme)).name
+              })`}
+              onClick={() => void toggleThemeMode()}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-text-primary"
+            >
+              {isLightUiTheme(settings.theme) ? (
+                <Moon className="h-3.5 w-3.5" />
+              ) : (
+                <Sun className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              title={t("topbar.settings")}
+              onClick={() => setSettingsModalOpen(true)}
+              className="flex h-6 w-6 items-center justify-center rounded-sm text-text-secondary transition-colors hover:bg-hover hover:text-text-primary"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {/* Standalone Right Panel Toggle (symmetrical with left sidebar toggle) */}
           <button
             type="button"
             title={t("topbar.toggleRightPanel")}
-            onClick={() => setRightPanel(!rightPanelOpen)}
-            className={`flex h-6 w-6 items-center justify-center rounded-sm ${
-              rightPanelOpen
-                ? "bg-hover text-accent"
-                : "text-text-secondary hover:bg-hover hover:text-text-primary"
+            onClick={() => setRightPanel(!isCurrentRightOpen)}
+            className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+              isCurrentRightOpen
+                ? "border-accent/40 bg-hover text-accent"
+                : "border-border/75 bg-app/70 text-text-secondary hover:bg-hover hover:text-text-primary"
             }`}
           >
             <PanelRight className="h-3.5 w-3.5" />

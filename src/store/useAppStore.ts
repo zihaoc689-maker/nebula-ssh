@@ -3,6 +3,8 @@ import { normalizeLanguage, setActiveLanguage, translate } from "../lib/i18n";
 import { syncAppIconToTheme } from "../lib/logoSvg";
 import { detectDangerousSshCommand } from "../lib/safety";
 import { api, isTauriRuntime } from "../lib/tauri";
+import { classifyDbTlsError } from "../lib/dbTls";
+import { resolveRightPanelRestore } from "../lib/rightPanelState";
 import { clearTerminalBuffer, getTerminalSize } from "../lib/terminalBuffer";
 import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
 import type {
@@ -19,6 +21,7 @@ import type {
   DbRightPanelId,
   DbRightPanelTab,
   DbSecretInput,
+  DbSslMode,
   DbWorkspaceContext,
   HistoryEntry,
   HostKeyPromptEvent,
@@ -176,10 +179,14 @@ interface AppStoreState {
   sshRightBottomItems: SshRightPanelId[];
   sshRightActiveTop: SshRightPanelId | null;
   sshRightActiveBottom: SshRightPanelId | null;
+  sshRightLastTop: SshRightPanelId | null;
+  sshRightLastBottom: SshRightPanelId | null;
   dbRightTopItems: DbRightPanelId[];
   dbRightBottomItems: DbRightPanelId[];
   dbRightActiveTop: DbRightPanelId | null;
   dbRightActiveBottom: DbRightPanelId | null;
+  dbRightLastTop: DbRightPanelId | null;
+  dbRightLastBottom: DbRightPanelId | null;
   bottomPanelOpen: boolean;
   bottomPanelHeight: number;
   bottomPanelTab: BottomPanelTab;
@@ -247,7 +254,10 @@ interface AppStoreState {
   reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) => Promise<void>;
   openDbInTab: (conn: DbConnection) => Promise<void>;
   openQuickDbConnect: (conn: DbConnection, password?: string) => Promise<void>;
-  reconnectDbTab: (tabId: string, opts?: { disableTls?: boolean }) => Promise<void>;
+  reconnectDbTab: (
+    tabId: string,
+    opts?: { overrideSslMode?: DbSslMode | null; persistSslMode?: boolean }
+  ) => Promise<void>;
   setSidebarMode: (mode: "ssh" | "database") => void;
   openDbModal: (conn?: DbConnection | null, defaultGroupId?: string | null) => void;
   closeDbModal: () => void;
@@ -406,6 +416,10 @@ interface RightRailLayoutPersisted {
   sshRightBottomItems: SshRightPanelId[];
   dbRightTopItems: DbRightPanelId[];
   dbRightBottomItems: DbRightPanelId[];
+  sshRightLastTop?: SshRightPanelId | null;
+  sshRightLastBottom?: SshRightPanelId | null;
+  dbRightLastTop?: DbRightPanelId | null;
+  dbRightLastBottom?: DbRightPanelId | null;
 }
 
 function normalizeRailZones<T extends string>(
@@ -467,11 +481,23 @@ function loadRightRailLayout(): RightRailLayoutPersisted {
         defaultDbTop,
         defaultDbBottom
       );
+      const validSsh = (v: unknown): SshRightPanelId | null =>
+        typeof v === "string" && ALL_SSH_RIGHT_IDS.includes(v as SshRightPanelId)
+          ? (v as SshRightPanelId)
+          : null;
+      const validDb = (v: unknown): DbRightPanelId | null =>
+        typeof v === "string" && ALL_DB_RIGHT_IDS.includes(v as DbRightPanelId)
+          ? (v as DbRightPanelId)
+          : null;
       return {
         sshRightTopItems: ssh.top,
         sshRightBottomItems: ssh.bottom,
         dbRightTopItems: db.top,
         dbRightBottomItems: db.bottom,
+        sshRightLastTop: validSsh(parsed.sshRightLastTop),
+        sshRightLastBottom: validSsh(parsed.sshRightLastBottom),
+        dbRightLastTop: validDb(parsed.dbRightLastTop),
+        dbRightLastBottom: validDb(parsed.dbRightLastBottom),
       };
     }
   } catch {
@@ -482,6 +508,10 @@ function loadRightRailLayout(): RightRailLayoutPersisted {
     sshRightBottomItems: defaultSshBottom,
     dbRightTopItems: defaultDbTop,
     dbRightBottomItems: defaultDbBottom,
+    sshRightLastTop: null,
+    sshRightLastBottom: null,
+    dbRightLastTop: null,
+    dbRightLastBottom: null,
   };
 }
 
@@ -556,8 +586,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   ...loadRightRailLayout(),
   sshRightActiveTop: null,
   sshRightActiveBottom: null,
+  sshRightLastTop: loadRightRailLayout().sshRightLastTop ?? null,
+  sshRightLastBottom: loadRightRailLayout().sshRightLastBottom ?? null,
   dbRightActiveTop: null,
   dbRightActiveBottom: null,
+  dbRightLastTop: loadRightRailLayout().dbRightLastTop ?? null,
+  dbRightLastBottom: loadRightRailLayout().dbRightLastBottom ?? null,
   bottomPanelOpen: false,
   bottomPanelHeight: 220,
   bottomPanelTab: "broadcast",
@@ -884,18 +918,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   state: "connected",
                   serverVersion: res.serverVersion ?? null,
                   namespaces: res.namespaces,
+                  tlsInfo: res.tlsInfo ?? null,
+                  tlsErrorKind: null,
                   errorMessage: null,
                 },
               }
             : t
         ),
       }));
+      if (res.tlsInfo?.state === "downgraded_plaintext") {
+        get().pushToast("warning", translate("db.tlsDowngradedToast"));
+      }
     } catch (err) {
       const msg = String(err);
+      const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId && t.dbTab
-            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "error",
+                  tlsInfo: null,
+                  tlsErrorKind,
+                  errorMessage: msg,
+                },
+              }
             : t
         ),
       }));
@@ -953,18 +1002,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   state: "connected",
                   serverVersion: res.serverVersion ?? null,
                   namespaces: res.namespaces,
+                  tlsInfo: res.tlsInfo ?? null,
+                  tlsErrorKind: null,
                   errorMessage: null,
                 },
               }
             : t
         ),
       }));
+      if (res.tlsInfo?.state === "downgraded_plaintext") {
+        get().pushToast("warning", translate("db.tlsDowngradedToast"));
+      }
     } catch (err) {
       const msg = String(err);
+      const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId && t.dbTab
-            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "error",
+                  tlsInfo: null,
+                  tlsErrorKind,
+                  errorMessage: msg,
+                },
+              }
             : t
         ),
       }));
@@ -979,33 +1043,50 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({
       tabs: s.tabs.map((t) =>
         t.id === tabId && t.dbTab
-          ? { ...t, dbTab: { ...t.dbTab, state: "connecting", errorMessage: null } }
+          ? {
+              ...t,
+              dbTab: {
+                ...t.dbTab,
+                state: "connecting",
+                tlsInfo: null,
+                tlsErrorKind: null,
+                errorMessage: null,
+              },
+            }
           : t
       ),
     }));
     await api.disconnectDb(runtimeId).catch(() => {});
     try {
       const quickCfg = quickDbConfigs.get(runtimeId);
-      if (opts?.disableTls) {
+      const overrideMode = opts?.overrideSslMode ?? null;
+      const persistMode = Boolean(opts?.persistSslMode && overrideMode);
+
+      if (persistMode && overrideMode) {
+        const nextUseTls = overrideMode !== "disabled";
         if (quickCfg) {
-          quickCfg.conn = { ...quickCfg.conn, useTls: false, sslMode: "disabled" };
+          quickCfg.conn = { ...quickCfg.conn, useTls: nextUseTls, sslMode: overrideMode };
         } else {
           const saved = get().dbConnections.find((c) => c.id === dbId);
           if (saved) {
             await get().saveDbConnection(
-              { ...saved, useTls: false, sslMode: "disabled" },
+              { ...saved, useTls: nextUseTls, sslMode: overrideMode },
               { clearPassword: false }
             );
           }
         }
       }
+
+      // If not persisting, pass sslModeOverride transiently so saved config is never mutated
+      const transientOverride = persistMode ? null : overrideMode;
       const res = quickCfg
         ? await api.quickConnectDb(
             runtimeId,
             quickCfg.conn,
-            quickCfg.password ? { password: quickCfg.password, clearPassword: false } : null
+            quickCfg.password ? { password: quickCfg.password, clearPassword: false } : null,
+            transientOverride
           )
-        : await api.connectDb(runtimeId, dbId);
+        : await api.connectDb(runtimeId, dbId, transientOverride);
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId && t.dbTab
@@ -1016,18 +1097,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   state: "connected",
                   serverVersion: res.serverVersion ?? null,
                   namespaces: res.namespaces,
+                  tlsInfo: res.tlsInfo ?? null,
+                  tlsErrorKind: null,
                   errorMessage: null,
                 },
               }
             : t
         ),
       }));
+      if (res.tlsInfo?.state === "temporary_override") {
+        get().pushToast("warning", translate("db.tlsTempOverrideToast"));
+      } else if (res.tlsInfo?.state === "downgraded_plaintext") {
+        get().pushToast("warning", translate("db.tlsDowngradedToast"));
+      }
     } catch (err) {
       const msg = String(err);
+      const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
           t.id === tabId && t.dbTab
-            ? { ...t, dbTab: { ...t.dbTab, state: "error", errorMessage: msg } }
+            ? {
+                ...t,
+                dbTab: {
+                  ...t.dbTab,
+                  state: "error",
+                  tlsInfo: null,
+                  tlsErrorKind,
+                  errorMessage: msg,
+                },
+              }
             : t
         ),
       }));
@@ -1206,27 +1304,76 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => {
       if (!open) {
         if (!tab) {
+          const hasAny = s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null;
+          const nextLastTop = hasAny ? s.dbRightActiveTop : s.dbRightLastTop;
+          const nextLastBottom = hasAny ? s.dbRightActiveBottom : s.dbRightLastBottom;
+          saveRightRailLayout({
+            sshRightTopItems: s.sshRightTopItems,
+            sshRightBottomItems: s.sshRightBottomItems,
+            dbRightTopItems: s.dbRightTopItems,
+            dbRightBottomItems: s.dbRightBottomItems,
+            sshRightLastTop: s.sshRightLastTop,
+            sshRightLastBottom: s.sshRightLastBottom,
+            dbRightLastTop: nextLastTop,
+            dbRightLastBottom: nextLastBottom,
+          });
           return {
             dbRightActiveTop: null,
             dbRightActiveBottom: null,
+            dbRightLastTop: nextLastTop,
+            dbRightLastBottom: nextLastBottom,
             rightPanelOpen: false,
           };
         }
         const nextTop = s.dbRightActiveTop === tab ? null : s.dbRightActiveTop;
         const nextBottom = s.dbRightActiveBottom === tab ? null : s.dbRightActiveBottom;
+        const closingLast =
+          nextTop === null &&
+          nextBottom === null &&
+          (s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null);
+        const nextLastTop = closingLast ? s.dbRightActiveTop : s.dbRightLastTop;
+        const nextLastBottom = closingLast ? s.dbRightActiveBottom : s.dbRightLastBottom;
+        if (closingLast) {
+          saveRightRailLayout({
+            sshRightTopItems: s.sshRightTopItems,
+            sshRightBottomItems: s.sshRightBottomItems,
+            dbRightTopItems: s.dbRightTopItems,
+            dbRightBottomItems: s.dbRightBottomItems,
+            sshRightLastTop: s.sshRightLastTop,
+            sshRightLastBottom: s.sshRightLastBottom,
+            dbRightLastTop: nextLastTop,
+            dbRightLastBottom: nextLastBottom,
+          });
+        }
         return {
           dbRightActiveTop: nextTop,
           dbRightActiveBottom: nextBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
           rightPanelOpen: nextTop !== null || nextBottom !== null,
         };
       }
-      const target = tab ?? s.dbRightPanelTab;
-      const inBottom = s.dbRightBottomItems.includes(target);
+      if (!tab) {
+        const restored = resolveRightPanelRestore({
+          topItems: s.dbRightTopItems,
+          bottomItems: s.dbRightBottomItems,
+          lastTop: s.dbRightActiveTop ?? s.dbRightLastTop,
+          lastBottom: s.dbRightActiveBottom ?? s.dbRightLastBottom,
+          defaultFallback: "dbSchema",
+        });
+        return {
+          rightPanelOpen: true,
+          dbRightPanelTab: restored.activeTop ?? restored.activeBottom ?? s.dbRightPanelTab,
+          dbRightActiveTop: restored.activeTop,
+          dbRightActiveBottom: restored.activeBottom,
+        };
+      }
+      const inBottom = s.dbRightBottomItems.includes(tab);
       return {
         rightPanelOpen: true,
-        dbRightPanelTab: target,
-        dbRightActiveTop: inBottom ? s.dbRightActiveTop : target,
-        dbRightActiveBottom: inBottom ? target : s.dbRightActiveBottom,
+        dbRightPanelTab: tab,
+        dbRightActiveTop: inBottom ? s.dbRightActiveTop : tab,
+        dbRightActiveBottom: inBottom ? tab : s.dbRightActiveBottom,
       };
     }),
 
@@ -2283,52 +2430,114 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => {
       const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
       const isDb = activeTab?.kind === "database";
+      const persistLast = (patch: {
+        sshRightLastTop?: SshRightPanelId | null;
+        sshRightLastBottom?: SshRightPanelId | null;
+        dbRightLastTop?: DbRightPanelId | null;
+        dbRightLastBottom?: DbRightPanelId | null;
+      }) => {
+        saveRightRailLayout({
+          sshRightTopItems: s.sshRightTopItems,
+          sshRightBottomItems: s.sshRightBottomItems,
+          dbRightTopItems: s.dbRightTopItems,
+          dbRightBottomItems: s.dbRightBottomItems,
+          sshRightLastTop: patch.sshRightLastTop !== undefined ? patch.sshRightLastTop : s.sshRightLastTop,
+          sshRightLastBottom:
+            patch.sshRightLastBottom !== undefined ? patch.sshRightLastBottom : s.sshRightLastBottom,
+          dbRightLastTop: patch.dbRightLastTop !== undefined ? patch.dbRightLastTop : s.dbRightLastTop,
+          dbRightLastBottom:
+            patch.dbRightLastBottom !== undefined ? patch.dbRightLastBottom : s.dbRightLastBottom,
+        });
+      };
+
       if (!open) {
         if (!tab) {
-          return isDb
-            ? {
-                rightPanelOpen: false,
-                dbRightActiveTop: null,
-                dbRightActiveBottom: null,
-              }
-            : {
-                rightPanelOpen: false,
-                rightBottomOpen: false,
-                sshRightActiveTop: null,
-                sshRightActiveBottom: null,
-              };
+          if (isDb) {
+            const hasAny = s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null;
+            const nextLastTop = hasAny ? s.dbRightActiveTop : s.dbRightLastTop;
+            const nextLastBottom = hasAny ? s.dbRightActiveBottom : s.dbRightLastBottom;
+            if (hasAny) {
+              persistLast({ dbRightLastTop: nextLastTop, dbRightLastBottom: nextLastBottom });
+            }
+            return {
+              rightPanelOpen: false,
+              dbRightActiveTop: null,
+              dbRightActiveBottom: null,
+              dbRightLastTop: nextLastTop,
+              dbRightLastBottom: nextLastBottom,
+            };
+          }
+          const hasAny = s.sshRightActiveTop !== null || s.sshRightActiveBottom !== null;
+          const nextLastTop = hasAny ? s.sshRightActiveTop : s.sshRightLastTop;
+          const nextLastBottom = hasAny ? s.sshRightActiveBottom : s.sshRightLastBottom;
+          if (hasAny) {
+            persistLast({ sshRightLastTop: nextLastTop, sshRightLastBottom: nextLastBottom });
+          }
+          return {
+            rightPanelOpen: false,
+            rightBottomOpen: false,
+            sshRightActiveTop: null,
+            sshRightActiveBottom: null,
+            sshRightLastTop: nextLastTop,
+            sshRightLastBottom: nextLastBottom,
+          };
         }
         const nextTop = s.sshRightActiveTop === tab ? null : s.sshRightActiveTop;
         const nextBottom = s.sshRightActiveBottom === tab ? null : s.sshRightActiveBottom;
+        const closingLast =
+          nextTop === null &&
+          nextBottom === null &&
+          (s.sshRightActiveTop !== null || s.sshRightActiveBottom !== null);
+        const nextLastTop = closingLast ? s.sshRightActiveTop : s.sshRightLastTop;
+        const nextLastBottom = closingLast ? s.sshRightActiveBottom : s.sshRightLastBottom;
+        if (closingLast) {
+          persistLast({ sshRightLastTop: nextLastTop, sshRightLastBottom: nextLastBottom });
+        }
         return {
           sshRightActiveTop: nextTop,
           sshRightActiveBottom: nextBottom,
+          sshRightLastTop: nextLastTop,
+          sshRightLastBottom: nextLastBottom,
           rightBottomOpen: nextBottom !== null,
           rightPanelOpen: nextTop !== null || nextBottom !== null,
         };
       }
       if (!tab) {
         if (isDb) {
-          const fallback = s.dbRightTopItems[0] ?? s.dbRightBottomItems[0] ?? "dbSchema";
-          const inBottom = s.dbRightBottomItems.includes(fallback);
+          const hasCurrentlyOpen = s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null;
+          const restored = hasCurrentlyOpen
+            ? { activeTop: s.dbRightActiveTop, activeBottom: s.dbRightActiveBottom }
+            : resolveRightPanelRestore({
+                topItems: s.dbRightTopItems,
+                bottomItems: s.dbRightBottomItems,
+                lastTop: s.dbRightLastTop,
+                lastBottom: s.dbRightLastBottom,
+                defaultFallback: "dbSchema",
+              });
           return {
             rightPanelOpen: true,
-            dbRightPanelTab: fallback,
-            dbRightActiveTop: s.dbRightActiveTop ?? (!inBottom ? fallback : null),
-            dbRightActiveBottom: s.dbRightActiveBottom ?? (inBottom ? fallback : null),
+            dbRightPanelTab: restored.activeTop ?? restored.activeBottom ?? s.dbRightPanelTab,
+            dbRightActiveTop: restored.activeTop,
+            dbRightActiveBottom: restored.activeBottom,
           };
         }
-        const fallback = s.sshRightTopItems[0] ?? s.sshRightBottomItems[0] ?? "sftp";
-        const inBottom = s.sshRightBottomItems.includes(fallback);
-        const nextTop = s.sshRightActiveTop ?? (!inBottom ? fallback : null);
-        const nextBottom = s.sshRightActiveBottom ?? (inBottom ? fallback : null);
+        const hasCurrentlyOpen = s.sshRightActiveTop !== null || s.sshRightActiveBottom !== null;
+        const restored = hasCurrentlyOpen
+          ? { activeTop: s.sshRightActiveTop, activeBottom: s.sshRightActiveBottom }
+          : resolveRightPanelRestore({
+              topItems: s.sshRightTopItems,
+              bottomItems: s.sshRightBottomItems,
+              lastTop: s.sshRightLastTop,
+              lastBottom: s.sshRightLastBottom,
+              defaultFallback: "sftp",
+            });
         return {
           rightPanelOpen: true,
-          rightPanelTab: nextTop ?? s.rightPanelTab,
-          rightBottomOpen: nextBottom !== null,
-          rightBottomTab: nextBottom ?? s.rightBottomTab,
-          sshRightActiveTop: nextTop,
-          sshRightActiveBottom: nextBottom,
+          rightPanelTab: restored.activeTop ?? s.rightPanelTab,
+          rightBottomOpen: restored.activeBottom !== null,
+          rightBottomTab: restored.activeBottom ?? s.rightBottomTab,
+          sshRightActiveTop: restored.activeTop,
+          sshRightActiveBottom: restored.activeBottom,
         };
       }
       const inBottom = s.sshRightBottomItems.includes(tab);
@@ -2380,37 +2589,94 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (mode === "db") {
         const dbId = id as DbRightPanelId;
         const inBottom = s.dbRightBottomItems.includes(dbId);
-        if (inBottom) {
-          const nextBottom = s.dbRightActiveBottom === dbId ? null : dbId;
-          return {
-            dbRightActiveBottom: nextBottom,
-            dbRightPanelTab: nextBottom ?? s.dbRightActiveTop ?? s.dbRightPanelTab,
-            rightPanelOpen: s.dbRightActiveTop !== null || nextBottom !== null,
-          };
-        }
-        const nextTop = s.dbRightActiveTop === dbId ? null : dbId;
+        const nextTop = inBottom
+          ? s.dbRightActiveTop
+          : s.dbRightActiveTop === dbId
+            ? null
+            : dbId;
+        const nextBottom = inBottom
+          ? s.dbRightActiveBottom === dbId
+            ? null
+            : dbId
+          : s.dbRightActiveBottom;
+        const closingAll =
+          nextTop === null &&
+          nextBottom === null &&
+          (s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null);
+        const nextLastTop = closingAll
+          ? s.dbRightActiveTop
+          : nextTop !== null || nextBottom !== null
+            ? nextTop
+            : s.dbRightLastTop;
+        const nextLastBottom = closingAll
+          ? s.dbRightActiveBottom
+          : nextTop !== null || nextBottom !== null
+            ? nextBottom
+            : s.dbRightLastBottom;
+        saveRightRailLayout({
+          sshRightTopItems: s.sshRightTopItems,
+          sshRightBottomItems: s.sshRightBottomItems,
+          dbRightTopItems: s.dbRightTopItems,
+          dbRightBottomItems: s.dbRightBottomItems,
+          sshRightLastTop: s.sshRightLastTop,
+          sshRightLastBottom: s.sshRightLastBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
+        });
         return {
           dbRightActiveTop: nextTop,
-          dbRightPanelTab: nextTop ?? s.dbRightActiveBottom ?? s.dbRightPanelTab,
-          rightPanelOpen: nextTop !== null || s.dbRightActiveBottom !== null,
+          dbRightActiveBottom: nextBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
+          dbRightPanelTab: nextTop ?? nextBottom ?? s.dbRightPanelTab,
+          rightPanelOpen: nextTop !== null || nextBottom !== null,
         };
       }
       const sshId = id as SshRightPanelId;
       const inBottom = s.sshRightBottomItems.includes(sshId);
-      if (inBottom) {
-        const nextBottom = s.sshRightActiveBottom === sshId ? null : sshId;
-        return {
-          sshRightActiveBottom: nextBottom,
-          rightBottomOpen: nextBottom !== null,
-          rightBottomTab: nextBottom ?? s.rightBottomTab,
-          rightPanelOpen: s.sshRightActiveTop !== null || nextBottom !== null,
-        };
-      }
-      const nextTop = s.sshRightActiveTop === sshId ? null : sshId;
+      const nextTop = inBottom
+        ? s.sshRightActiveTop
+        : s.sshRightActiveTop === sshId
+          ? null
+          : sshId;
+      const nextBottom = inBottom
+        ? s.sshRightActiveBottom === sshId
+          ? null
+          : sshId
+        : s.sshRightActiveBottom;
+      const closingAll =
+        nextTop === null &&
+        nextBottom === null &&
+        (s.sshRightActiveTop !== null || s.sshRightActiveBottom !== null);
+      const nextLastTop = closingAll
+        ? s.sshRightActiveTop
+        : nextTop !== null || nextBottom !== null
+          ? nextTop
+          : s.sshRightLastTop;
+      const nextLastBottom = closingAll
+        ? s.sshRightActiveBottom
+        : nextTop !== null || nextBottom !== null
+          ? nextBottom
+          : s.sshRightLastBottom;
+      saveRightRailLayout({
+        sshRightTopItems: s.sshRightTopItems,
+        sshRightBottomItems: s.sshRightBottomItems,
+        dbRightTopItems: s.dbRightTopItems,
+        dbRightBottomItems: s.dbRightBottomItems,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
+        dbRightLastTop: s.dbRightLastTop,
+        dbRightLastBottom: s.dbRightLastBottom,
+      });
       return {
         sshRightActiveTop: nextTop,
+        sshRightActiveBottom: nextBottom,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
         rightPanelTab: nextTop ?? s.rightPanelTab,
-        rightPanelOpen: nextTop !== null || s.sshRightActiveBottom !== null,
+        rightBottomOpen: nextBottom !== null,
+        rightBottomTab: nextBottom ?? s.rightBottomTab,
+        rightPanelOpen: nextTop !== null || nextBottom !== null,
       };
     }),
 
@@ -2419,17 +2685,69 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (mode === "db") {
         const nextTop = zone === "top" ? null : s.dbRightActiveTop;
         const nextBottom = zone === "bottom" ? null : s.dbRightActiveBottom;
+        const closingAll =
+          nextTop === null &&
+          nextBottom === null &&
+          (s.dbRightActiveTop !== null || s.dbRightActiveBottom !== null);
+        const nextLastTop = closingAll
+          ? s.dbRightActiveTop
+          : nextTop !== null || nextBottom !== null
+            ? nextTop
+            : s.dbRightLastTop;
+        const nextLastBottom = closingAll
+          ? s.dbRightActiveBottom
+          : nextTop !== null || nextBottom !== null
+            ? nextBottom
+            : s.dbRightLastBottom;
+        saveRightRailLayout({
+          sshRightTopItems: s.sshRightTopItems,
+          sshRightBottomItems: s.sshRightBottomItems,
+          dbRightTopItems: s.dbRightTopItems,
+          dbRightBottomItems: s.dbRightBottomItems,
+          sshRightLastTop: s.sshRightLastTop,
+          sshRightLastBottom: s.sshRightLastBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
+        });
         return {
           dbRightActiveTop: nextTop,
           dbRightActiveBottom: nextBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
           rightPanelOpen: nextTop !== null || nextBottom !== null,
         };
       }
       const nextTop = zone === "top" ? null : s.sshRightActiveTop;
       const nextBottom = zone === "bottom" ? null : s.sshRightActiveBottom;
+      const closingAll =
+        nextTop === null &&
+        nextBottom === null &&
+        (s.sshRightActiveTop !== null || s.sshRightActiveBottom !== null);
+      const nextLastTop = closingAll
+        ? s.sshRightActiveTop
+        : nextTop !== null || nextBottom !== null
+          ? nextTop
+          : s.sshRightLastTop;
+      const nextLastBottom = closingAll
+        ? s.sshRightActiveBottom
+        : nextTop !== null || nextBottom !== null
+          ? nextBottom
+          : s.sshRightLastBottom;
+      saveRightRailLayout({
+        sshRightTopItems: s.sshRightTopItems,
+        sshRightBottomItems: s.sshRightBottomItems,
+        dbRightTopItems: s.dbRightTopItems,
+        dbRightBottomItems: s.dbRightBottomItems,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
+        dbRightLastTop: s.dbRightLastTop,
+        dbRightLastBottom: s.dbRightLastBottom,
+      });
       return {
         sshRightActiveTop: nextTop,
         sshRightActiveBottom: nextBottom,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
         rightBottomOpen: nextBottom !== null,
         rightPanelOpen: nextTop !== null || nextBottom !== null,
       };
@@ -2455,17 +2773,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           activeBottom = null;
           activeTop = dbId;
         }
+        const nextLastTop = activeTop !== null || activeBottom !== null ? activeTop : s.dbRightLastTop;
+        const nextLastBottom =
+          activeTop !== null || activeBottom !== null ? activeBottom : s.dbRightLastBottom;
         saveRightRailLayout({
           sshRightTopItems: s.sshRightTopItems,
           sshRightBottomItems: s.sshRightBottomItems,
           dbRightTopItems: nextTop,
           dbRightBottomItems: nextBottom,
+          sshRightLastTop: s.sshRightLastTop,
+          sshRightLastBottom: s.sshRightLastBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
         });
         return {
           dbRightTopItems: nextTop,
           dbRightBottomItems: nextBottom,
           dbRightActiveTop: activeTop,
           dbRightActiveBottom: activeBottom,
+          dbRightLastTop: nextLastTop,
+          dbRightLastBottom: nextLastBottom,
           rightPanelOpen: activeTop !== null || activeBottom !== null,
         };
       }
@@ -2487,17 +2814,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         activeBottom = null;
         activeTop = sshId;
       }
+      const nextLastTop = activeTop !== null || activeBottom !== null ? activeTop : s.sshRightLastTop;
+      const nextLastBottom =
+        activeTop !== null || activeBottom !== null ? activeBottom : s.sshRightLastBottom;
       saveRightRailLayout({
         sshRightTopItems: nextTop,
         sshRightBottomItems: nextBottom,
         dbRightTopItems: s.dbRightTopItems,
         dbRightBottomItems: s.dbRightBottomItems,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
+        dbRightLastTop: s.dbRightLastTop,
+        dbRightLastBottom: s.dbRightLastBottom,
       });
       return {
         sshRightTopItems: nextTop,
         sshRightBottomItems: nextBottom,
         sshRightActiveTop: activeTop,
         sshRightActiveBottom: activeBottom,
+        sshRightLastTop: nextLastTop,
+        sshRightLastBottom: nextLastBottom,
         rightPanelTab: activeTop ?? s.rightPanelTab,
         rightBottomTab: activeBottom ?? s.rightBottomTab,
         rightBottomOpen: activeBottom !== null,

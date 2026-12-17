@@ -6,6 +6,9 @@ import {
   Link,
   Loader2,
   PlugZap,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
   X,
   XCircle,
 } from "lucide-react";
@@ -14,7 +17,14 @@ import { DB_ENGINES, getDbEngineMeta, parseDbConnectionUri } from "../../lib/dbE
 import { ENV_OPTIONS } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
-import type { DbConnection, DbEngine, DbSecretInput, DbSslMode, EnvTag } from "../../types";
+import type {
+  DbConnection,
+  DbEngine,
+  DbSecretInput,
+  DbSslMode,
+  DbTlsInfo,
+  EnvTag,
+} from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 export const DatabaseModal: React.FC = () => {
@@ -92,7 +102,11 @@ const DatabaseModalInner: React.FC<{
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    tlsInfo?: DbTlsInfo | null;
+  } | null>(null);
 
   const handleEngineSwitch = (next: DbEngine) => {
     const prevMeta = getDbEngineMeta(engine);
@@ -189,7 +203,7 @@ const DatabaseModalInner: React.FC<{
     try {
       const { conn, secrets } = buildPayload();
       const res = await api.testDbConnection(conn, secrets);
-      setTestResult({ ok: res.ok, message: res.message });
+      setTestResult({ ok: res.ok, message: res.message, tlsInfo: res.tlsInfo ?? null });
     } catch (err) {
       setTestResult({ ok: false, message: String(err) });
     } finally {
@@ -589,7 +603,7 @@ const DatabaseModalInner: React.FC<{
       {/* Test result banner */}
       {testResult && (
         <div
-          className={`flex items-center gap-2 border-t border-border px-4 py-2 text-xs ${
+          className={`flex flex-wrap items-center gap-2 border-t border-border px-4 py-2 text-xs ${
             testResult.ok ? "bg-success/10 text-success" : "bg-error/10 text-error"
           }`}
         >
@@ -599,6 +613,38 @@ const DatabaseModalInner: React.FC<{
             <XCircle className="h-3.5 w-3.5 shrink-0" />
           )}
           <span className="min-w-0 flex-1 break-all">{testResult.message}</span>
+          {testResult.ok &&
+            testResult.tlsInfo &&
+            testResult.tlsInfo.state !== "not_applicable" && (
+              <span
+                className={`inline-flex shrink-0 items-center gap-1 rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                  testResult.tlsInfo.state === "encrypted"
+                    ? "bg-success/20 text-success"
+                    : testResult.tlsInfo.state === "downgraded_plaintext"
+                      ? "bg-warning/20 text-warning"
+                      : "bg-panel text-text-muted"
+                }`}
+              >
+                {testResult.tlsInfo.state === "encrypted" ? (
+                  <ShieldCheck className="h-3 w-3" />
+                ) : testResult.tlsInfo.state === "downgraded_plaintext" ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldOff className="h-3 w-3" />
+                )}
+                <span>
+                  {testResult.tlsInfo.state === "encrypted"
+                    ? [testResult.tlsInfo.protocolVersion, testResult.tlsInfo.cipher]
+                        .filter(Boolean)
+                        .join(" · ") || t("db.tlsStatusEncrypted")
+                    : testResult.tlsInfo.state === "downgraded_plaintext"
+                      ? t("db.tlsStatusDowngraded")
+                      : testResult.tlsInfo.state === "unknown"
+                        ? t("db.tlsStatusUnknown")
+                        : t("db.tlsStatusPlaintext")}
+                </span>
+              </span>
+            )}
         </div>
       )}
 

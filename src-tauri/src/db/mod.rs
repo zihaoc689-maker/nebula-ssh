@@ -18,7 +18,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     DbColumnInfo, DbConnectResponse, DbConnection, DbEngine, DbErDiagram, DbKeyMatchPair,
     DbLocateRowResult, DbNamespace, DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit,
-    DbSecretInput, DbTableMetadata, DbTestResult, MongoIndexInfo, RedisKeyDetail,
+    DbSecretInput, DbSslMode, DbTableMetadata, DbTestResult, MongoIndexInfo, RedisKeyDetail,
 };
 use crate::ssh::manager::{ConnectionManager, SshTunnelHandle};
 use crate::storage::json_store::JsonStore;
@@ -131,10 +131,12 @@ impl DbManager {
                     latency_ms: 0,
                     server_version: None,
                     message: e.to_string(),
+                    tls_info: None,
+                    tls_error_kind: None,
                 }
             }
         };
-        let (effective, _tunnel) = match self.prepare_effective_conn(app, conn).await {
+        let (effective, tunnel) = match self.prepare_effective_conn(app, conn).await {
             Ok(pair) => pair,
             Err(e) => {
                 return DbTestResult {
@@ -142,18 +144,21 @@ impl DbManager {
                     latency_ms: 0,
                     server_version: None,
                     message: format!("SSH 隧道建立失败: {}", e),
+                    tls_info: None,
+                    tls_error_kind: None,
                 }
             }
         };
+        let via_ssh_tunnel = tunnel.is_some();
         let pw = password.as_deref();
         match effective.engine {
-            DbEngine::Mysql | DbEngine::Mariadb => test_mysql(&effective, pw).await,
-            DbEngine::Postgres => test_pg(&effective, pw).await,
+            DbEngine::Mysql | DbEngine::Mariadb => test_mysql(&effective, pw, via_ssh_tunnel).await,
+            DbEngine::Postgres => test_pg(&effective, pw, via_ssh_tunnel).await,
             DbEngine::Sqlite => test_sqlite(&effective),
-            DbEngine::Clickhouse => test_clickhouse(&effective, pw).await,
-            DbEngine::Redis => test_redis(&effective, pw).await,
-            DbEngine::Mongodb => test_mongo(&effective, pw).await,
-            DbEngine::Elasticsearch => test_es(&effective, pw).await,
+            DbEngine::Clickhouse => test_clickhouse(&effective, pw, via_ssh_tunnel).await,
+            DbEngine::Redis => test_redis(&effective, pw, via_ssh_tunnel).await,
+            DbEngine::Mongodb => test_mongo(&effective, pw, via_ssh_tunnel).await,
+            DbEngine::Elasticsearch => test_es(&effective, pw, via_ssh_tunnel).await,
         }
     }
 
@@ -162,12 +167,14 @@ impl DbManager {
         app: AppHandle,
         runtime_id: String,
         db_config_id: &str,
+        ssl_mode_override: Option<DbSslMode>,
     ) -> AppResult<DbConnectResponse> {
         let raw_conn = self
             .store
             .get_db_connection(db_config_id)?
             .ok_or_else(|| AppError::NotFound(format!("Database connection {}", db_config_id)))?;
-        self.connect_with_config(app, runtime_id, raw_conn, None).await
+        self.connect_with_config(app, runtime_id, raw_conn, None, ssl_mode_override)
+            .await
     }
 
     pub async fn connect_ephemeral(
@@ -176,9 +183,16 @@ impl DbManager {
         runtime_id: String,
         raw_conn: DbConnection,
         secrets: Option<DbSecretInput>,
+        ssl_mode_override: Option<DbSslMode>,
     ) -> AppResult<DbConnectResponse> {
-        self.connect_with_config(app, runtime_id, raw_conn, secrets.as_ref())
-            .await
+        self.connect_with_config(
+            app,
+            runtime_id,
+            raw_conn,
+            secrets.as_ref(),
+            ssl_mode_override,
+        )
+        .await
     }
 
     async fn connect_with_config(
@@ -187,23 +201,51 @@ impl DbManager {
         runtime_id: String,
         raw_conn: DbConnection,
         override_secret: Option<&DbSecretInput>,
+        ssl_mode_override: Option<DbSslMode>,
     ) -> AppResult<DbConnectResponse> {
+        let configured_mode = resolve_effective_ssl_mode(&raw_conn);
+        let effective_mode = ssl_mode_override.unwrap_or(configured_mode);
+        let temporary_override = ssl_mode_override.is_some() && effective_mode != configured_mode;
+
+        let mut transient_conn = raw_conn.clone();
+        if let Some(ov) = ssl_mode_override {
+            transient_conn.ssl_mode = Some(ov);
+            transient_conn.use_tls = ov != DbSslMode::Disabled;
+        }
+
         let password = Self::resolve_password(&raw_conn, override_secret)?;
         let pw = password.as_deref();
-        let (conn, tunnel) = self.prepare_effective_conn(app, &raw_conn).await?;
+        let (conn, tunnel) = self.prepare_effective_conn(app, &transient_conn).await?;
+        let via_ssh_tunnel = tunnel.is_some();
 
-        let (client, server_version, namespaces) = match conn.engine {
+        let (client, server_version, namespaces, tls_info) = match conn.engine {
             DbEngine::Mysql | DbEngine::Mariadb => {
                 let pool = connect_mysql_pool(&conn, pw).await?;
                 let ver = mysql_server_version(&pool).await;
                 let ns = mysql_list_namespaces(&pool).await.unwrap_or_default();
-                (ActiveDbClient::Mysql(pool), ver, ns)
+                let tls = inspect_mysql_tls(
+                    &pool,
+                    configured_mode,
+                    effective_mode,
+                    temporary_override,
+                    via_ssh_tunnel,
+                )
+                .await;
+                (ActiveDbClient::Mysql(pool), ver, ns, tls)
             }
             DbEngine::Postgres => {
                 let pool = connect_pg_pool(&conn, pw).await?;
                 let ver = pg_server_version(&pool).await;
                 let ns = pg_list_namespaces(&pool).await.unwrap_or_default();
-                (ActiveDbClient::Postgres(pool), ver, ns)
+                let tls = inspect_pg_tls(
+                    &pool,
+                    configured_mode,
+                    effective_mode,
+                    temporary_override,
+                    via_ssh_tunnel,
+                )
+                .await;
+                (ActiveDbClient::Postgres(pool), ver, ns, tls)
             }
             DbEngine::Sqlite => {
                 let c = open_sqlite_conn(&conn)?;
@@ -215,11 +257,21 @@ impl DbManager {
                     name: "main".to_string(),
                     meta: conn.file_path.clone(),
                 }];
-                (ActiveDbClient::Sqlite(Arc::new(Mutex::new(c))), ver, ns)
+                let tls = build_static_tls_info(
+                    DbSslMode::Disabled,
+                    DbSslMode::Disabled,
+                    false,
+                    false,
+                    false,
+                    true,
+                    None,
+                );
+                (ActiveDbClient::Sqlite(Arc::new(Mutex::new(c))), ver, ns, tls)
             }
             DbEngine::Clickhouse => {
                 let http = build_http_client(30)?;
                 let base_url = clickhouse_base_url(&conn);
+                let is_https = base_url.starts_with("https://");
                 let ver_res = clickhouse_execute_query(
                     &http,
                     &base_url,
@@ -260,6 +312,23 @@ impl DbManager {
                             .collect()
                     })
                     .unwrap_or_default();
+                let tls = build_static_tls_info(
+                    configured_mode,
+                    if is_https {
+                        effective_mode
+                    } else {
+                        DbSslMode::Disabled
+                    },
+                    is_https,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    false,
+                    if temporary_override {
+                        Some("One-time TLS override active (saved config unchanged)".to_string())
+                    } else {
+                        None
+                    },
+                );
                 (
                     ActiveDbClient::Clickhouse {
                         client: http,
@@ -270,6 +339,7 @@ impl DbManager {
                     },
                     ver,
                     ns,
+                    tls,
                 )
             }
             DbEngine::Redis => {
@@ -288,6 +358,23 @@ impl DbManager {
                     .map_err(|e| AppError::Db(e.to_string()))?;
                 let ver = redis_server_version(&rclient).await;
                 let ns = redis_list_namespaces(&rclient).await.unwrap_or_default();
+                let tls = build_static_tls_info(
+                    configured_mode,
+                    if conn.use_tls {
+                        effective_mode
+                    } else {
+                        DbSslMode::Disabled
+                    },
+                    conn.use_tls,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    false,
+                    if temporary_override {
+                        Some("One-time TLS override active (saved config unchanged)".to_string())
+                    } else {
+                        None
+                    },
+                );
                 (
                     ActiveDbClient::Redis {
                         client: rclient,
@@ -295,6 +382,7 @@ impl DbManager {
                     },
                     ver,
                     ns,
+                    tls,
                 )
             }
             DbEngine::Mongodb => {
@@ -313,6 +401,23 @@ impl DbManager {
                 let ns = mongo_list_namespaces(&mclient, &conn.database)
                     .await
                     .unwrap_or_default();
+                let tls = build_static_tls_info(
+                    configured_mode,
+                    if conn.use_tls {
+                        effective_mode
+                    } else {
+                        DbSslMode::Disabled
+                    },
+                    conn.use_tls,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    false,
+                    if temporary_override {
+                        Some("One-time TLS override active (saved config unchanged)".to_string())
+                    } else {
+                        None
+                    },
+                );
                 (
                     ActiveDbClient::Mongodb {
                         client: mclient,
@@ -320,11 +425,13 @@ impl DbManager {
                     },
                     ver,
                     ns,
+                    tls,
                 )
             }
             DbEngine::Elasticsearch => {
                 let http = build_http_client(30)?;
                 let base_url = es_base_url(&conn);
+                let is_https = base_url.starts_with("https://");
                 let info = es_send_request(&http, &base_url, &conn.username, pw, "GET", "/", None)
                     .await?;
                 let ver = info
@@ -343,6 +450,23 @@ impl DbManager {
                         .and_then(|c| c.as_str())
                         .map(String::from),
                 }];
+                let tls = build_static_tls_info(
+                    configured_mode,
+                    if is_https {
+                        effective_mode
+                    } else {
+                        DbSslMode::Disabled
+                    },
+                    is_https,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    false,
+                    if temporary_override {
+                        Some("One-time TLS override active (saved config unchanged)".to_string())
+                    } else {
+                        None
+                    },
+                );
                 (
                     ActiveDbClient::Elasticsearch {
                         client: http,
@@ -352,6 +476,7 @@ impl DbManager {
                     },
                     ver,
                     ns,
+                    tls,
                 )
             }
         };
@@ -372,6 +497,7 @@ impl DbManager {
             connection_id: runtime_id,
             server_version,
             namespaces,
+            tls_info,
         })
     }
 

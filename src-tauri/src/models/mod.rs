@@ -543,6 +543,46 @@ pub enum DbSslMode {
     VerifyIdentity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbTlsState {
+    Encrypted,
+    Plaintext,
+    DowngradedPlaintext,
+    TemporaryOverride,
+    NotApplicable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbTlsErrorKind {
+    ServerUnsupported,
+    CertificateInvalid,
+    HandshakeIncompatible,
+    HandshakeFailed,
+    NotTls,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbTlsInfo {
+    pub configured_mode: DbSslMode,
+    pub effective_mode: DbSslMode,
+    pub active: bool,
+    pub state: DbTlsState,
+    #[serde(default)]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub temporary_override: bool,
+    #[serde(default)]
+    pub via_ssh_tunnel: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DbConnection {
@@ -604,6 +644,10 @@ pub struct DbTestResult {
     pub latency_ms: u64,
     pub server_version: Option<String>,
     pub message: String,
+    #[serde(default)]
+    pub tls_info: Option<DbTlsInfo>,
+    #[serde(default)]
+    pub tls_error_kind: Option<DbTlsErrorKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -612,6 +656,7 @@ pub struct DbConnectResponse {
     pub connection_id: String,
     pub server_version: Option<String>,
     pub namespaces: Vec<DbNamespace>,
+    pub tls_info: DbTlsInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

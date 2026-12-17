@@ -18,12 +18,20 @@ import {
 import { useI18n } from "../../hooks/useI18n";
 import { getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
+import {
+  applyTreeDrop,
+  isGroupDescendant,
+  type TreeDragItem,
+  type TreeDropTarget,
+} from "../../lib/treeReorder";
 import { useAppStore } from "../../store/useAppStore";
 import type { Session, SessionGroup } from "../../types";
 
-interface DragPayload {
-  kind: "group" | "session";
-  id: string;
+interface ActiveDragState {
+  item: TreeDragItem;
+  label: string;
+  x: number;
+  y: number;
 }
 
 export const SessionTree: React.FC = () => {
@@ -49,9 +57,11 @@ export const SessionTree: React.FC = () => {
   const [newGroupName, setNewGroupName] = useState("");
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [renamingGroupName, setRenamingGroupName] = useState("");
-  const [dragItem, setDragItem] = useState<DragPayload | null>(null);
-  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
+  const [dropTarget, setDropTarget] = useState<TreeDropTarget | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const treeScrollRef = useRef<HTMLDivElement>(null);
+  const suppressNextClickRef = useRef(false);
 
   const filteredSessions = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -64,13 +74,120 @@ export const SessionTree: React.FC = () => {
     );
   }, [sessions, filter]);
 
-  const isDescendant = (potentialChildId: string, ancestorId: string): boolean => {
-    let curr = groups.find((g) => g.id === potentialChildId);
-    while (curr?.parentId) {
-      if (curr.parentId === ancestorId) return true;
-      curr = groups.find((g) => g.id === curr!.parentId);
-    }
-    return false;
+  const startPointerDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    item: TreeDragItem,
+    label: string
+  ) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select")) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let latestDrop: TreeDropTarget | null = null;
+
+    const resolveDropTarget = (clientX: number, clientY: number): TreeDropTarget | null => {
+      const container = treeScrollRef.current;
+      if (!container) return null;
+      const cRect = container.getBoundingClientRect();
+      if (
+        clientX < cRect.left ||
+        clientX > cRect.right ||
+        clientY < cRect.top ||
+        clientY > cRect.bottom
+      ) {
+        return null;
+      }
+
+      // Gentle auto-scroll near top/bottom edges
+      if (clientY - cRect.top < 24) {
+        container.scrollTop -= 8;
+      } else if (cRect.bottom - clientY < 24) {
+        container.scrollTop += 8;
+      }
+
+      const elements = document.elementsFromPoint(clientX, clientY);
+      const currentGroups = useAppStore.getState().groups;
+
+      for (const el of elements) {
+        if (!(el instanceof HTMLElement)) continue;
+        if (!container.contains(el)) continue;
+        const kind = el.dataset.treeDropKind;
+        const id = el.dataset.treeDropId;
+        if (!kind || !id) continue;
+
+        const rect = el.getBoundingClientRect();
+        if (kind === "item") {
+          if (item.kind === "item" && item.id === id) return null;
+          const pos = clientY < rect.top + rect.height / 2 ? "before" : "after";
+          return { kind: "item", id, position: pos };
+        }
+        if (kind === "group") {
+          if (item.kind === "group") {
+            if (item.id === id || isGroupDescendant(currentGroups, id, item.id)) {
+              return null;
+            }
+            const rel = (clientY - rect.top) / Math.max(1, rect.height);
+            const pos = rel < 0.25 ? "before" : rel > 0.75 ? "after" : "inside";
+            return { kind: "group", id, position: pos };
+          }
+          return { kind: "group", id, position: "inside" };
+        }
+      }
+
+      return { kind: "root" };
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!started) {
+        if (Math.hypot(dx, dy) < 5) return;
+        started = true;
+        suppressNextClickRef.current = true;
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+      }
+      latestDrop = resolveDropTarget(moveEvent.clientX, moveEvent.clientY);
+      setActiveDrag({ item, label, x: moveEvent.clientX, y: moveEvent.clientY });
+      setDropTarget(latestDrop);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setActiveDrag(null);
+      setDropTarget(null);
+      if (started) {
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 80);
+      }
+    };
+
+    const onUp = () => {
+      const drop = latestDrop;
+      const didStart = started;
+      cleanup();
+      if (!didStart || !drop) return;
+      const state = useAppStore.getState();
+      const result = applyTreeDrop(state.groups, state.sessions, item, drop);
+      if (result.changed) {
+        void reorderTree(result.groups, result.items);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   };
 
   const handleCreateGroup = async (parentId: string | null) => {
@@ -96,65 +213,6 @@ export const SessionTree: React.FC = () => {
       await saveGroup({ ...group, name });
     }
     setRenamingGroupId(null);
-  };
-
-  const handleDropIntoGroup = async (targetGroupId: string | null) => {
-    if (!dragItem) return;
-    setDragOverTarget(null);
-    if (dragItem.kind === "session") {
-      const nextSessions = sessions.map((s) =>
-        s.id === dragItem.id
-          ? {
-              ...s,
-              groupId: targetGroupId,
-              sortOrder: sessions.filter((x) => x.groupId === targetGroupId).length,
-            }
-          : s
-      );
-      await reorderTree(groups, nextSessions);
-    } else if (dragItem.kind === "group") {
-      if (dragItem.id === targetGroupId) return;
-      if (targetGroupId && isDescendant(targetGroupId, dragItem.id)) return;
-      const nextGroups = groups.map((g) =>
-        g.id === dragItem.id
-          ? {
-              ...g,
-              parentId: targetGroupId,
-              sortOrder: groups.filter((x) => x.parentId === targetGroupId).length,
-            }
-          : g
-      );
-      await reorderTree(nextGroups, sessions);
-    }
-    setDragItem(null);
-  };
-
-  const handleDropOnSession = async (targetSession: Session) => {
-    if (!dragItem || dragItem.kind !== "session" || dragItem.id === targetSession.id) return;
-    setDragOverTarget(null);
-    const dragged = sessions.find((s) => s.id === dragItem.id);
-    if (!dragged) return;
-
-    const siblings = sessions
-      .filter((s) => s.groupId === targetSession.groupId && s.id !== dragged.id)
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-    const targetIdx = siblings.findIndex((s) => s.id === targetSession.id);
-    siblings.splice(targetIdx < 0 ? siblings.length : targetIdx, 0, {
-      ...dragged,
-      groupId: targetSession.groupId,
-    });
-
-    const updatedOrder = new Map<string, { groupId: string | null; sortOrder: number }>();
-    siblings.forEach((s, i) =>
-      updatedOrder.set(s.id, { groupId: targetSession.groupId, sortOrder: i })
-    );
-
-    const nextSessions = sessions.map((s) => {
-      const u = updatedOrder.get(s.id);
-      return u ? { ...s, groupId: u.groupId, sortOrder: u.sortOrder } : s;
-    });
-    await reorderTree(groups, nextSessions);
-    setDragItem(null);
   };
 
   const handleExportJson = async () => {
@@ -204,33 +262,49 @@ export const SessionTree: React.FC = () => {
       .filter((s) => s.groupId === group.id)
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
-    const isOver = dragOverTarget === `group:${group.id}`;
+    const isDraggingThis = activeDrag?.item.kind === "group" && activeDrag.item.id === group.id;
+    const isDropInside =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "inside";
+    const isDropBefore =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "before";
+    const isDropAfter =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "after";
 
     return (
       <div key={group.id}>
         <div
-          draggable
-          onDragStart={() => setDragItem({ kind: "group", id: group.id })}
-          onDragEnd={() => {
-            setDragItem(null);
-            setDragOverTarget(null);
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOverTarget(`group:${group.id}`);
-          }}
-          onDragLeave={() => setDragOverTarget(null)}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            void handleDropIntoGroup(group.id);
-          }}
+          data-tree-drop-kind="group"
+          data-tree-drop-id={group.id}
+          onPointerDown={(e) => startPointerDrag(e, { kind: "group", id: group.id }, group.name)}
           style={{ paddingLeft: 8 + depth * 14 }}
-          className={`group flex h-7 cursor-pointer items-center gap-1 pr-1.5 text-xs ${
-            isOver ? "bg-accent/20 text-text-primary" : "hover:bg-hover text-text-secondary"
+          className={`group relative flex h-7 cursor-pointer select-none items-center gap-1 pr-1.5 text-xs ${
+            isDraggingThis ? "opacity-40" : ""
+          } ${
+            isDropInside
+              ? "bg-accent/20 text-text-primary ring-1 ring-inset ring-accent"
+              : "text-text-secondary hover:bg-hover"
           }`}
-          onClick={() => void toggleGroupCollapsed(group.id)}
+          onClick={() => {
+            if (suppressNextClickRef.current) return;
+            void toggleGroupCollapsed(group.id);
+          }}
         >
+          {isDropBefore && (
+            <div className="pointer-events-none absolute left-2 right-2 top-0 z-10 h-0.5 bg-accent">
+              <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+            </div>
+          )}
+          {isDropAfter && (
+            <div className="pointer-events-none absolute bottom-0 left-2 right-2 z-10 h-0.5 bg-accent">
+              <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+            </div>
+          )}
           {group.collapsed ? (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted" />
           ) : (
@@ -346,32 +420,40 @@ export const SessionTree: React.FC = () => {
   };
 
   const renderSessionNode = (session: Session, depth: number) => {
-    const isOver = dragOverTarget === `session:${session.id}`;
+    const isDraggingThis = activeDrag?.item.kind === "item" && activeDrag.item.id === session.id;
+    const isDropBefore =
+      dropTarget?.kind === "item" &&
+      dropTarget.id === session.id &&
+      dropTarget.position === "before";
+    const isDropAfter =
+      dropTarget?.kind === "item" &&
+      dropTarget.id === session.id &&
+      dropTarget.position === "after";
     return (
       <div
         key={session.id}
-        draggable
-        onDragStart={() => setDragItem({ kind: "session", id: session.id })}
-        onDragEnd={() => {
-          setDragItem(null);
-          setDragOverTarget(null);
+        data-tree-drop-kind="item"
+        data-tree-drop-id={session.id}
+        onPointerDown={(e) => startPointerDrag(e, { kind: "item", id: session.id }, session.name)}
+        onDoubleClick={() => {
+          if (suppressNextClickRef.current) return;
+          void openSessionInTab(session);
         }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOverTarget(`session:${session.id}`);
-        }}
-        onDragLeave={() => setDragOverTarget(null)}
-        onDrop={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleDropOnSession(session);
-        }}
-        onDoubleClick={() => void openSessionInTab(session)}
         style={{ paddingLeft: 12 + depth * 14 }}
-        className={`group flex h-8 cursor-pointer items-center gap-2 pr-1.5 text-xs ${
-          isOver ? "border-t-2 border-accent bg-hover" : "hover:bg-hover"
+        className={`group relative flex h-8 cursor-pointer select-none items-center gap-2 pr-1.5 text-xs hover:bg-hover ${
+          isDraggingThis ? "opacity-40" : ""
         }`}
       >
+        {isDropBefore && (
+          <div className="pointer-events-none absolute left-2 right-2 top-0 z-10 h-0.5 bg-accent">
+            <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+          </div>
+        )}
+        {isDropAfter && (
+          <div className="pointer-events-none absolute bottom-0 left-2 right-2 z-10 h-0.5 bg-accent">
+            <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+          </div>
+        )}
         <Server className="h-3.5 w-3.5 shrink-0 text-text-muted group-hover:text-accent" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
@@ -529,18 +611,10 @@ export const SessionTree: React.FC = () => {
 
       {/* Tree area (root drop target) */}
       <div
-        className={`min-h-0 flex-1 overflow-y-auto pb-2 ${
-          dragOverTarget === "root" ? "bg-accent/10" : ""
+        ref={treeScrollRef}
+        className={`min-h-0 flex-1 overflow-y-auto pb-4 ${
+          dropTarget?.kind === "root" ? "bg-accent/5 ring-1 ring-inset ring-accent/50" : ""
         }`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOverTarget("root");
-        }}
-        onDragLeave={() => setDragOverTarget(null)}
-        onDrop={(e) => {
-          e.preventDefault();
-          void handleDropIntoGroup(null);
-        }}
       >
         {creatingGroupParent === null && (
           <div className="px-2 pb-1">
@@ -568,6 +642,21 @@ export const SessionTree: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Floating drag preview pill */}
+      {activeDrag && (
+        <div
+          style={{ left: activeDrag.x + 12, top: activeDrag.y + 12 }}
+          className="pointer-events-none fixed z-[9999] flex max-w-[220px] items-center gap-1.5 rounded-md border border-accent/70 bg-panel/95 px-2.5 py-1 text-xs font-medium text-text-primary shadow-xl backdrop-blur-sm"
+        >
+          {activeDrag.item.kind === "group" ? (
+            <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
+          ) : (
+            <Server className="h-3.5 w-3.5 shrink-0 text-accent" />
+          )}
+          <span className="truncate">{activeDrag.label}</span>
+        </div>
+      )}
     </div>
   );
 };

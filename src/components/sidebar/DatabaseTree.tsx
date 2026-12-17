@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -16,12 +16,20 @@ import {
 import { useI18n } from "../../hooks/useI18n";
 import { getDbEngineMeta } from "../../lib/dbEngines";
 import { getEnvMeta } from "../../lib/safety";
+import {
+  applyTreeDrop,
+  isGroupDescendant,
+  type TreeDragItem,
+  type TreeDropTarget,
+} from "../../lib/treeReorder";
 import { useAppStore } from "../../store/useAppStore";
 import type { DbConnection, DbGroup } from "../../types";
 
-interface DragPayload {
-  kind: "group" | "db";
-  id: string;
+interface ActiveDragState {
+  item: TreeDragItem;
+  label: string;
+  x: number;
+  y: number;
 }
 
 export const DatabaseTree: React.FC = () => {
@@ -46,8 +54,10 @@ export const DatabaseTree: React.FC = () => {
   const [newGroupName, setNewGroupName] = useState("");
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [renamingGroupName, setRenamingGroupName] = useState("");
-  const [dragItem, setDragItem] = useState<DragPayload | null>(null);
-  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDragState | null>(null);
+  const [dropTarget, setDropTarget] = useState<TreeDropTarget | null>(null);
+  const treeScrollRef = useRef<HTMLDivElement>(null);
+  const suppressNextClickRef = useRef(false);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -64,13 +74,119 @@ export const DatabaseTree: React.FC = () => {
     });
   }, [dbConnections, filter, catFilter]);
 
-  const isDescendant = (potentialChildId: string, ancestorId: string): boolean => {
-    let curr = dbGroups.find((g) => g.id === potentialChildId);
-    while (curr?.parentId) {
-      if (curr.parentId === ancestorId) return true;
-      curr = dbGroups.find((g) => g.id === curr!.parentId);
-    }
-    return false;
+  const startPointerDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    item: TreeDragItem,
+    label: string
+  ) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select")) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let latestDrop: TreeDropTarget | null = null;
+
+    const resolveDropTarget = (clientX: number, clientY: number): TreeDropTarget | null => {
+      const container = treeScrollRef.current;
+      if (!container) return null;
+      const cRect = container.getBoundingClientRect();
+      if (
+        clientX < cRect.left ||
+        clientX > cRect.right ||
+        clientY < cRect.top ||
+        clientY > cRect.bottom
+      ) {
+        return null;
+      }
+
+      if (clientY - cRect.top < 24) {
+        container.scrollTop -= 8;
+      } else if (cRect.bottom - clientY < 24) {
+        container.scrollTop += 8;
+      }
+
+      const elements = document.elementsFromPoint(clientX, clientY);
+      const currentGroups = useAppStore.getState().dbGroups;
+
+      for (const el of elements) {
+        if (!(el instanceof HTMLElement)) continue;
+        if (!container.contains(el)) continue;
+        const kind = el.dataset.treeDropKind;
+        const id = el.dataset.treeDropId;
+        if (!kind || !id) continue;
+
+        const rect = el.getBoundingClientRect();
+        if (kind === "item") {
+          if (item.kind === "item" && item.id === id) return null;
+          const pos = clientY < rect.top + rect.height / 2 ? "before" : "after";
+          return { kind: "item", id, position: pos };
+        }
+        if (kind === "group") {
+          if (item.kind === "group") {
+            if (item.id === id || isGroupDescendant(currentGroups, id, item.id)) {
+              return null;
+            }
+            const rel = (clientY - rect.top) / Math.max(1, rect.height);
+            const pos = rel < 0.25 ? "before" : rel > 0.75 ? "after" : "inside";
+            return { kind: "group", id, position: pos };
+          }
+          return { kind: "group", id, position: "inside" };
+        }
+      }
+
+      return { kind: "root" };
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!started) {
+        if (Math.hypot(dx, dy) < 5) return;
+        started = true;
+        suppressNextClickRef.current = true;
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+      }
+      latestDrop = resolveDropTarget(moveEvent.clientX, moveEvent.clientY);
+      setActiveDrag({ item, label, x: moveEvent.clientX, y: moveEvent.clientY });
+      setDropTarget(latestDrop);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setActiveDrag(null);
+      setDropTarget(null);
+      if (started) {
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 80);
+      }
+    };
+
+    const onUp = () => {
+      const drop = latestDrop;
+      const didStart = started;
+      cleanup();
+      if (!didStart || !drop) return;
+      const state = useAppStore.getState();
+      const result = applyTreeDrop(state.dbGroups, state.dbConnections, item, drop);
+      if (result.changed) {
+        void reorderDbTree(result.groups, result.items);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   };
 
   const handleCreateGroup = async (parentId: string | null) => {
@@ -98,61 +214,6 @@ export const DatabaseTree: React.FC = () => {
     setRenamingGroupId(null);
   };
 
-  const handleDropIntoGroup = async (targetGroupId: string | null) => {
-    if (!dragItem) return;
-    setDragOverTarget(null);
-    if (dragItem.kind === "db") {
-      const nextConns = dbConnections.map((d) =>
-        d.id === dragItem.id
-          ? {
-              ...d,
-              groupId: targetGroupId,
-              sortOrder: dbConnections.filter((x) => (x.groupId ?? null) === targetGroupId).length,
-            }
-          : d
-      );
-      await reorderDbTree(dbGroups, nextConns);
-    } else if (dragItem.kind === "group") {
-      if (dragItem.id === targetGroupId) return;
-      if (targetGroupId && isDescendant(targetGroupId, dragItem.id)) return;
-      const nextGroups = dbGroups.map((g) =>
-        g.id === dragItem.id
-          ? {
-              ...g,
-              parentId: targetGroupId,
-              sortOrder: dbGroups.filter((x) => x.parentId === targetGroupId).length,
-            }
-          : g
-      );
-      await reorderDbTree(nextGroups, dbConnections);
-    }
-    setDragItem(null);
-  };
-
-  const handleDropOnDb = async (targetDb: DbConnection) => {
-    if (!dragItem || dragItem.kind !== "db" || dragItem.id === targetDb.id) return;
-    setDragOverTarget(null);
-    const dragged = dbConnections.find((d) => d.id === dragItem.id);
-    if (!dragged) return;
-    const targetGid = targetDb.groupId ?? null;
-    const siblings = dbConnections
-      .filter((d) => (d.groupId ?? null) === targetGid && d.id !== dragged.id)
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-    const targetIdx = siblings.findIndex((d) => d.id === targetDb.id);
-    siblings.splice(targetIdx < 0 ? siblings.length : targetIdx, 0, {
-      ...dragged,
-      groupId: targetGid,
-    });
-    const orderMap = new Map<string, { groupId: string | null; sortOrder: number }>();
-    siblings.forEach((d, idx) => orderMap.set(d.id, { groupId: targetGid, sortOrder: idx }));
-    const nextConns = dbConnections.map((d) => {
-      const u = orderMap.get(d.id);
-      return u ? { ...d, groupId: u.groupId, sortOrder: u.sortOrder } : d;
-    });
-    await reorderDbTree(dbGroups, nextConns);
-    setDragItem(null);
-  };
-
   const handleDelete = (id: string, name: string, detail: string) => {
     openConfirmDialog({
       title: t("db.deleteTitle"),
@@ -178,33 +239,41 @@ export const DatabaseTree: React.FC = () => {
       conn.engine === "sqlite"
         ? conn.filePath || conn.database
         : `${conn.host}:${conn.port}${conn.database ? ` / ${conn.database}` : ""}`;
-    const isOver = dragOverTarget === `db:${conn.id}`;
+    const isDraggingThis = activeDrag?.item.kind === "item" && activeDrag.item.id === conn.id;
+    const isDropBefore =
+      dropTarget?.kind === "item" &&
+      dropTarget.id === conn.id &&
+      dropTarget.position === "before";
+    const isDropAfter =
+      dropTarget?.kind === "item" &&
+      dropTarget.id === conn.id &&
+      dropTarget.position === "after";
 
     return (
       <div
         key={conn.id}
-        draggable
-        onDragStart={() => setDragItem({ kind: "db", id: conn.id })}
-        onDragEnd={() => {
-          setDragItem(null);
-          setDragOverTarget(null);
+        data-tree-drop-kind="item"
+        data-tree-drop-id={conn.id}
+        onPointerDown={(e) => startPointerDrag(e, { kind: "item", id: conn.id }, conn.name)}
+        onDoubleClick={() => {
+          if (suppressNextClickRef.current) return;
+          void openDbInTab(conn);
         }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOverTarget(`db:${conn.id}`);
-        }}
-        onDragLeave={() => setDragOverTarget(null)}
-        onDrop={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleDropOnDb(conn);
-        }}
-        onDoubleClick={() => void openDbInTab(conn)}
         style={{ paddingLeft: 8 + depth * 14 }}
-        className={`group mb-0.5 flex cursor-pointer items-center gap-2 rounded-sm py-1.5 pr-1.5 text-xs ${
-          isOver ? "border-t-2 border-accent bg-hover" : "hover:bg-hover"
+        className={`group relative mb-0.5 flex cursor-pointer select-none items-center gap-2 rounded-sm py-1.5 pr-1.5 text-xs hover:bg-hover ${
+          isDraggingThis ? "opacity-40" : ""
         }`}
       >
+        {isDropBefore && (
+          <div className="pointer-events-none absolute left-2 right-2 top-0 z-10 h-0.5 bg-accent">
+            <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+          </div>
+        )}
+        {isDropAfter && (
+          <div className="pointer-events-none absolute bottom-0 left-2 right-2 z-10 h-0.5 bg-accent">
+            <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+          </div>
+        )}
         <span
           className="flex h-5 w-10 shrink-0 items-center justify-center rounded-sm text-[9.5px] font-bold tracking-tight text-white shadow-sm"
           style={{ backgroundColor: meta.badgeColor }}
@@ -276,33 +345,49 @@ export const DatabaseTree: React.FC = () => {
     const childDbs = filtered
       .filter((d) => (d.groupId ?? null) === group.id)
       .sort((a, b) => a.sortOrder - b.sortOrder);
-    const isOver = dragOverTarget === `group:${group.id}`;
+    const isDraggingThis = activeDrag?.item.kind === "group" && activeDrag.item.id === group.id;
+    const isDropInside =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "inside";
+    const isDropBefore =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "before";
+    const isDropAfter =
+      dropTarget?.kind === "group" &&
+      dropTarget.id === group.id &&
+      dropTarget.position === "after";
 
     return (
       <div key={group.id}>
         <div
-          draggable
-          onDragStart={() => setDragItem({ kind: "group", id: group.id })}
-          onDragEnd={() => {
-            setDragItem(null);
-            setDragOverTarget(null);
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOverTarget(`group:${group.id}`);
-          }}
-          onDragLeave={() => setDragOverTarget(null)}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            void handleDropIntoGroup(group.id);
-          }}
+          data-tree-drop-kind="group"
+          data-tree-drop-id={group.id}
+          onPointerDown={(e) => startPointerDrag(e, { kind: "group", id: group.id }, group.name)}
           style={{ paddingLeft: 6 + depth * 14 }}
-          className={`group flex h-7 cursor-pointer items-center gap-1 rounded-sm pr-1.5 text-xs ${
-            isOver ? "bg-hover text-text-primary ring-1 ring-accent" : "text-text-secondary hover:bg-hover"
+          className={`group relative flex h-7 cursor-pointer select-none items-center gap-1 rounded-sm pr-1.5 text-xs ${
+            isDraggingThis ? "opacity-40" : ""
+          } ${
+            isDropInside
+              ? "bg-accent/20 text-text-primary ring-1 ring-inset ring-accent"
+              : "text-text-secondary hover:bg-hover"
           }`}
-          onClick={() => void toggleDbGroupCollapsed(group.id)}
+          onClick={() => {
+            if (suppressNextClickRef.current) return;
+            void toggleDbGroupCollapsed(group.id);
+          }}
         >
+          {isDropBefore && (
+            <div className="pointer-events-none absolute left-2 right-2 top-0 z-10 h-0.5 bg-accent">
+              <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+            </div>
+          )}
+          {isDropAfter && (
+            <div className="pointer-events-none absolute bottom-0 left-2 right-2 z-10 h-0.5 bg-accent">
+              <span className="absolute -left-1 -top-[3px] h-2 w-2 rounded-full bg-accent" />
+            </div>
+          )}
           {group.collapsed ? (
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted" />
           ) : (
@@ -492,15 +577,10 @@ export const DatabaseTree: React.FC = () => {
 
       {/* Nested Group & Connection Tree */}
       <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOverTarget("root");
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          void handleDropIntoGroup(null);
-        }}
-        className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2"
+        ref={treeScrollRef}
+        className={`min-h-0 flex-1 overflow-y-auto px-1.5 pb-4 ${
+          dropTarget?.kind === "root" ? "bg-accent/5 ring-1 ring-inset ring-accent/50" : ""
+        }`}
       >
         {creatingGroupParent === null && (
           <div className="px-1 py-1">
@@ -536,6 +616,21 @@ export const DatabaseTree: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Floating drag preview pill */}
+      {activeDrag && (
+        <div
+          style={{ left: activeDrag.x + 12, top: activeDrag.y + 12 }}
+          className="pointer-events-none fixed z-[9999] flex max-w-[220px] items-center gap-1.5 rounded-md border border-accent/70 bg-panel/95 px-2.5 py-1 text-xs font-medium text-text-primary shadow-xl backdrop-blur-sm"
+        >
+          {activeDrag.item.kind === "group" ? (
+            <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
+          ) : (
+            <Database className="h-3.5 w-3.5 shrink-0 text-accent" />
+          )}
+          <span className="truncate">{activeDrag.label}</span>
+        </div>
+      )}
     </div>
   );
 };

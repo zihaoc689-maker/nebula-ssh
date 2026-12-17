@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbSslMode, DbTestResult,
+    DbTlsErrorKind, DbTlsInfo, DbTlsState,
 };
 
 pub fn resolve_effective_ssl_mode(conn: &DbConnection) -> DbSslMode {
@@ -43,15 +44,381 @@ pub fn to_pg_ssl_mode(mode: DbSslMode) -> PgSslMode {
     }
 }
 
-fn format_tls_connect_error(engine: &str, err: &sqlx::Error) -> String {
+pub fn classify_tls_error_message(raw: &str, is_tls_variant: bool) -> DbTlsErrorKind {
+    let lower = raw.to_ascii_lowercase();
+
+    // 1. Server explicitly reports TLS/SSL is not supported
+    if lower.contains("server does not support tls")
+        || lower.contains("server does not support ssl")
+        || lower.contains("does not support ssl")
+        || lower.contains("does not support tls")
+        || lower.contains("ssl is not supported")
+        || lower.contains("tls is not supported")
+        || lower.contains("server refused tls")
+        || lower.contains("server does not accept ssl")
+    {
+        return DbTlsErrorKind::ServerUnsupported;
+    }
+
+    // 2. Certificate trust / expiry / hostname verification failures (NEVER downgrade to plaintext)
+    if lower.contains("invalid peer certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("unknownissuer")
+        || lower.contains("certificate")
+        || lower.contains("not valid for name")
+        || lower.contains("notvalidforname")
+        || lower.contains("hostname")
+        || lower.contains("self signed")
+        || lower.contains("self-signed")
+        || lower.contains("unknown ca")
+        || lower.contains("unknownca")
+        || lower.contains("untrusted")
+        || lower.contains("cert expired")
+        || lower.contains("expired")
+        || lower.contains("x509")
+        || lower.contains("webpki")
+        || lower.contains("verify failed")
+    {
+        return DbTlsErrorKind::CertificateInvalid;
+    }
+
+    // 3. Protocol version / cipher suite incompatibility (e.g., legacy TLS 1.0/1.1)
+    if lower.contains("unsupported protocol")
+        || lower.contains("protocol version")
+        || lower.contains("protocolversion")
+        || lower.contains("no cipher")
+        || lower.contains("cipher")
+        || lower.contains("inappropriate fallback")
+        || lower.contains("inappropriatefallback")
+        || lower.contains("insufficient security")
+        || lower.contains("insufficientsecurity")
+    {
+        return DbTlsErrorKind::HandshakeIncompatible;
+    }
+
+    // 4. Other TLS handshake / transport errors
+    if is_tls_variant
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+    {
+        return DbTlsErrorKind::HandshakeFailed;
+    }
+
+    DbTlsErrorKind::NotTls
+}
+
+pub fn classify_tls_error(err: &sqlx::Error) -> DbTlsErrorKind {
+    classify_tls_error_message(&err.to_string(), matches!(err, sqlx::Error::Tls(_)))
+}
+
+/// Only allow automatic plaintext fallback in Preferred mode when the server explicitly
+/// reports it does not support TLS. Never silently downgrade on certificate, protocol,
+/// or handshake-failure errors (prevents SSL-stripping / MITM downgrade attacks).
+pub fn should_preferred_fallback_to_plaintext(mode: DbSslMode, kind: DbTlsErrorKind) -> bool {
+    mode == DbSslMode::Preferred && kind == DbTlsErrorKind::ServerUnsupported
+}
+
+pub fn format_tls_connect_error(engine: &str, mode: DbSslMode, err: &sqlx::Error) -> String {
     let raw = err.to_string();
-    if raw.to_ascii_lowercase().contains("server does not support tls") {
-        format!(
-            "{} connection failed: {} (Tip: the target server does not have SSL/TLS enabled — switch SSL/TLS mode to Disabled or Preferred in connection settings)",
+    let kind = classify_tls_error(err);
+    match kind {
+        DbTlsErrorKind::ServerUnsupported => format!(
+            "[tls:server_unsupported] {} connection failed: {} (Tip: the target server does not have SSL/TLS enabled — use a one-time plaintext retry, SSH tunnel, or switch SSL/TLS mode to Disabled/Preferred in connection settings)",
             engine, raw
-        )
+        ),
+        DbTlsErrorKind::CertificateInvalid => {
+            let extra = if matches!(mode, DbSslMode::VerifyCa | DbSslMode::VerifyIdentity) {
+                "verify the server certificate/hostname, or temporarily connect with Required (encrypted without CA verification) instead of downgrading to plaintext"
+            } else {
+                "verify the server certificate/CA trust chain instead of downgrading to plaintext"
+            };
+            format!(
+                "[tls:certificate_invalid] {} TLS certificate verification failed: {} (Security notice: plaintext downgrade is blocked — {})",
+                engine, raw, extra
+            )
+        }
+        DbTlsErrorKind::HandshakeIncompatible => format!(
+            "[tls:handshake_incompatible] {} TLS protocol/cipher negotiation failed: {} (Tip: the server may only support legacy TLS versions/ciphers — upgrade server TLS, connect over an SSH tunnel, or explicitly retry without TLS)",
+            engine, raw
+        ),
+        DbTlsErrorKind::HandshakeFailed => format!(
+            "[tls:handshake_failed] {} TLS handshake failed: {} (Tip: check TLS port/proxy/firewall settings or try reconnecting; silent plaintext fallback is disabled for security)",
+            engine, raw
+        ),
+        DbTlsErrorKind::NotTls => format!("{} connection failed: {}", engine, raw),
+    }
+}
+
+pub fn build_static_tls_info(
+    configured_mode: DbSslMode,
+    effective_mode: DbSslMode,
+    active: bool,
+    temporary_override: bool,
+    via_ssh_tunnel: bool,
+    not_applicable: bool,
+    note: Option<String>,
+) -> DbTlsInfo {
+    let state = if not_applicable {
+        DbTlsState::NotApplicable
+    } else if temporary_override {
+        DbTlsState::TemporaryOverride
+    } else if active {
+        DbTlsState::Encrypted
+    } else if effective_mode == DbSslMode::Preferred {
+        DbTlsState::DowngradedPlaintext
     } else {
-        format!("{} connection failed: {}", engine, raw)
+        DbTlsState::Plaintext
+    };
+    DbTlsInfo {
+        configured_mode,
+        effective_mode,
+        active,
+        state,
+        protocol_version: None,
+        cipher: None,
+        temporary_override,
+        via_ssh_tunnel,
+        note,
+    }
+}
+
+pub async fn inspect_mysql_tls(
+    pool: &MySqlPool,
+    configured_mode: DbSslMode,
+    effective_mode: DbSslMode,
+    temporary_override: bool,
+    via_ssh_tunnel: bool,
+) -> DbTlsInfo {
+    if effective_mode == DbSslMode::Disabled {
+        return build_static_tls_info(
+            configured_mode,
+            effective_mode,
+            false,
+            temporary_override,
+            via_ssh_tunnel,
+            false,
+            if temporary_override {
+                Some("One-time plaintext override active (saved TLS policy unchanged)".to_string())
+            } else {
+                None
+            },
+        );
+    }
+
+    let cipher_res = pool
+        .fetch_optional("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        .await;
+    let version_res = pool
+        .fetch_optional("SHOW SESSION STATUS LIKE 'Ssl_version'")
+        .await;
+
+    let cipher = cipher_res
+        .as_ref()
+        .ok()
+        .and_then(|opt| opt.as_ref())
+        .map(|r| mysql_text_col(r, 1))
+        .filter(|s| !s.trim().is_empty());
+    let protocol_version = version_res
+        .as_ref()
+        .ok()
+        .and_then(|opt| opt.as_ref())
+        .map(|r| mysql_text_col(r, 1))
+        .filter(|s| !s.trim().is_empty());
+
+    let strict_tls = matches!(
+        effective_mode,
+        DbSslMode::Required | DbSslMode::VerifyCa | DbSslMode::VerifyIdentity
+    );
+
+    if cipher.is_some() {
+        let state = if temporary_override {
+            DbTlsState::TemporaryOverride
+        } else {
+            DbTlsState::Encrypted
+        };
+        return DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: true,
+            state,
+            protocol_version,
+            cipher,
+            temporary_override,
+            via_ssh_tunnel,
+            note: if temporary_override {
+                Some("One-time TLS mode override active (saved TLS policy unchanged)".to_string())
+            } else {
+                None
+            },
+        };
+    }
+
+    if cipher_res.is_ok() {
+        // Server responded cleanly with empty Ssl_cipher -> connection is plaintext
+        let state = if temporary_override {
+            DbTlsState::TemporaryOverride
+        } else if effective_mode == DbSslMode::Preferred {
+            DbTlsState::DowngradedPlaintext
+        } else {
+            DbTlsState::Plaintext
+        };
+        let note = if effective_mode == DbSslMode::Preferred {
+            Some("Server does not support TLS; Preferred mode negotiated a plaintext connection".to_string())
+        } else {
+            None
+        };
+        return DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: false,
+            state,
+            protocol_version: None,
+            cipher: None,
+            temporary_override,
+            via_ssh_tunnel,
+            note,
+        };
+    }
+
+    // SHOW SESSION STATUS unsupported by a proxy/engine (e.g. Doris/proxy)
+    if strict_tls {
+        DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: true,
+            state: if temporary_override {
+                DbTlsState::TemporaryOverride
+            } else {
+                DbTlsState::Encrypted
+            },
+            protocol_version: None,
+            cipher: None,
+            temporary_override,
+            via_ssh_tunnel,
+            note: Some("TLS enforced during handshake (cipher metadata unavailable from server)".to_string()),
+        }
+    } else {
+        DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: false,
+            state: DbTlsState::Unknown,
+            protocol_version: None,
+            cipher: None,
+            temporary_override,
+            via_ssh_tunnel,
+            note: Some("Preferred mode connected, but server did not report Ssl_cipher status".to_string()),
+        }
+    }
+}
+
+pub async fn inspect_pg_tls(
+    pool: &PgPool,
+    configured_mode: DbSslMode,
+    effective_mode: DbSslMode,
+    temporary_override: bool,
+    via_ssh_tunnel: bool,
+) -> DbTlsInfo {
+    if effective_mode == DbSslMode::Disabled {
+        return build_static_tls_info(
+            configured_mode,
+            effective_mode,
+            false,
+            temporary_override,
+            via_ssh_tunnel,
+            false,
+            if temporary_override {
+                Some("One-time plaintext override active (saved TLS policy unchanged)".to_string())
+            } else {
+                None
+            },
+        );
+    }
+
+    let probe: Result<Option<(bool, Option<String>, Option<String>)>, _> = sqlx::query_as(
+        "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+    )
+    .fetch_optional(pool)
+    .await;
+
+    let strict_tls = matches!(
+        effective_mode,
+        DbSslMode::Required | DbSslMode::VerifyCa | DbSslMode::VerifyIdentity
+    );
+
+    match probe {
+        Ok(Some((true, version, cipher))) => DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: true,
+            state: if temporary_override {
+                DbTlsState::TemporaryOverride
+            } else {
+                DbTlsState::Encrypted
+            },
+            protocol_version: version.filter(|s| !s.trim().is_empty()),
+            cipher: cipher.filter(|s| !s.trim().is_empty()),
+            temporary_override,
+            via_ssh_tunnel,
+            note: if temporary_override {
+                Some("One-time TLS mode override active (saved TLS policy unchanged)".to_string())
+            } else {
+                None
+            },
+        },
+        Ok(Some((false, _, _))) => DbTlsInfo {
+            configured_mode,
+            effective_mode,
+            active: false,
+            state: if temporary_override {
+                DbTlsState::TemporaryOverride
+            } else if effective_mode == DbSslMode::Preferred {
+                DbTlsState::DowngradedPlaintext
+            } else {
+                DbTlsState::Plaintext
+            },
+            protocol_version: None,
+            cipher: None,
+            temporary_override,
+            via_ssh_tunnel,
+            note: if effective_mode == DbSslMode::Preferred {
+                Some("Server does not support TLS; Preferred mode negotiated a plaintext connection".to_string())
+            } else {
+                None
+            },
+        },
+        _ => {
+            if strict_tls {
+                DbTlsInfo {
+                    configured_mode,
+                    effective_mode,
+                    active: true,
+                    state: if temporary_override {
+                        DbTlsState::TemporaryOverride
+                    } else {
+                        DbTlsState::Encrypted
+                    },
+                    protocol_version: None,
+                    cipher: None,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    note: Some("TLS enforced during handshake (pg_stat_ssl unavailable)".to_string()),
+                }
+            } else {
+                DbTlsInfo {
+                    configured_mode,
+                    effective_mode,
+                    active: false,
+                    state: DbTlsState::Unknown,
+                    protocol_version: None,
+                    cipher: None,
+                    temporary_override,
+                    via_ssh_tunnel,
+                    note: Some("Preferred mode connected, but pg_stat_ssl was not readable".to_string()),
+                }
+            }
+        }
     }
 }
 
@@ -153,9 +520,9 @@ pub async fn connect_mysql_pool(
 
     match res {
         Ok(pool) => Ok(pool),
-        Err(err) if mode == DbSslMode::Preferred && matches!(err, sqlx::Error::Tls(_)) => {
-            // In Preferred mode, fall back cleanly to plaintext if TLS handshake fails
-            // (e.g., legacy TLS 1.0/1.1 or incompatible server cipher suites)
+        Err(err) if should_preferred_fallback_to_plaintext(mode, classify_tls_error(&err)) => {
+            // Only fall back to plaintext in Preferred mode when server explicitly reports
+            // TLS is unsupported — never downgrade on certificate/handshake failures.
             let fallback_opts =
                 build_mysql_connect_options(conn, password, MySqlSslMode::Disabled);
             MySqlPoolOptions::new()
@@ -163,20 +530,26 @@ pub async fn connect_mysql_pool(
                 .acquire_timeout(Duration::from_secs(12))
                 .connect_with(fallback_opts)
                 .await
-                .map_err(|e| AppError::Db(format_tls_connect_error("MySQL", &e)))
+                .map_err(|e| AppError::Db(format_tls_connect_error("MySQL", mode, &e)))
         }
-        Err(err) => Err(AppError::Db(format_tls_connect_error("MySQL", &err))),
+        Err(err) => Err(AppError::Db(format_tls_connect_error("MySQL", mode, &err))),
     }
 }
 
-pub async fn test_mysql(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_mysql(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     match connect_mysql_pool(conn, password).await {
         Ok(pool) => {
             let ver = pool
                 .fetch_one("SELECT VERSION()")
                 .await
                 .map(|r| mysql_text_col(&r, 0));
+            let tls_info = inspect_mysql_tls(&pool, mode, mode, false, via_ssh_tunnel).await;
             pool.close().await;
             let ms = start.elapsed().as_millis() as u64;
             match ver {
@@ -185,21 +558,35 @@ pub async fn test_mysql(conn: &DbConnection, password: Option<&str>) -> DbTestRe
                     latency_ms: ms,
                     server_version: Some(v.clone()),
                     message: format!("Connected ({} ms) — {}", ms, v),
+                    tls_info: Some(tls_info),
+                    tls_error_kind: None,
                 },
                 Err(e) => DbTestResult {
                     ok: false,
                     latency_ms: ms,
                     server_version: None,
                     message: e.to_string(),
+                    tls_info: Some(tls_info),
+                    tls_error_kind: None,
                 },
             }
         }
-        Err(e) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
+                },
+            }
+        }
     }
 }
 
@@ -595,26 +982,32 @@ pub async fn connect_pg_pool(
 
     match res {
         Ok(pool) => Ok(pool),
-        Err(err) if mode == DbSslMode::Preferred && matches!(err, sqlx::Error::Tls(_)) => {
+        Err(err) if should_preferred_fallback_to_plaintext(mode, classify_tls_error(&err)) => {
             let fallback_opts = build_pg_connect_options(conn, password, PgSslMode::Disable);
             PgPoolOptions::new()
                 .max_connections(4)
                 .acquire_timeout(Duration::from_secs(12))
                 .connect_with(fallback_opts)
                 .await
-                .map_err(|e| AppError::Db(format_tls_connect_error("PostgreSQL", &e)))
+                .map_err(|e| AppError::Db(format_tls_connect_error("PostgreSQL", mode, &e)))
         }
-        Err(err) => Err(AppError::Db(format_tls_connect_error("PostgreSQL", &err))),
+        Err(err) => Err(AppError::Db(format_tls_connect_error("PostgreSQL", mode, &err))),
     }
 }
 
-pub async fn test_pg(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_pg(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     match connect_pg_pool(conn, password).await {
         Ok(pool) => {
             let ver: Result<String, _> = sqlx::query_scalar("SELECT version()")
                 .fetch_one(&pool)
                 .await;
+            let tls_info = inspect_pg_tls(&pool, mode, mode, false, via_ssh_tunnel).await;
             pool.close().await;
             let ms = start.elapsed().as_millis() as u64;
             match ver {
@@ -625,6 +1018,8 @@ pub async fn test_pg(conn: &DbConnection, password: Option<&str>) -> DbTestResul
                         latency_ms: ms,
                         server_version: Some(short.clone()),
                         message: format!("Connected ({} ms) — {}", ms, short),
+                        tls_info: Some(tls_info),
+                        tls_error_kind: None,
                     }
                 }
                 Err(e) => DbTestResult {
@@ -632,15 +1027,27 @@ pub async fn test_pg(conn: &DbConnection, password: Option<&str>) -> DbTestResul
                     latency_ms: ms,
                     server_version: None,
                     message: e.to_string(),
+                    tls_info: Some(tls_info),
+                    tls_error_kind: None,
                 },
             }
         }
-        Err(e) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
+                },
+            }
+        }
     }
 }
 
@@ -928,12 +1335,24 @@ pub fn test_sqlite(conn: &DbConnection) -> DbTestResult {
                     latency_ms: ms,
                     server_version: Some(format!("SQLite {}", v)),
                     message: format!("Connected ({} ms) — SQLite {}", ms, v),
+                    tls_info: Some(build_static_tls_info(
+                        DbSslMode::Disabled,
+                        DbSslMode::Disabled,
+                        false,
+                        false,
+                        false,
+                        true,
+                        None,
+                    )),
+                    tls_error_kind: None,
                 },
                 Err(e) => DbTestResult {
                     ok: false,
                     latency_ms: ms,
                     server_version: None,
                     message: e.to_string(),
+                    tls_info: None,
+                    tls_error_kind: None,
                 },
             }
         }
@@ -942,6 +1361,8 @@ pub fn test_sqlite(conn: &DbConnection) -> DbTestResult {
             latency_ms: start.elapsed().as_millis() as u64,
             server_version: None,
             message: e.to_string(),
+            tls_info: None,
+            tls_error_kind: None,
         },
     }
 }
@@ -1196,8 +1617,13 @@ pub async fn clickhouse_execute_query(
     })
 }
 
-pub async fn test_clickhouse(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_clickhouse(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     let client = match build_http_client(12) {
         Ok(c) => c,
         Err(e) => {
@@ -1206,10 +1632,13 @@ pub async fn test_clickhouse(conn: &DbConnection, password: Option<&str>) -> DbT
                 latency_ms: 0,
                 server_version: None,
                 message: e.to_string(),
+                tls_info: None,
+                tls_error_kind: None,
             }
         }
     };
     let base = clickhouse_base_url(conn);
+    let is_https = base.starts_with("https://");
     match clickhouse_execute_query(
         &client,
         &base,
@@ -1238,14 +1667,34 @@ pub async fn test_clickhouse(conn: &DbConnection, password: Option<&str>) -> DbT
                 latency_ms: ms,
                 server_version: Some(format!("ClickHouse {}", ver)),
                 message: format!("Connected ({} ms) — ClickHouse {}", ms, ver),
+                tls_info: Some(build_static_tls_info(
+                    mode,
+                    if is_https { DbSslMode::Required } else { DbSslMode::Disabled },
+                    is_https,
+                    false,
+                    via_ssh_tunnel,
+                    false,
+                    None,
+                )),
+                tls_error_kind: None,
             }
         }
-        Err(e) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
+                },
+            }
+        }
     }
 }
 
@@ -1302,9 +1751,69 @@ mod tests {
     #[test]
     fn formats_actionable_hint_for_server_without_tls() {
         let err = sqlx::Error::Tls("server does not support TLS".into());
-        let msg = format_tls_connect_error("MySQL", &err);
+        let msg = format_tls_connect_error("MySQL", DbSslMode::Required, &err);
+        assert!(msg.contains("[tls:server_unsupported]"));
         assert!(msg.contains("server does not support TLS"));
-        assert!(msg.contains("Disabled or Preferred"));
+        assert!(msg.contains("Disabled/Preferred"));
+    }
+
+    #[test]
+    fn classifies_tls_errors_and_blocks_unsafe_preferred_downgrades() {
+        assert_eq!(
+            classify_tls_error_message("server does not support TLS", true),
+            DbTlsErrorKind::ServerUnsupported
+        );
+        assert_eq!(
+            classify_tls_error_message("invalid peer certificate: UnknownIssuer", true),
+            DbTlsErrorKind::CertificateInvalid
+        );
+        assert_eq!(
+            classify_tls_error_message("certificate not valid for name db.prod", true),
+            DbTlsErrorKind::CertificateInvalid
+        );
+        assert_eq!(
+            classify_tls_error_message("received fatal alert: ProtocolVersion", true),
+            DbTlsErrorKind::HandshakeIncompatible
+        );
+        assert_eq!(
+            classify_tls_error_message("unexpected EOF during TLS handshake", true),
+            DbTlsErrorKind::HandshakeFailed
+        );
+        assert_eq!(
+            classify_tls_error_message("Access denied for user 'root'", false),
+            DbTlsErrorKind::NotTls
+        );
+
+        // Preferred mode may ONLY fall back to plaintext when server explicitly does not support TLS
+        assert!(should_preferred_fallback_to_plaintext(
+            DbSslMode::Preferred,
+            DbTlsErrorKind::ServerUnsupported
+        ));
+        assert!(!should_preferred_fallback_to_plaintext(
+            DbSslMode::Preferred,
+            DbTlsErrorKind::CertificateInvalid
+        ));
+        assert!(!should_preferred_fallback_to_plaintext(
+            DbSslMode::Preferred,
+            DbTlsErrorKind::HandshakeIncompatible
+        ));
+        assert!(!should_preferred_fallback_to_plaintext(
+            DbSslMode::Preferred,
+            DbTlsErrorKind::HandshakeFailed
+        ));
+        assert!(!should_preferred_fallback_to_plaintext(
+            DbSslMode::Required,
+            DbTlsErrorKind::ServerUnsupported
+        ));
+    }
+
+    #[test]
+    fn formats_certificate_error_without_suggesting_plaintext_downgrade() {
+        let err = sqlx::Error::Tls("invalid peer certificate: UnknownIssuer".into());
+        let msg = format_tls_connect_error("PostgreSQL", DbSslMode::VerifyIdentity, &err);
+        assert!(msg.contains("[tls:certificate_invalid]"));
+        assert!(msg.contains("plaintext downgrade is blocked"));
+        assert!(msg.contains("Required"));
     }
 
     #[test]

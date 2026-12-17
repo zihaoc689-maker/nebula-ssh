@@ -1,12 +1,12 @@
 {
   "name": "nebula-ssh",
   "private": true,
-  "version": "0.6.4",
+  "version": "0.6.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/fkNavigation.test.ts tests/dbSslMode.test.ts",
+    "test": "node --test tests/fkNavigation.test.ts tests/dbSslMode.test.ts tests/treeReorder.test.ts tests/rightPanelState.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

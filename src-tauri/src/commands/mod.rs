@@ -13,8 +13,9 @@ use crate::local_pty::LocalPtyManager;
 use crate::models::{
     AppLockStatus, AppSettings, BatchExecResult, ConnectionInfo, DbColumnInfo, DbConnectResponse,
     DbConnection, DbErDiagram, DbGroup, DbKeyMatchPair, DbLocateRowResult, DbNamespace,
-    DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbTableMetadata,
-    DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry, LocalShellInfo,
+    DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbSslMode,
+    DbTableMetadata, DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry,
+    LocalShellInfo,
     MongoIndexInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState, QuickConnectRequest,
     RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup, SessionSecretInput,
     SftpEntry, Snippet, SshKeyEntry, TestConnectionResult, TransferTask, UpdateCheckResult,
@@ -858,8 +859,12 @@ pub async fn connect_db(
     state: State<'_, AppState>,
     runtime_id: String,
     db_id: String,
+    ssl_mode_override: Option<DbSslMode>,
 ) -> AppResult<DbConnectResponse> {
-    state.databases.connect(app, runtime_id, &db_id).await
+    state
+        .databases
+        .connect(app, runtime_id, &db_id, ssl_mode_override)
+        .await
 }
 
 #[tauri::command]
@@ -869,10 +874,11 @@ pub async fn quick_connect_db(
     runtime_id: String,
     connection: DbConnection,
     secrets: Option<DbSecretInput>,
+    ssl_mode_override: Option<DbSslMode>,
 ) -> AppResult<DbConnectResponse> {
     state
         .databases
-        .connect_ephemeral(app, runtime_id, connection, secrets)
+        .connect_ephemeral(app, runtime_id, connection, secrets, ssl_mode_override)
         .await
 }
 

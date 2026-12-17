@@ -358,6 +358,33 @@ export type DbEngine =
 
 export type DbSslMode = "disabled" | "preferred" | "required" | "verify_ca" | "verify_identity";
 
+export type DbTlsState =
+  | "encrypted"
+  | "plaintext"
+  | "downgraded_plaintext"
+  | "temporary_override"
+  | "not_applicable"
+  | "unknown";
+
+export type DbTlsErrorKind =
+  | "server_unsupported"
+  | "certificate_invalid"
+  | "handshake_incompatible"
+  | "handshake_failed"
+  | "not_tls";
+
+export interface DbTlsInfo {
+  configuredMode: DbSslMode;
+  effectiveMode: DbSslMode;
+  active: boolean;
+  state: DbTlsState;
+  protocolVersion?: string | null;
+  cipher?: string | null;
+  temporaryOverride: boolean;
+  viaSshTunnel: boolean;
+  note?: string | null;
+}
+
 export interface DbConnection {
   id: string;
   name: string;
@@ -391,12 +418,15 @@ export interface DbTestResult {
   latencyMs: number;
   serverVersion?: string | null;
   message: string;
+  tlsInfo?: DbTlsInfo | null;
+  tlsErrorKind?: DbTlsErrorKind | null;
 }
 
 export interface DbConnectResponse {
   connectionId: string;
   serverVersion?: string | null;
   namespaces: DbNamespace[];
+  tlsInfo?: DbTlsInfo | null;
 }
 
 export interface DbNamespace {
@@ -515,6 +545,8 @@ export interface DatabaseTabModel {
   state: "connecting" | "connected" | "error" | "disconnected";
   serverVersion?: string | null;
   errorMessage?: string | null;
+  tlsInfo?: DbTlsInfo | null;
+  tlsErrorKind?: DbTlsErrorKind | null;
   namespaces: DbNamespace[];
 }
 

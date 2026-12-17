@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowUp,
   ArrowUpDown,
   BarChart3,
@@ -13,7 +14,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
-  Columns3,
   Copy,
   Database,
   Download,
@@ -38,6 +38,7 @@ import {
   PanelRightOpen,
   Pencil,
   Pin,
+  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -45,6 +46,9 @@ import {
   Route,
   Save,
   Search,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
   Sparkles,
   Square,
   Table2,
@@ -57,6 +61,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { getDbEngineMeta, isSqlEngine } from "../../lib/dbEngines";
+import { classifyDbTlsError, formatSslModeShort, getTlsRecoveryPolicy } from "../../lib/dbTls";
 import {
   buildSqlInserts,
   buildXlsxBytes,
@@ -238,7 +243,7 @@ interface FkNavSnapshot {
   fkMatchedRowOrigIdx: number | null;
   scrollTop: number;
   colWidths: Record<string, number>;
-  frozenCols: number;
+  frozenCols: string[];
   hiddenCols: string[];
 }
 
@@ -593,11 +598,22 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     values: Record<string, string>;
   } | null>(null);
 
-  // Data Grid Pro: Column widths, frozen left columns, hidden columns
+  // Data Grid Pro: Column widths, frozen columns, hidden columns (controlled via header right-click menu)
   const [colWidths, setColWidths] = useState<Record<string, number>>({});
-  const [frozenCols, setFrozenCols] = useState<number>(0);
+  const [frozenCols, setFrozenCols] = useState<string[]>([]);
   const [hiddenCols, setHiddenCols] = useState<string[]>([]);
-  const [colVisOpen, setColVisOpen] = useState(false);
+  const [queryFrozenCols, setQueryFrozenCols] = useState<string[]>([]);
+  const [queryHiddenCols, setQueryHiddenCols] = useState<string[]>([]);
+  const [headerContextMenu, setHeaderContextMenu] = useState<{
+    x: number;
+    y: number;
+    isDataTab: boolean;
+    colName: string | null;
+    origColIdx: number | null;
+    visIdx: number | null;
+    allColumns: string[];
+    visibleColNames: string[];
+  } | null>(null);
 
   // Manual Transaction Mode (SQL)
   const [txMode, setTxMode] = useState<"auto" | "manual">("auto");
@@ -942,7 +958,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
     const onWindowClick = () => {
       setGridContextMenu(null);
-      setColVisOpen(false);
+      setHeaderContextMenu(null);
     };
     window.addEventListener("mouseup", onMouseUp);
     window.addEventListener("click", onWindowClick);
@@ -951,6 +967,23 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       window.removeEventListener("click", onWindowClick);
     };
   }, []);
+
+  // Keep Row Inspector Drawer synchronized in real time with the currently selected row
+  useEffect(() => {
+    if (inspectorRowOrigIdx === null) return;
+    if (!previewResult || previewResult.rows.length === 0) {
+      setInspectorRowOrigIdx(null);
+      return;
+    }
+    if (!cellSelection) return;
+    const origList = displayedOrigIdxsRef.current;
+    if (origList.length === 0) return;
+    const focusedDisplayRow = Math.max(0, Math.min(cellSelection.endRow, origList.length - 1));
+    const nextOrigIdx = origList[focusedDisplayRow];
+    if (nextOrigIdx !== undefined && nextOrigIdx !== inspectorRowOrigIdx) {
+      setInspectorRowOrigIdx(nextOrigIdx);
+    }
+  }, [inspectorRowOrigIdx, cellSelection, previewResult, gridFilter, sortCol, sortDir]);
 
   const refreshNamespaces = useCallback(async () => {
     if (dbTab.state !== "connected") return;
@@ -1130,9 +1163,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     setFkBackStack([]);
     setFkMatchedRowOrigIdx(null);
     setColWidths({});
-    setFrozenCols(0);
+    setFrozenCols([]);
     setHiddenCols([]);
-    setColVisOpen(false);
+    setHeaderContextMenu(null);
     setServerWhere("");
     setServerOrderBy("");
     setServerOrderDir("ASC");
@@ -1213,9 +1246,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       setGridFilter("");
       setSortCol(null);
       setColWidths({});
-      setFrozenCols(0);
+      setFrozenCols([]);
       setHiddenCols([]);
-      setColVisOpen(false);
+      setHeaderContextMenu(null);
       setInspectorRowOrigIdx(null);
       resetPendingEdits();
       setPreviewResult(located.data);
@@ -1305,7 +1338,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     setColWidths(prev.colWidths);
     setFrozenCols(prev.frozenCols);
     setHiddenCols(prev.hiddenCols);
-    setColVisOpen(false);
+    setHeaderContextMenu(null);
     setFkMatchedRowOrigIdx(null);
 
     const res = await loadObjectData(prev.obj, prev.page, {
@@ -1411,6 +1444,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       setQueryError(null);
       setCellSelection(null);
       setSortCol(null);
+      setQueryFrozenCols([]);
+      setQueryHiddenCols([]);
+      setHeaderContextMenu(null);
 
       let histQueryText = "";
       try {
@@ -1963,6 +1999,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   useEffect(() => {
     setCellSelection(null);
     setGridContextMenu(null);
+    setHeaderContextMenu(null);
   }, [activeView, resultFormat]);
 
   const copySelection = useCallback(
@@ -2024,14 +2061,37 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     [normSel, pushToast, t]
   );
 
-  // Keyboard shortcuts for Data Grid: Ctrl+C copy selection, Ctrl+A select all, Esc clear
+  const autoFitColumnWidth = useCallback(
+    (res: DbQueryResult, colName: string, origColIdx: number) => {
+      let maxChars = colName.length + 4;
+      const sample = res.rows.slice(0, 120);
+      for (const r of sample) {
+        const txt = formatCell(r[origColIdx]);
+        let len = 0;
+        for (let k = 0; k < Math.min(txt.length, 80); k++) {
+          len += txt.charCodeAt(k) > 255 ? 1.85 : 1;
+        }
+        if (len > maxChars) maxChars = len;
+      }
+      const computed = Math.min(
+        480,
+        Math.max(76, Math.round(maxChars * (gridFontPx * 0.65) + 28))
+      );
+      setColWidths((prev) => ({ ...prev, [colName]: computed }));
+    },
+    [gridFontPx]
+  );
+
+  // Keyboard shortcuts for Data Grid: Ctrl+C copy selection, Ctrl+A select all, Arrow navigation, Esc clear
   const handleGridKeyDown = (e: React.KeyboardEvent, res: DbQueryResult | null) => {
     if (!res || res.rows.length === 0 || res.columns.length === 0) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    const inEditor = tag === "INPUT" || tag === "TEXTAREA";
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "c" && normSel) {
+    if (!inEditor && mod && e.key.toLowerCase() === "c" && normSel) {
       e.preventDefault();
       void copySelection(res, "tsv");
-    } else if (mod && e.key.toLowerCase() === "a") {
+    } else if (!inEditor && mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       setCellSelection({
         startRow: 0,
@@ -2039,9 +2099,36 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         endRow: res.rows.length - 1,
         endCol: res.columns.length - 1,
       });
+    } else if (
+      !inEditor &&
+      (e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight")
+    ) {
+      e.preventDefault();
+      const curRow = cellSelection ? cellSelection.endRow : 0;
+      const curCol = cellSelection ? cellSelection.endCol : 0;
+      let nextRow = curRow;
+      let nextCol = curCol;
+      if (e.key === "ArrowUp") nextRow = Math.max(0, curRow - 1);
+      if (e.key === "ArrowDown") nextRow = Math.min(res.rows.length - 1, curRow + 1);
+      if (e.key === "ArrowLeft") nextCol = Math.max(0, curCol - 1);
+      if (e.key === "ArrowRight") nextCol = Math.min(res.columns.length - 1, curCol + 1);
+      if (e.shiftKey && cellSelection) {
+        setCellSelection({ ...cellSelection, endRow: nextRow, endCol: nextCol });
+      } else {
+        setCellSelection({
+          startRow: nextRow,
+          startCol: nextCol,
+          endRow: nextRow,
+          endCol: nextCol,
+        });
+      }
     } else if (e.key === "Escape") {
       setCellSelection(null);
       setGridContextMenu(null);
+      setHeaderContextMenu(null);
     }
   };
 
@@ -2231,11 +2318,19 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
     const editable = canEditSqlTable && res === previewResult;
     const isDataTab = res === previewResult;
-    const hiddenSet = isDataTab ? new Set(hiddenCols) : new Set<string>();
-    const visibleColEntries = res.columns
+    const curHiddenCols = isDataTab ? hiddenCols : queryHiddenCols;
+    const curFrozenCols = isDataTab ? frozenCols : queryFrozenCols;
+    const hiddenSet = new Set(curHiddenCols);
+    const allVisibleEntries = res.columns
       .map((name, origColIdx) => ({ name, origColIdx }))
       .filter((c) => !hiddenSet.has(c.name));
-    const effectiveFrozen = isDataTab ? Math.min(frozenCols, visibleColEntries.length) : 0;
+    const frozenEntries = curFrozenCols
+      .map((name) => allVisibleEntries.find((c) => c.name === name))
+      .filter((c): c is { name: string; origColIdx: number } => Boolean(c));
+    const frozenSet = new Set(frozenEntries.map((c) => c.name));
+    const unfrozenEntries = allVisibleEntries.filter((c) => !frozenSet.has(c.name));
+    const visibleColEntries = [...frozenEntries, ...unfrozenEntries];
+    const effectiveFrozen = frozenEntries.length;
 
     // Precompute sticky left offsets for frozen columns
     const ROW_NUM_W = 44;
@@ -2266,19 +2361,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
 
     const autoFitCol = (colName: string, origColIdx: number) => {
-      let maxChars = colName.length + 4;
-      const sample = res.rows.slice(0, 120);
-      for (const r of sample) {
-        const txt = formatCell(r[origColIdx]);
-        // Weight CJK chars slightly wider
-        let len = 0;
-        for (let k = 0; k < Math.min(txt.length, 80); k++) {
-          len += txt.charCodeAt(k) > 255 ? 1.85 : 1;
-        }
-        if (len > maxChars) maxChars = len;
-      }
-      const computed = Math.min(480, Math.max(76, Math.round(maxChars * (gridFontPx * 0.65) + 28)));
-      setColWidths((prev) => ({ ...prev, [colName]: computed }));
+      autoFitColumnWidth(res, colName, origColIdx);
     };
 
     const handleGridPaste = (e: React.ClipboardEvent) => {
@@ -2363,15 +2446,30 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           <thead className="sticky top-0 z-20 bg-sidebar text-text-secondary">
             <tr>
               <th
-                title={t("db.selectAll")}
+                title={`${t("db.selectAll")} · ${t("db.headerContextTip")}`}
                 onClick={() =>
                   setCellSelection({
                     startRow: 0,
                     startCol: 0,
                     endRow: Math.max(0, displayRes.rows.length - 1),
-                    endCol: Math.max(0, visibleColEntries.length - 1),
+                    endCol: Math.max(0, res.columns.length - 1),
                   })
                 }
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setGridContextMenu(null);
+                  setHeaderContextMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    isDataTab,
+                    colName: null,
+                    origColIdx: null,
+                    visIdx: null,
+                    allColumns: res.columns,
+                    visibleColNames: visibleColEntries.map((c) => c.name),
+                  });
+                }}
                 style={{
                   padding: `${cellPadY}px ${cellPadX}px`,
                   width: ROW_NUM_W,
@@ -2394,6 +2492,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                 return (
                   <th
                     key={col}
+                    title={`${col} · ${t("db.headerContextTip")}`}
                     onClick={() =>
                       setCellSelection({
                         startRow: 0,
@@ -2402,6 +2501,21 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         endCol: origColIdx,
                       })
                     }
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setGridContextMenu(null);
+                      setHeaderContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        isDataTab,
+                        colName: col,
+                        origColIdx,
+                        visIdx,
+                        allColumns: res.columns,
+                        visibleColNames: visibleColEntries.map((c) => c.name),
+                      });
+                    }}
                     style={{
                       padding: `${cellPadY}px ${cellPadX}px`,
                       width: customW,
@@ -2419,7 +2533,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1.5 pr-1">
-                      <span className="truncate">{col}</span>
+                      <span className="flex min-w-0 items-center gap-1">
+                        {isFrozen && <Pin className="h-3 w-3 shrink-0 text-accent" />}
+                        <span className="truncate">{col}</span>
+                      </span>
                       <button
                         type="button"
                         title={t("db.sortColTip")}
@@ -2555,17 +2672,28 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   }`}
                 >
                   <td
-                    onClick={() =>
+                    onClick={() => {
                       setCellSelection({
                         startRow: rIdx,
                         startCol: 0,
                         endRow: rIdx,
                         endCol: res.columns.length - 1,
-                      })
-                    }
+                      });
+                      if (res === previewResult && inspectorRowOrigIdx !== null) {
+                        setInspectorRowOrigIdx(origIdx);
+                      }
+                    }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
-                      if (res === previewResult) setInspectorRowOrigIdx(origIdx);
+                      if (res === previewResult) {
+                        setCellSelection({
+                          startRow: rIdx,
+                          startCol: 0,
+                          endRow: rIdx,
+                          endCol: res.columns.length - 1,
+                        });
+                        setInspectorRowOrigIdx(origIdx);
+                      }
                     }}
                     title={t("db.rowInspector")}
                     style={{
@@ -2588,6 +2716,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           title={t("db.rowInspector")}
                           onClick={(e) => {
                             e.stopPropagation();
+                            setCellSelection({
+                              startRow: rIdx,
+                              startCol: 0,
+                              endRow: rIdx,
+                              endCol: res.columns.length - 1,
+                            });
                             setInspectorRowOrigIdx(origIdx);
                           }}
                           className="hidden rounded-sm text-accent hover:text-accent-hover group-hover/rownum:inline-flex"
@@ -2641,6 +2775,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           if (e.button !== 0 || isEditingThis) return;
                           e.currentTarget.closest<HTMLElement>("[tabindex]")?.focus();
                           setGridContextMenu(null);
+                          setHeaderContextMenu(null);
                           if (e.shiftKey && cellSelection) {
                             setCellSelection({
                               ...cellSelection,
@@ -2656,15 +2791,22 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               endCol: cIdx,
                             });
                           }
+                          if (res === previewResult && inspectorRowOrigIdx !== null) {
+                            setInspectorRowOrigIdx(origIdx);
+                          }
                         }}
                         onMouseEnter={() => {
                           if (!isDraggingCellsRef.current) return;
                           setCellSelection((prev) =>
                             prev ? { ...prev, endRow: rIdx, endCol: cIdx } : prev
                           );
+                          if (res === previewResult && inspectorRowOrigIdx !== null) {
+                            setInspectorRowOrigIdx(origIdx);
+                          }
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
+                          setHeaderContextMenu(null);
                           if (!inSelection) {
                             setCellSelection({
                               startRow: rIdx,
@@ -2672,6 +2814,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               endRow: rIdx,
                               endCol: cIdx,
                             });
+                          }
+                          if (res === previewResult && inspectorRowOrigIdx !== null) {
+                            setInspectorRowOrigIdx(origIdx);
                           }
                           setGridContextMenu({ x: e.clientX, y: e.clientY });
                         }}
@@ -2812,6 +2957,203 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         </div>
       )}
 
+      {/* Right-click Context Menu for Table Column Header (Freeze / Hide Columns) */}
+      {headerContextMenu &&
+        (() => {
+          const menuFrozen = headerContextMenu.isDataTab ? frozenCols : queryFrozenCols;
+          const menuHidden = headerContextMenu.isDataTab ? hiddenCols : queryHiddenCols;
+          const setMenuFrozen = headerContextMenu.isDataTab ? setFrozenCols : setQueryFrozenCols;
+          const setMenuHidden = headerContextMenu.isDataTab ? setHiddenCols : setQueryHiddenCols;
+          const targetRes = headerContextMenu.isDataTab ? previewResult : queryResult;
+          const colName = headerContextMenu.colName;
+          const isColFrozen = colName !== null && menuFrozen.includes(colName);
+          const visibleCount = headerContextMenu.visibleColNames.length;
+          const effectiveMenuFrozenCount = headerContextMenu.visibleColNames.filter((n) =>
+            menuFrozen.includes(n)
+          ).length;
+          const hiddenInTable = menuHidden.filter((n) =>
+            headerContextMenu.allColumns.includes(n)
+          );
+          const menuLeft = Math.max(8, Math.min(headerContextMenu.x, window.innerWidth - 236));
+          const menuTop = Math.max(8, Math.min(headerContextMenu.y, window.innerHeight - 320));
+
+          return (
+            <div
+              style={{ left: menuLeft, top: menuTop }}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed z-[95] min-w-[216px] max-w-[260px] rounded-md border border-border bg-panel p-1 text-xs shadow-2xl"
+            >
+              {colName !== null && (
+                <div className="mb-1 flex items-center justify-between gap-2 border-b border-border/60 px-2.5 py-1">
+                  <span className="truncate font-mono text-[11px] font-semibold text-text-primary">
+                    {colName}
+                  </span>
+                  {isColFrozen && (
+                    <span className="shrink-0 rounded-sm bg-accent/15 px-1 py-0.5 text-[9.5px] font-medium text-accent">
+                      <Pin className="inline h-2.5 w-2.5" />
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {colName !== null && (
+                <>
+                  {isColFrozen ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuFrozen((prev) => prev.filter((c) => c !== colName));
+                        setHeaderContextMenu(null);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+                    >
+                      <PinOff className="h-3.5 w-3.5 text-warning" />
+                      <span>{t("db.unfreezeThisCol")}</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuFrozen((prev) =>
+                            prev.includes(colName) ? prev : [...prev, colName]
+                          );
+                          setHeaderContextMenu(null);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
+                      >
+                        <Pin className="h-3.5 w-3.5 text-accent" />
+                        <span>{t("db.freezeThisCol")}</span>
+                      </button>
+                      {headerContextMenu.visIdx !== null &&
+                        headerContextMenu.visIdx > effectiveMenuFrozenCount && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const upTo = headerContextMenu.visibleColNames.slice(
+                                0,
+                                headerContextMenu.visIdx! + 1
+                              );
+                              setMenuFrozen(upTo);
+                              setHeaderContextMenu(null);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-secondary hover:bg-hover hover:text-text-primary"
+                          >
+                            <Pin className="h-3.5 w-3.5 text-accent/80" />
+                            <span>
+                              {t("db.freezeUpToCol", {
+                                count: headerContextMenu.visIdx + 1,
+                              })}
+                            </span>
+                          </button>
+                        )}
+                    </>
+                  )}
+                </>
+              )}
+
+              {effectiveMenuFrozenCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuFrozen([]);
+                    setHeaderContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-secondary hover:bg-hover hover:text-text-primary"
+                >
+                  <PinOff className="h-3.5 w-3.5 text-text-muted" />
+                  <span>{t("db.unfreezeAllCols", { count: effectiveMenuFrozenCount })}</span>
+                </button>
+              )}
+
+              {(colName !== null || effectiveMenuFrozenCount > 0) &&
+                (colName !== null || hiddenInTable.length > 0) && (
+                  <div className="my-1 h-px bg-border" />
+                )}
+
+              {colName !== null && (
+                <button
+                  type="button"
+                  disabled={visibleCount <= 1}
+                  onClick={() => {
+                    if (visibleCount <= 1) return;
+                    setMenuFrozen((prev) => prev.filter((c) => c !== colName));
+                    setMenuHidden((prev) =>
+                      prev.includes(colName) ? prev : [...prev, colName]
+                    );
+                    setHeaderContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <EyeOff className="h-3.5 w-3.5 text-text-secondary" />
+                  <span>{t("db.hideThisCol")}</span>
+                </button>
+              )}
+
+              {hiddenInTable.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuHidden([]);
+                      setHeaderContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-accent hover:bg-hover"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>{t("db.showAllCols", { count: hiddenInTable.length })}</span>
+                  </button>
+                  <div className="mt-1 border-t border-border/60 pt-1">
+                    <div className="px-2.5 py-0.5 text-[10px] font-medium text-text-muted">
+                      {t("db.hiddenColsList")}
+                    </div>
+                    <div className="max-h-36 overflow-y-auto">
+                      {hiddenInTable.map((hCol) => (
+                        <button
+                          key={hCol}
+                          type="button"
+                          onClick={() => {
+                            setMenuHidden((prev) => prev.filter((c) => c !== hCol));
+                            setHeaderContextMenu(null);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1 text-left font-mono text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
+                        >
+                          <Eye className="h-3 w-3 shrink-0 text-text-muted" />
+                          <span className="truncate">{hCol}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {colName !== null && headerContextMenu.origColIdx !== null && targetRes && (
+                <>
+                  <div className="my-1 h-px bg-border" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      autoFitColumnWidth(targetRes, colName, headerContextMenu.origColIdx!);
+                      setHeaderContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-secondary hover:bg-hover hover:text-text-primary"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                    <span>{t("db.autoFitCol")}</span>
+                  </button>
+                </>
+              )}
+
+              {colName === null && effectiveMenuFrozenCount === 0 && hiddenInTable.length === 0 && (
+                <div className="px-2.5 py-1.5 text-[11px] text-text-muted">
+                  {t("db.headerContextTip")}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
       {/* Right-click Context Menu for Selected Cells */}
       {gridContextMenu && activeGridResult && (
         <div
@@ -2907,6 +3249,76 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               <span>SSH</span>
             </span>
           )}
+          {dbTab.state === "connected" &&
+            dbTab.tlsInfo &&
+            dbTab.tlsInfo.state !== "not_applicable" &&
+            (() => {
+              const tls = dbTab.tlsInfo!;
+              const cipherSummary = [tls.protocolVersion, tls.cipher].filter(Boolean).join(" · ");
+              const tooltipParts = [
+                `${t("db.tlsConfiguredMode")}: ${formatSslModeShort(tls.configuredMode)}`,
+                `${t("db.tlsEffectiveMode")}: ${formatSslModeShort(tls.effectiveMode)}`,
+                cipherSummary ? `${t("db.tlsProtocolCipher")}: ${cipherSummary}` : null,
+                tls.note ?? null,
+              ].filter(Boolean);
+              const tip = tooltipParts.join("\n");
+
+              if (tls.state === "encrypted") {
+                return (
+                  <span
+                    title={tip}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-success/15 px-1.5 py-0.5 text-[10px] font-medium text-success"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>{tls.protocolVersion || "TLS"}</span>
+                  </span>
+                );
+              }
+              if (tls.state === "temporary_override") {
+                return (
+                  <span
+                    title={tip}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>
+                      {tls.active ? t("db.tlsStatusTempTls") : t("db.tlsStatusTempPlaintext")}
+                    </span>
+                  </span>
+                );
+              }
+              if (tls.state === "downgraded_plaintext") {
+                return (
+                  <span
+                    title={tip}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>{t("db.tlsStatusDowngraded")}</span>
+                  </span>
+                );
+              }
+              if (tls.state === "unknown") {
+                return (
+                  <span
+                    title={tip}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-panel px-1.5 py-0.5 text-[10px] font-medium text-text-muted"
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>{t("db.tlsStatusUnknown")}</span>
+                  </span>
+                );
+              }
+              return (
+                <span
+                  title={tip}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-sm bg-panel px-1.5 py-0.5 text-[10px] font-medium text-text-muted"
+                >
+                  <ShieldOff className="h-3 w-3" />
+                  <span>{t("db.tlsStatusPlaintext")}</span>
+                </span>
+              );
+            })()}
           <span className="hidden truncate font-mono text-[11px] text-text-muted md:inline">
             {dbTab.engine === "sqlite" ? dbTab.filePath : `${dbTab.host}:${dbTab.port}`}
           </span>
@@ -3032,40 +3444,104 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               <div className="max-w-lg select-text break-all rounded-md border border-error/40 bg-error/10 px-4 py-2.5 font-mono text-xs text-error">
                 {dbTab.errorMessage || t("conn.disconnected")}
               </div>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void reconnectDbTab(tabId)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-hover"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  {t("common.reconnect")}
-                </button>
-                {/tls|ssl/i.test(dbTab.errorMessage || "") && (
-                  <button
-                    type="button"
-                    onClick={() => void reconnectDbTab(tabId, { disableTls: true })}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-warning/60 bg-warning/15 px-3.5 py-1.5 font-medium text-warning hover:bg-warning/25"
-                  >
-                    {t("db.retryWithoutTls")}
-                  </button>
-                )}
-                {!dbTab.dbId.startsWith("quick-") && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const saved = useAppStore
-                        .getState()
-                        .dbConnections.find((c) => c.id === dbTab.dbId);
-                      if (saved) openDbModal(saved);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 font-medium text-text-primary hover:bg-hover"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                    {t("db.editConnSettings")}
-                  </button>
-                )}
-              </div>
+              {(() => {
+                const errKind = dbTab.tlsErrorKind ?? classifyDbTlsError(dbTab.errorMessage);
+                const isSavedConn = !dbTab.dbId.startsWith("quick-");
+                const policy = getTlsRecoveryPolicy(errKind, isSavedConn, isSql);
+                return (
+                  <>
+                    {errKind === "certificate_invalid" && (
+                      <div className="flex max-w-lg items-start gap-2 rounded-md border border-warning/50 bg-warning/10 px-3.5 py-2 text-left text-xs text-warning">
+                        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{t("db.tlsCertWarning")}</span>
+                      </div>
+                    )}
+                    {errKind === "handshake_failed" && (
+                      <div className="flex max-w-lg items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3.5 py-2 text-left text-xs text-warning">
+                        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{t("db.tlsHandshakeWarning")}</span>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void reconnectDbTab(tabId)}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-hover"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {t("common.reconnect")}
+                      </button>
+                      {policy.allowTemporaryRelaxedTls && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void reconnectDbTab(tabId, {
+                              overrideSslMode: "required",
+                              persistSslMode: false,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-md border border-warning/60 bg-warning/15 px-3.5 py-1.5 font-medium text-warning hover:bg-warning/25"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          {t("db.retryRelaxedTlsOnce")}
+                        </button>
+                      )}
+                      {policy.allowTemporaryPlaintext && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void reconnectDbTab(tabId, {
+                              overrideSslMode: "disabled",
+                              persistSslMode: false,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-md border border-warning/60 bg-warning/15 px-3.5 py-1.5 font-medium text-warning hover:bg-warning/25"
+                        >
+                          <ShieldOff className="h-3.5 w-3.5" />
+                          {t("db.retryWithoutTls")}
+                        </button>
+                      )}
+                      {policy.allowPermanentDisable && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openConfirmDialog({
+                              title: t("db.retryWithoutTlsPermanentTitle"),
+                              message: t("db.retryWithoutTlsPermanentMsg"),
+                              confirmLabel: t("db.retryWithoutTlsPermanent"),
+                              tone: "warning",
+                              onConfirm: async () => {
+                                await reconnectDbTab(tabId, {
+                                  overrideSslMode: "disabled",
+                                  persistSslMode: true,
+                                });
+                              },
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 font-medium text-text-secondary hover:bg-hover hover:text-error"
+                        >
+                          {t("db.retryWithoutTlsPermanent")}
+                        </button>
+                      )}
+                      {isSavedConn && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const saved = useAppStore
+                              .getState()
+                              .dbConnections.find((c) => c.id === dbTab.dbId);
+                            if (saved) openDbModal(saved);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 font-medium text-text-primary hover:bg-hover"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          {t("db.editConnSettings")}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
             </>
           )}
         </div>
@@ -3818,95 +4294,6 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                 className="h-6 w-28 rounded-sm border border-border bg-app pl-5 pr-1.5 text-[11px] text-text-primary placeholder:text-text-muted focus:w-40 focus:border-accent focus:outline-none"
                               />
                             </div>
-                            {/* Freeze First N Columns */}
-                            <div
-                              title={t("db.freezeColsTip")}
-                              className="inline-flex h-6 items-center gap-1 rounded-sm border border-border bg-app px-1.5 text-[10.5px] text-text-secondary"
-                            >
-                              <Pin className={`h-3 w-3 ${frozenCols > 0 ? "text-accent" : "text-text-muted"}`} />
-                              <select
-                                value={frozenCols}
-                                onChange={(e) => setFrozenCols(Number(e.target.value) || 0)}
-                                className="bg-transparent font-mono text-[10.5px] text-text-primary focus:outline-none"
-                              >
-                                <option value={0}>{t("db.freezeNone")}</option>
-                                <option value={1}>1 {t("db.colShort")}</option>
-                                <option value={2}>2 {t("db.colShort")}</option>
-                                <option value={3}>3 {t("db.colShort")}</option>
-                              </select>
-                            </div>
-                            {/* Column Visibility Picker */}
-                            <div className="relative">
-                              <button
-                                type="button"
-                                title={t("db.colVisibilityTip")}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setColVisOpen((v) => !v);
-                                }}
-                                className={`inline-flex h-6 items-center gap-1 rounded-sm border px-2 text-[11px] ${
-                                  hiddenCols.length > 0
-                                    ? "border-accent bg-accent/15 text-accent"
-                                    : "border-border bg-app text-text-secondary hover:bg-hover hover:text-text-primary"
-                                }`}
-                              >
-                                <Columns3 className="h-3 w-3" />
-                                {hiddenCols.length > 0 && (
-                                  <span className="font-mono text-[10px]">
-                                    {previewResult.columns.length - hiddenCols.length}/
-                                    {previewResult.columns.length}
-                                  </span>
-                                )}
-                              </button>
-                              {colVisOpen && (
-                                <div
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="absolute right-0 top-full z-40 mt-1 w-56 rounded-md border border-border bg-panel p-2 text-xs shadow-2xl"
-                                >
-                                  <div className="mb-1.5 flex items-center justify-between border-b border-border/60 pb-1 text-[11px]">
-                                    <span className="font-semibold text-text-primary">
-                                      {t("db.colVisibilityTip")}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setHiddenCols([])}
-                                      className="text-[10.5px] text-accent hover:underline"
-                                    >
-                                      {t("common.reset")}
-                                    </button>
-                                  </div>
-                                  <div className="max-h-56 space-y-1 overflow-y-auto">
-                                    {previewResult.columns.map((cName) => {
-                                      const visible = !hiddenCols.includes(cName);
-                                      return (
-                                        <label
-                                          key={cName}
-                                          className="flex cursor-pointer items-center gap-2 rounded-sm px-1.5 py-0.5 hover:bg-hover"
-                                        >
-                                          <input
-                                            type="checkbox"
-                                            checked={visible}
-                                            onChange={() => {
-                                              setHiddenCols((prev) =>
-                                                prev.includes(cName)
-                                                  ? prev.filter((x) => x !== cName)
-                                                  : prev.length < previewResult.columns.length - 1
-                                                    ? [...prev, cName]
-                                                    : prev
-                                              );
-                                            }}
-                                            className="accent-accent"
-                                          />
-                                          <span className="truncate font-mono text-[11px] text-text-primary">
-                                            {cName}
-                                          </span>
-                                        </label>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
                           </>
                         )}
                         {canEditSqlTable && resultFormat === "table" && previewResult && (
@@ -3963,10 +4350,20 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               if (inspectorRowOrigIdx !== null) {
                                 setInspectorRowOrigIdx(null);
                               } else {
-                                const firstSelRow = normSel
-                                  ? (displayedOrigIdxsRef.current[normSel.minR] ?? 0)
-                                  : (displayedOrigIdxsRef.current[0] ?? 0);
-                                setInspectorRowOrigIdx(firstSelRow);
+                                const origList = displayedOrigIdxsRef.current;
+                                const displayIdx = cellSelection
+                                  ? Math.max(0, Math.min(cellSelection.endRow, Math.max(0, origList.length - 1)))
+                                  : 0;
+                                const targetOrigIdx = origList[displayIdx] ?? 0;
+                                if (!cellSelection && previewResult.columns.length > 0) {
+                                  setCellSelection({
+                                    startRow: displayIdx,
+                                    startCol: 0,
+                                    endRow: displayIdx,
+                                    endCol: previewResult.columns.length - 1,
+                                  });
+                                }
+                                setInspectorRowOrigIdx(targetOrigIdx);
                               }
                             }}
                             className={`inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-[11px] ${
@@ -4222,6 +4619,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         previewResult.rows[inspectorRowOrigIdx] && (
                           <Suspense fallback={null}>
                             <DbRowInspectorDrawer
+                              key={`${selectedObj?.name ?? ""}-${page}-${inspectorRowOrigIdx}`}
                               open={true}
                               onClose={() => setInspectorRowOrigIdx(null)}
                               rowIndexLabel={page * pageSize + inspectorRowOrigIdx + 1}

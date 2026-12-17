@@ -5,11 +5,13 @@ import {
   Pencil,
   RefreshCw,
   Route,
+  ShieldAlert,
   ShieldCheck,
   ShieldOff,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
 import { getDbEngineMeta } from "../../lib/dbEngines";
+import { formatSslModeShort } from "../../lib/dbTls";
 import { getEnvMeta } from "../../lib/safety";
 import { useAppStore } from "../../store/useAppStore";
 
@@ -94,20 +96,82 @@ export const DbInfoSidePanel: React.FC = () => {
               <dd className="col-span-2 font-mono text-text-primary">
                 {savedConn.username || "-"}
               </dd>
+            </>
+          )}
+
+          {!isFileBased && (
+            <>
               <dt className="text-text-muted">TLS / SSL</dt>
-              <dd className="col-span-2 flex items-center gap-1 text-text-primary">
-                {savedConn.useTls ? (
+              <dd className="col-span-2 flex flex-wrap items-center gap-1 text-text-primary">
+                {dbTab.tlsInfo ? (
+                  dbTab.tlsInfo.state === "encrypted" ? (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-success" />
+                      <span className="font-medium text-success">{t("db.tlsStatusEncrypted")}</span>
+                    </>
+                  ) : dbTab.tlsInfo.state === "temporary_override" ? (
+                    <>
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" />
+                      <span className="font-medium text-warning">
+                        {dbTab.tlsInfo.active
+                          ? t("db.tlsStatusTempTls")
+                          : t("db.tlsStatusTempPlaintext")}
+                      </span>
+                    </>
+                  ) : dbTab.tlsInfo.state === "downgraded_plaintext" ? (
+                    <>
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" />
+                      <span className="font-medium text-warning">{t("db.tlsStatusDowngraded")}</span>
+                    </>
+                  ) : dbTab.tlsInfo.state === "unknown" ? (
+                    <>
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                      <span className="text-text-muted">{t("db.tlsStatusUnknown")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                      <span className="text-text-muted">{t("db.tlsStatusPlaintext")}</span>
+                    </>
+                  )
+                ) : savedConn ? (
                   <>
-                    <ShieldCheck className="h-3.5 w-3.5 text-success" />
-                    <span>{t("common.enabled")}</span>
+                    <ShieldOff className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                    <span className="text-text-muted">
+                      {formatSslModeShort(
+                        savedConn.sslMode ?? (savedConn.useTls ? "required" : "disabled")
+                      )}
+                    </span>
                   </>
                 ) : (
-                  <>
-                    <ShieldOff className="h-3.5 w-3.5 text-text-muted" />
-                    <span className="text-text-muted">{t("common.disabled")}</span>
-                  </>
+                  <span className="text-text-muted">-</span>
                 )}
               </dd>
+
+              {dbTab.tlsInfo && dbTab.tlsInfo.state !== "not_applicable" && (
+                <>
+                  <dt className="text-text-muted">{t("db.tlsConfiguredMode")}</dt>
+                  <dd className="col-span-2 font-mono text-text-secondary">
+                    {formatSslModeShort(dbTab.tlsInfo.configuredMode)}
+                    {dbTab.tlsInfo.effectiveMode !== dbTab.tlsInfo.configuredMode && (
+                      <span className="ml-1 text-warning">
+                        → {formatSslModeShort(dbTab.tlsInfo.effectiveMode)}
+                      </span>
+                    )}
+                  </dd>
+
+                  {(dbTab.tlsInfo.protocolVersion || dbTab.tlsInfo.cipher) && (
+                    <>
+                      <dt className="text-text-muted">{t("db.tlsProtocolCipher")}</dt>
+                      <dd className="col-span-2 break-all font-mono text-[0.65rem] text-text-secondary">
+                        {[dbTab.tlsInfo.protocolVersion, dbTab.tlsInfo.cipher]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </dd>
+                    </>
+                  )}
+                </>
+              )}
             </>
           )}
 
@@ -146,6 +210,26 @@ export const DbInfoSidePanel: React.FC = () => {
             </>
           )}
         </dl>
+
+        {dbTab.tlsInfo?.temporaryOverride && (
+          <div className="space-y-1.5 rounded-sm border border-warning/40 bg-warning/10 px-2 py-1.5 text-[0.6875rem] text-warning">
+            <div>{t("db.tlsTempOverrideNotice")}</div>
+            <button
+              type="button"
+              onClick={() => void reconnectDbTab(activeTab.id)}
+              className="inline-flex items-center gap-1 rounded-sm bg-warning/20 px-2 py-0.5 text-[0.65rem] font-medium text-warning hover:bg-warning/30"
+            >
+              <RefreshCw className="h-3 w-3" />
+              {t("db.tlsReconnectSavedPolicy")}
+            </button>
+          </div>
+        )}
+
+        {dbTab.tlsInfo?.state === "downgraded_plaintext" && (
+          <div className="rounded-sm border border-warning/40 bg-warning/10 px-2 py-1.5 text-[0.6875rem] text-warning">
+            {t("db.tlsDowngradedNotice")}
+          </div>
+        )}
 
         {dbTab.errorMessage && (
           <div className="rounded-sm bg-error/10 px-2 py-1.5 text-[0.6875rem] text-error">

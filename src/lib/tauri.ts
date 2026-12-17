@@ -221,17 +221,23 @@ export const api = {
   deleteDbConnection: (id: string) => invoke<void>("delete_db_connection", { id }),
   testDbConnection: (connection: DbConnection, secrets?: DbSecretInput) =>
     invoke<DbTestResult>("test_db_connection", { connection, secrets: secrets ?? null }),
-  connectDb: (runtimeId: string, dbId: string) =>
-    invoke<DbConnectResponse>("connect_db", { runtimeId, dbId }),
+  connectDb: (runtimeId: string, dbId: string, sslModeOverride?: import("../types").DbSslMode | null) =>
+    invoke<DbConnectResponse>("connect_db", {
+      runtimeId,
+      dbId,
+      sslModeOverride: sslModeOverride ?? null,
+    }),
   quickConnectDb: (
     runtimeId: string,
     connection: DbConnection,
-    secrets?: DbSecretInput | null
+    secrets?: DbSecretInput | null,
+    sslModeOverride?: import("../types").DbSslMode | null
   ) =>
     invoke<DbConnectResponse>("quick_connect_db", {
       runtimeId,
       connection,
       secrets: secrets ?? null,
+      sslModeOverride: sslModeOverride ?? null,
     }),
   disconnectDb: (runtimeId: string) => invoke<void>("disconnect_db", { runtimeId }),
   dbListNamespaces: (runtimeId: string) =>

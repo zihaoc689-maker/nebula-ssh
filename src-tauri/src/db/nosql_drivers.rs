@@ -5,11 +5,14 @@ use futures_util::TryStreamExt;
 use mongodb::options::{ClientOptions, Credential, FindOptions};
 use serde_json::{json, Value};
 
-use crate::db::sql_drivers::build_http_client;
+use crate::db::sql_drivers::{
+    build_http_client, build_static_tls_info, classify_tls_error_message,
+    resolve_effective_ssl_mode,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbTestResult,
-    RedisKeyDetail,
+    DbColumnInfo, DbConnection, DbNamespace, DbObjectItem, DbQueryResult, DbSslMode, DbTestResult,
+    DbTlsErrorKind, RedisKeyDetail,
 };
 
 // ==================== Redis ====================
@@ -120,8 +123,13 @@ pub fn redis_value_to_json(val: redis::Value) -> Value {
     }
 }
 
-pub async fn test_redis(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_redis(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     let client = match build_redis_client(conn, password) {
         Ok(c) => c,
         Err(e) => {
@@ -130,6 +138,8 @@ pub async fn test_redis(conn: &DbConnection, password: Option<&str>) -> DbTestRe
                 latency_ms: 0,
                 server_version: None,
                 message: e.to_string(),
+                tls_info: None,
+                tls_error_kind: None,
             }
         }
     };
@@ -158,26 +168,58 @@ pub async fn test_redis(conn: &DbConnection, password: Option<&str>) -> DbTestRe
                         ms,
                         version.unwrap_or_else(|| "PONG".to_string())
                     ),
+                    tls_info: Some(build_static_tls_info(
+                        mode,
+                        if conn.use_tls { DbSslMode::Required } else { DbSslMode::Disabled },
+                        conn.use_tls,
+                        false,
+                        via_ssh_tunnel,
+                        false,
+                        None,
+                    )),
+                    tls_error_kind: None,
                 },
-                Err(e) => DbTestResult {
-                    ok: false,
-                    latency_ms: ms,
-                    server_version: None,
-                    message: e.to_string(),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let kind = classify_tls_error_message(&msg, false);
+                    DbTestResult {
+                        ok: false,
+                        latency_ms: ms,
+                        server_version: None,
+                        message: msg,
+                        tls_info: None,
+                        tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                            None
+                        } else {
+                            Some(kind)
+                        },
+                    }
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
                 },
             }
         }
-        Ok(Err(e)) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
         Err(_) => DbTestResult {
             ok: false,
             latency_ms: start.elapsed().as_millis() as u64,
             server_version: None,
             message: "Redis connection timed out".to_string(),
+            tls_info: None,
+            tls_error_kind: None,
         },
     }
 }
@@ -660,8 +702,13 @@ pub async fn connect_mongo_client(
         .map_err(|e| AppError::Db(format!("MongoDB client error: {}", e)))
 }
 
-pub async fn test_mongo(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_mongo(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     match connect_mongo_client(conn, password).await {
         Ok(client) => {
             let db_name = if conn.database.trim().is_empty() {
@@ -687,21 +734,51 @@ pub async fn test_mongo(conn: &DbConnection, password: Option<&str>) -> DbTestRe
                         ms,
                         build.unwrap_or_else(|| "MongoDB".to_string())
                     ),
+                    tls_info: Some(build_static_tls_info(
+                        mode,
+                        if conn.use_tls { DbSslMode::Required } else { DbSslMode::Disabled },
+                        conn.use_tls,
+                        false,
+                        via_ssh_tunnel,
+                        false,
+                        None,
+                    )),
+                    tls_error_kind: None,
                 },
-                Err(e) => DbTestResult {
-                    ok: false,
-                    latency_ms: ms,
-                    server_version: None,
-                    message: e.to_string(),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let kind = classify_tls_error_message(&msg, false);
+                    DbTestResult {
+                        ok: false,
+                        latency_ms: ms,
+                        server_version: None,
+                        message: msg,
+                        tls_info: None,
+                        tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                            None
+                        } else {
+                            Some(kind)
+                        },
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
                 },
             }
         }
-        Err(e) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
     }
 }
 
@@ -1005,8 +1082,13 @@ pub async fn es_send_request(
     })
 }
 
-pub async fn test_es(conn: &DbConnection, password: Option<&str>) -> DbTestResult {
+pub async fn test_es(
+    conn: &DbConnection,
+    password: Option<&str>,
+    via_ssh_tunnel: bool,
+) -> DbTestResult {
     let start = Instant::now();
+    let mode = resolve_effective_ssl_mode(conn);
     let client = match build_http_client(12) {
         Ok(c) => c,
         Err(e) => {
@@ -1015,10 +1097,13 @@ pub async fn test_es(conn: &DbConnection, password: Option<&str>) -> DbTestResul
                 latency_ms: 0,
                 server_version: None,
                 message: e.to_string(),
+                tls_info: None,
+                tls_error_kind: None,
             }
         }
     };
     let base = es_base_url(conn);
+    let is_https = base.starts_with("https://");
     match es_send_request(&client, &base, &conn.username, password, "GET", "/", None).await {
         Ok(res) => {
             let ver = res
@@ -1038,14 +1123,34 @@ pub async fn test_es(conn: &DbConnection, password: Option<&str>) -> DbTestResul
                     ms,
                     ver.unwrap_or_else(|| "Elasticsearch".to_string())
                 ),
+                tls_info: Some(build_static_tls_info(
+                    mode,
+                    if is_https { DbSslMode::Required } else { DbSslMode::Disabled },
+                    is_https,
+                    false,
+                    via_ssh_tunnel,
+                    false,
+                    None,
+                )),
+                tls_error_kind: None,
             }
         }
-        Err(e) => DbTestResult {
-            ok: false,
-            latency_ms: start.elapsed().as_millis() as u64,
-            server_version: None,
-            message: e.to_string(),
-        },
+        Err(e) => {
+            let msg = e.to_string();
+            let kind = classify_tls_error_message(&msg, false);
+            DbTestResult {
+                ok: false,
+                latency_ms: start.elapsed().as_millis() as u64,
+                server_version: None,
+                message: msg,
+                tls_info: None,
+                tls_error_kind: if kind == DbTlsErrorKind::NotTls {
+                    None
+                } else {
+                    Some(kind)
+                },
+            }
+        }
     }
 }
 
