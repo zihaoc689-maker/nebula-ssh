@@ -5,20 +5,21 @@ use std::time::Instant;
 use futures_util::TryStreamExt;
 use mongodb::bson::{self, doc, Document};
 use mongodb::options::FindOptions;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::{Column, Executor, MySqlPool, PgPool, Row, TypeInfo, ValueRef};
 use tokio::sync::Mutex;
 
 use crate::db::nosql_drivers::redis_value_to_json;
 use crate::db::sql_drivers::{
-    mysql_describe_object, mysql_execute_query, mysql_list_objects, pg_describe_object,
-    pg_execute_query, pg_list_objects, quote_mysql_ident, quote_mysql_str, quote_pg_ident,
-    sqlite_describe_object, sqlite_execute_query, sqlite_list_objects,
+    mysql_describe_object, mysql_execute_query, mysql_execute_query_on_conn, mysql_list_objects,
+    pg_describe_object, pg_execute_query, pg_execute_query_on_conn, pg_list_objects,
+    quote_mysql_ident, quote_mysql_str, quote_pg_ident, sqlite_describe_object,
+    sqlite_execute_query, sqlite_list_objects,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    DbColumnInfo, DbErDiagram, DbErTableNode, DbForeignKeyInfo, DbIndexInfo, DbQueryResult,
-    DbRoutineItem, DbSearchHit, DbTableMetadata, MongoIndexInfo,
+    DbColumnInfo, DbDumpResult, DbDumpTableStat, DbErDiagram, DbErTableNode, DbForeignKeyInfo,
+    DbIndexInfo, DbQueryResult, DbRoutineItem, DbSearchHit, DbTableMetadata, MongoIndexInfo,
 };
 
 fn mysql_str(r: &sqlx::mysql::MySqlRow, idx: usize) -> String {
@@ -68,7 +69,10 @@ pub async fn mysql_table_metadata(
         quote_mysql_str(namespace),
         quote_mysql_str(table)
     );
-    let idx_rows = pool.fetch_all(idx_sql.as_str()).await.unwrap_or_default();
+    let idx_rows = sqlx::raw_sql(sqlx::AssertSqlSafe(idx_sql))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
 
     let mut idx_map: BTreeMap<String, DbIndexInfo> = BTreeMap::new();
     for r in idx_rows {
@@ -109,7 +113,10 @@ pub async fn mysql_table_metadata(
         quote_mysql_str(namespace),
         quote_mysql_str(table)
     );
-    let fk_rows = pool.fetch_all(fk_sql.as_str()).await.unwrap_or_default();
+    let fk_rows = sqlx::raw_sql(sqlx::AssertSqlSafe(fk_sql))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
 
     let foreign_keys = fk_rows
         .into_iter()
@@ -353,8 +360,8 @@ pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<Db
          ORDER BY TABLE_NAME, ORDINAL_POSITION",
         quote_mysql_str(namespace)
     );
-    let col_rows = pool
-        .fetch_all(col_sql.as_str())
+    let col_rows = sqlx::raw_sql(sqlx::AssertSqlSafe(col_sql))
+        .fetch_all(pool)
         .await
         .map_err(|e| AppError::Db(e.to_string()))?;
 
@@ -382,7 +389,10 @@ pub async fn mysql_er_diagram(pool: &MySqlPool, namespace: &str) -> AppResult<Db
          ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION",
         quote_mysql_str(namespace)
     );
-    let fk_rows = pool.fetch_all(fk_sql.as_str()).await.unwrap_or_default();
+    let fk_rows = sqlx::raw_sql(sqlx::AssertSqlSafe(fk_sql))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
 
     let relations = fk_rows
         .into_iter()
@@ -456,7 +466,7 @@ pub async fn mysql_list_routines(
          FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = {} ORDER BY ROUTINE_NAME",
         quote_mysql_str(namespace)
     );
-    if let Ok(rows) = pool.fetch_all(rtn_sql.as_str()).await {
+    if let Ok(rows) = sqlx::raw_sql(sqlx::AssertSqlSafe(rtn_sql)).fetch_all(pool).await {
         for r in rows {
             let name = mysql_str(&r, 0);
             let kind = mysql_str(&r, 1).to_ascii_lowercase();
@@ -477,7 +487,7 @@ pub async fn mysql_list_routines(
          WHERE TRIGGER_SCHEMA = {} ORDER BY TRIGGER_NAME",
         quote_mysql_str(namespace)
     );
-    if let Ok(rows) = pool.fetch_all(trig_sql.as_str()).await {
+    if let Ok(rows) = sqlx::raw_sql(sqlx::AssertSqlSafe(trig_sql)).fetch_all(pool).await {
         for r in rows {
             out.push(DbRoutineItem {
                 name: mysql_str(&r, 0),
@@ -650,44 +660,379 @@ pub async fn sqlite_routine_definition(
     Ok(sql)
 }
 
-// ==================== Logical SQL Dump ====================
+// ==================== Logical SQL Dump (Snapshot-Consistent & Type-Faithful) ====================
 
-fn sql_literal(val: &Value) -> String {
-    match val {
-        Value::Null => "NULL".into(),
-        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        other => format!("'{}'", other.to_string().replace('\'', "''")),
+const DUMP_INSERT_BATCH_SIZE: usize = 200;
+
+fn encode_hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+fn quote_mysql_dump_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{001a}' => out.push_str("\\Z"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn quote_pg_dump_string(s: &str) -> String {
+    if s.contains('\\') || s.contains('\n') || s.contains('\r') || s.contains('\t') {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push_str("E'");
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("''"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
     }
 }
 
-fn append_insert_batches(
-    out: &mut String,
-    qualified_table: &str,
-    columns: &[String],
-    rows: &[Vec<Value>],
-    quote_fn: fn(&str) -> String,
-) {
-    if columns.is_empty() || rows.is_empty() {
-        return;
+fn sqlite_value_ref_to_sql_literal(v: rusqlite::types::ValueRef<'_>) -> String {
+    match v {
+        rusqlite::types::ValueRef::Null => "NULL".to_string(),
+        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+        rusqlite::types::ValueRef::Real(f) => {
+            if f.is_finite() {
+                let s = format!("{}", f);
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    format!("{}.0", s)
+                } else {
+                    s
+                }
+            } else {
+                "NULL".to_string()
+            }
+        }
+        rusqlite::types::ValueRef::Text(bytes) => {
+            if bytes.contains(&0) {
+                format!("CAST(X'{}' AS TEXT)", encode_hex_upper(bytes))
+            } else {
+                let text = String::from_utf8_lossy(bytes);
+                format!("'{}'", text.replace('\'', "''"))
+            }
+        }
+        rusqlite::types::ValueRef::Blob(bytes) => {
+            format!("X'{}'", encode_hex_upper(bytes))
+        }
     }
-    let col_list = columns.iter().map(|c| quote_fn(c)).collect::<Vec<_>>().join(", ");
-    for chunk in rows.chunks(100) {
-        out.push_str(&format!("INSERT INTO {} ({}) VALUES\n", qualified_table, col_list));
-        for (i, row) in chunk.iter().enumerate() {
-            let vals = (0..columns.len())
-                .map(|c| sql_literal(row.get(c).unwrap_or(&Value::Null)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "  ({}){}\n",
-                vals,
-                if i + 1 == chunk.len() { ";" } else { "," }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MysqlDumpColKind {
+    Auto,
+    UnquotedNumeric,
+    QuotedString,
+    BinaryHex,
+}
+
+fn mysql_row_cell_to_sql_literal(
+    row: &sqlx::mysql::MySqlRow,
+    idx: usize,
+    kind: MysqlDumpColKind,
+    col_name: &str,
+) -> AppResult<String> {
+    if let Ok(raw) = row.try_get_raw(idx) {
+        if raw.is_null() {
+            return Ok("NULL".to_string());
+        }
+    }
+    let tn = row.column(idx).type_info().name().to_ascii_uppercase();
+
+    if matches!(kind, MysqlDumpColKind::UnquotedNumeric) {
+        if let Ok(s) = row.try_get::<String, _>(idx) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = row.try_get::<u64, _>(idx) {
+            return Ok(v.to_string());
+        }
+        if let Ok(v) = row.try_get::<i64, _>(idx) {
+            return Ok(v.to_string());
+        }
+    }
+
+    if matches!(kind, MysqlDumpColKind::QuotedString) {
+        if let Ok(s) = row.try_get::<String, _>(idx) {
+            return Ok(quote_mysql_dump_string(&s));
+        }
+    }
+
+    if matches!(kind, MysqlDumpColKind::BinaryHex)
+        || matches!(
+            tn.as_str(),
+            "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BIT"
+        )
+    {
+        if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+            return Ok(format!("X'{}'", encode_hex_upper(&bytes)));
+        }
+        if let Ok(v) = row.try_get::<u64, _>(idx) {
+            return Ok(v.to_string());
+        }
+    }
+
+    if tn.contains("INT") || tn == "YEAR" {
+        if tn.contains("UNSIGNED") {
+            if let Ok(v) = row.try_get::<u64, _>(idx) {
+                return Ok(v.to_string());
+            }
+        }
+        if let Ok(v) = row.try_get::<i64, _>(idx) {
+            return Ok(v.to_string());
+        }
+        if let Ok(v) = row.try_get::<u64, _>(idx) {
+            return Ok(v.to_string());
+        }
+    }
+
+    if matches!(tn.as_str(), "FLOAT" | "DOUBLE" | "DECIMAL" | "NEWDECIMAL") {
+        if let Ok(s) = row.try_get::<String, _>(idx) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = row.try_get::<f64, _>(idx) {
+            if v.is_finite() {
+                return Ok(v.to_string());
+            }
+            return Err(AppError::Db(format!(
+                "Cannot losslessly export non-finite floating value in MySQL column '{}'",
+                col_name
+            )));
+        }
+    }
+
+    if tn == "JSON" {
+        if let Ok(v) = row.try_get::<Value, _>(idx) {
+            return Ok(quote_mysql_dump_string(&v.to_string()));
+        }
+    }
+
+    if tn == "DATE" {
+        if let Ok(d) = row.try_get::<chrono::NaiveDate, _>(idx) {
+            return Ok(quote_mysql_dump_string(&d.format("%Y-%m-%d").to_string()));
+        }
+    }
+    if tn == "DATETIME" {
+        if let Ok(dt) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
+            let formatted = if dt.and_utc().timestamp_subsec_micros() > 0 {
+                dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            } else {
+                dt.format("%Y-%m-%d %H:%M:%S").to_string()
+            };
+            return Ok(quote_mysql_dump_string(&formatted));
+        }
+    }
+    if tn == "TIMESTAMP" {
+        if let Ok(dt) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
+            let formatted = if dt.timestamp_subsec_micros() > 0 {
+                dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            } else {
+                dt.format("%Y-%m-%d %H:%M:%S").to_string()
+            };
+            return Ok(quote_mysql_dump_string(&formatted));
+        }
+    }
+    if tn == "TIME" {
+        if let Ok(tm) = row.try_get::<sqlx::mysql::types::MySqlTime, _>(idx) {
+            return Ok(quote_mysql_dump_string(&tm.to_string()));
+        }
+        if let Ok(tm) = row.try_get::<chrono::NaiveTime, _>(idx) {
+            return Ok(quote_mysql_dump_string(&tm.format("%H:%M:%S%.f").to_string()));
+        }
+    }
+
+    if let Ok(s) = row.try_get::<String, _>(idx) {
+        return Ok(quote_mysql_dump_string(&s));
+    }
+    if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+        if let Ok(s) = String::from_utf8(bytes.clone()) {
+            return Ok(quote_mysql_dump_string(&s));
+        }
+        return Ok(format!("X'{}'", encode_hex_upper(&bytes)));
+    }
+    if let Ok(v) = row.try_get::<i64, _>(idx) {
+        return Ok(v.to_string());
+    }
+    if let Ok(v) = row.try_get::<u64, _>(idx) {
+        return Ok(v.to_string());
+    }
+    if let Ok(v) = row.try_get::<f64, _>(idx) {
+        if v.is_finite() {
+            return Ok(v.to_string());
+        }
+    }
+
+    Err(AppError::Db(format!(
+        "Cannot losslessly serialize non-null MySQL column '{}' (type '{}') during SQL dump",
+        col_name, tn
+    )))
+}
+
+fn pg_row_cell_to_sql_literal(
+    row: &sqlx::postgres::PgRow,
+    idx: usize,
+    col_name: &str,
+) -> AppResult<String> {
+    if let Ok(raw) = row.try_get_raw(idx) {
+        if raw.is_null() {
+            return Ok("NULL".to_string());
+        }
+    }
+    let tn = row.column(idx).type_info().name().to_ascii_uppercase();
+    if tn == "BYTEA" {
+        if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+            return Ok(format!(
+                "'\\x{}'::bytea",
+                encode_hex_upper(&bytes).to_ascii_lowercase()
             ));
         }
-        out.push('\n');
     }
+    if tn == "BOOL" {
+        if let Ok(b) = row.try_get::<bool, _>(idx) {
+            return Ok(if b { "TRUE" } else { "FALSE" }.to_string());
+        }
+    }
+    if matches!(tn.as_str(), "INT2" | "INT4" | "INT8" | "OID") {
+        if let Ok(v) = row.try_get::<i64, _>(idx) {
+            return Ok(v.to_string());
+        }
+        if let Ok(v) = row.try_get::<i32, _>(idx) {
+            return Ok(v.to_string());
+        }
+        if let Ok(v) = row.try_get::<i16, _>(idx) {
+            return Ok(v.to_string());
+        }
+    }
+    if matches!(tn.as_str(), "FLOAT4" | "FLOAT8") {
+        if let Ok(v) = row.try_get::<f64, _>(idx) {
+            if v.is_finite() {
+                return Ok(v.to_string());
+            }
+            return Ok(format!("'{}'::double precision", v));
+        }
+        if let Ok(v) = row.try_get::<f32, _>(idx) {
+            if v.is_finite() {
+                return Ok(v.to_string());
+            }
+            return Ok(format!("'{}'::real", v));
+        }
+    }
+    if tn == "JSON" || tn == "JSONB" {
+        if let Ok(v) = row.try_get::<Value, _>(idx) {
+            return Ok(quote_pg_dump_string(&v.to_string()));
+        }
+    }
+    if tn == "UUID" {
+        if let Ok(u) = row.try_get::<uuid::Uuid, _>(idx) {
+            return Ok(format!("'{}'", u));
+        }
+    }
+    if let Ok(s) = row.try_get::<String, _>(idx) {
+        if tn == "NUMERIC"
+            && !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+        {
+            return Ok(s);
+        }
+        return Ok(quote_pg_dump_string(&s));
+    }
+    if let Ok(raw) = row.try_get_raw(idx) {
+        if let Ok(text) = raw.as_str() {
+            if tn == "NUMERIC"
+                && !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+            {
+                return Ok(text.to_string());
+            }
+            return Ok(quote_pg_dump_string(text));
+        }
+    }
+    Err(AppError::Db(format!(
+        "Cannot losslessly serialize non-null PostgreSQL column '{}' (type '{}') during SQL dump",
+        col_name, tn
+    )))
+}
+
+fn flush_insert_literal_batch_with_clause(
+    out: &mut String,
+    qualified_table: &str,
+    col_list: &str,
+    extra_clause: &str,
+    batch: &mut Vec<String>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    if extra_clause.is_empty() {
+        out.push_str(&format!(
+            "INSERT INTO {} ({}) VALUES\n",
+            qualified_table, col_list
+        ));
+    } else {
+        out.push_str(&format!(
+            "INSERT INTO {} ({}) {} VALUES\n",
+            qualified_table, col_list, extra_clause
+        ));
+    }
+    let len = batch.len();
+    for (i, row_sql) in batch.drain(..).enumerate() {
+        out.push_str(&format!(
+            "  ({}){}\n",
+            row_sql,
+            if i + 1 == len { ";" } else { "," }
+        ));
+    }
+    out.push('\n');
+}
+
+fn flush_insert_literal_batch(
+    out: &mut String,
+    qualified_table: &str,
+    col_list: &str,
+    batch: &mut Vec<String>,
+) {
+    flush_insert_literal_batch_with_clause(out, qualified_table, col_list, "", batch);
 }
 
 pub async fn mysql_dump_sql(
@@ -696,7 +1041,7 @@ pub async fn mysql_dump_sql(
     tables: &[String],
     include_schema: bool,
     include_data: bool,
-) -> AppResult<String> {
+) -> AppResult<DbDumpResult> {
     let target_tables = if tables.is_empty() {
         mysql_list_objects(pool, namespace)
             .await?
@@ -708,33 +1053,321 @@ pub async fn mysql_dump_sql(
         tables.to_vec()
     };
 
-    let mut out = format!(
-        "-- Nebula SSH SQL Dump (MySQL)\n-- Database: {}\n-- Tables: {}\n\nSET FOREIGN_KEY_CHECKS = 0;\n\n",
-        namespace,
-        target_tables.len()
-    );
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| AppError::Db(format!("Failed to acquire MySQL connection for dump: {}", e)))?;
 
-    for tbl in target_tables {
-        let q_tbl = quote_mysql_ident(&tbl);
-        if include_schema {
-            if let Ok(ddl) = mysql_routine_definition(pool, namespace, &tbl, "table").await {
+    // Open a consistent snapshot transaction so multi-table exports stay point-in-time consistent
+    let _ = (&mut *conn)
+        .execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await;
+    let in_snapshot = (&mut *conn)
+        .execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .await
+        .is_ok()
+        || (&mut *conn).execute("START TRANSACTION").await.is_ok();
+
+    let dump_res: AppResult<DbDumpResult> = async {
+        let mut out = format!(
+            "-- Nebula SSH SQL Dump (MySQL)\n-- Database: {}\n-- Tables: {}\n\nSET FOREIGN_KEY_CHECKS = 0;\n\n",
+            namespace,
+            target_tables.len()
+        );
+        let mut table_stats = Vec::with_capacity(target_tables.len());
+        let mut total_rows: u64 = 0;
+
+        for tbl in &target_tables {
+            let q_tbl = quote_mysql_ident(tbl);
+            let qualified = format!("{}.{}", quote_mysql_ident(namespace), q_tbl);
+            let mut schema_exported = false;
+            let mut rows_exported: u64 = 0;
+
+            // Validate table exists and fetch DDL when requested (never silently ignore errors)
+            if include_schema {
+                let ddl_sql = format!("SHOW CREATE TABLE {}", qualified);
+                let row = sqlx::raw_sql(sqlx::AssertSqlSafe(ddl_sql))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|e| AppError::Db(format!("Failed to dump schema for '{}': {}", tbl, e)))?;
+                let ddl = mysql_str(&row, 1);
+                if ddl.trim().is_empty() {
+                    return Err(AppError::Db(format!(
+                        "Empty CREATE TABLE definition returned for '{}'",
+                        tbl
+                    )));
+                }
                 out.push_str(&format!("DROP TABLE IF EXISTS {};\n{};\n\n", q_tbl, ddl));
+                schema_exported = true;
             }
+
+            if include_data {
+                // Discover writable columns (excluding VIRTUAL/STORED generated columns) and
+                // build lossless SELECT projections for types like DECIMAL, DATE, DATETIME, TIME, BIT, SET.
+                let col_meta_sql = format!(
+                    "SELECT COLUMN_NAME, DATA_TYPE, EXTRA, COALESCE(GENERATION_EXPRESSION, '') \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+                     ORDER BY ORDINAL_POSITION",
+                    quote_mysql_str(namespace),
+                    quote_mysql_str(tbl)
+                );
+                let col_meta_rows = sqlx::raw_sql(sqlx::AssertSqlSafe(col_meta_sql))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .unwrap_or_default();
+
+                let mut col_names: Vec<String> = Vec::new();
+                let mut select_exprs: Vec<String> = Vec::new();
+                let mut col_kinds: Vec<MysqlDumpColKind> = Vec::new();
+
+                if !col_meta_rows.is_empty() {
+                    for r in &col_meta_rows {
+                        let name = mysql_str(r, 0);
+                        let dt = mysql_str(r, 1).to_ascii_lowercase();
+                        let extra = mysql_str(r, 2).to_ascii_uppercase();
+                        let gen_expr = mysql_str(r, 3);
+                        // Skip VIRTUAL / STORED generated columns so restored INSERTs never fail
+                        if extra.contains("GENERATED") || !gen_expr.trim().is_empty() {
+                            continue;
+                        }
+                        let q_col = quote_mysql_ident(&name);
+                        let (expr, kind) = match dt.as_str() {
+                            "decimal" | "numeric" | "dec" | "fixed" => (
+                                format!("CAST({} AS CHAR) AS {}", q_col, q_col),
+                                MysqlDumpColKind::UnquotedNumeric,
+                            ),
+                            "bit" => (
+                                format!("CAST({} AS UNSIGNED) AS {}", q_col, q_col),
+                                MysqlDumpColKind::UnquotedNumeric,
+                            ),
+                            "date" | "datetime" | "timestamp" | "time" | "year" | "set"
+                            | "enum" => (
+                                format!("CAST({} AS CHAR) AS {}", q_col, q_col),
+                                MysqlDumpColKind::QuotedString,
+                            ),
+                            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob"
+                            | "longblob" => (q_col.clone(), MysqlDumpColKind::BinaryHex),
+                            _ => (q_col.clone(), MysqlDumpColKind::Auto),
+                        };
+                        col_names.push(name);
+                        select_exprs.push(expr);
+                        col_kinds.push(kind);
+                    }
+                }
+
+                // If information_schema confirmed all columns are generated, skip INSERT data cleanly
+                if col_meta_rows.is_empty() || !col_names.is_empty() {
+                    let select_sql = if select_exprs.is_empty() {
+                        format!("SELECT * FROM {}", qualified)
+                    } else {
+                        format!("SELECT {} FROM {}", select_exprs.join(", "), qualified)
+                    };
+                    let mut stream =
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(select_sql)).fetch(&mut *conn);
+                    let mut col_list: Option<String> = if col_names.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            col_names
+                                .iter()
+                                .map(|c| quote_mysql_ident(c))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )
+                    };
+                    let mut col_count: usize = col_names.len();
+                    let mut batch: Vec<String> = Vec::with_capacity(DUMP_INSERT_BATCH_SIZE);
+
+                    while let Some(row) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| AppError::Db(format!("Failed to dump rows for '{}': {}", tbl, e)))?
+                    {
+                        if col_list.is_none() {
+                            col_count = row.columns().len();
+                            col_names = row
+                                .columns()
+                                .iter()
+                                .map(|c| c.name().to_string())
+                                .collect();
+                            col_kinds = vec![MysqlDumpColKind::Auto; col_count];
+                            col_list = Some(
+                                col_names
+                                    .iter()
+                                    .map(|c| quote_mysql_ident(c))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            );
+                        }
+                        let mut vals = Vec::with_capacity(col_count);
+                        for i in 0..col_count {
+                            let kind = col_kinds.get(i).copied().unwrap_or(MysqlDumpColKind::Auto);
+                            let cname = col_names.get(i).map(String::as_str).unwrap_or("?");
+                            vals.push(mysql_row_cell_to_sql_literal(&row, i, kind, cname)?);
+                        }
+                        batch.push(vals.join(", "));
+                        rows_exported += 1;
+                        if batch.len() >= DUMP_INSERT_BATCH_SIZE {
+                            if let Some(ref cols) = col_list {
+                                flush_insert_literal_batch(&mut out, &q_tbl, cols, &mut batch);
+                            }
+                        }
+                    }
+                    if let Some(ref cols) = col_list {
+                        flush_insert_literal_batch(&mut out, &q_tbl, cols, &mut batch);
+                    }
+                }
+            }
+
+            total_rows += rows_exported;
+            table_stats.push(DbDumpTableStat {
+                table: tbl.clone(),
+                rows_exported,
+                schema_exported,
+            });
         }
-        if include_data {
-            let sql = format!(
-                "SELECT * FROM {}.{} LIMIT 50000",
-                quote_mysql_ident(namespace),
-                q_tbl
-            );
-            if let Ok(res) = mysql_execute_query(pool, Some(namespace), &sql).await {
-                append_insert_batches(&mut out, &q_tbl, &res.columns, &res.rows, quote_mysql_ident);
+
+        out.push_str("SET FOREIGN_KEY_CHECKS = 1;\n");
+        Ok(DbDumpResult {
+            sql: out,
+            table_stats,
+            total_rows,
+        })
+    }
+    .await;
+
+    if in_snapshot {
+        let _ = (&mut *conn).execute("ROLLBACK").await;
+    }
+
+    dump_res
+}
+
+async fn pg_build_full_table_ddl(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    namespace: &str,
+    tbl: &str,
+) -> AppResult<(String, Vec<String>, Vec<String>)> {
+    let q_tbl = format!("{}.{}", quote_pg_ident(namespace), quote_pg_ident(tbl));
+
+    // Verify table exists in pg_class
+    let rel_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT c.oid::bigint FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f')",
+    )
+    .bind(namespace)
+    .bind(tbl)
+    .fetch_optional(&mut **conn)
+    .await
+    .map_err(|e| AppError::Db(format!("Failed to inspect PostgreSQL table '{}': {}", tbl, e)))?;
+
+    if rel_exists.is_none() {
+        return Err(AppError::Db(format!(
+            "Table '{}.{}' does not exist",
+            namespace, tbl
+        )));
+    }
+
+    // Columns with full type, NOT NULL, DEFAULT, IDENTITY, GENERATED expressions
+    let col_rows: Vec<(String, String, bool, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, \
+                pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
+                a.attnotnull, \
+                pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)::text, \
+                a.attidentity::text, \
+                a.attgenerated::text \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum",
+    )
+    .bind(namespace)
+    .bind(tbl)
+    .fetch_all(&mut **conn)
+    .await
+    .map_err(|e| AppError::Db(format!("Failed to read columns for '{}': {}", tbl, e)))?;
+
+    let mut items: Vec<String> = Vec::new();
+    for (name, data_type, not_null, default_expr, identity, generated) in col_rows {
+        let mut line = format!("  {} {}", quote_pg_ident(&name), data_type);
+        if identity == "a" {
+            line.push_str(" GENERATED ALWAYS AS IDENTITY");
+        } else if identity == "d" {
+            line.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+        } else if generated == "s" {
+            if let Some(expr) = default_expr {
+                line.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", expr));
             }
+        } else if let Some(expr) = default_expr {
+            line.push_str(&format!(" DEFAULT {}", expr));
+        }
+        if not_null && identity.is_empty() {
+            line.push_str(" NOT NULL");
+        }
+        items.push(line);
+    }
+
+    // Table constraints (Primary Key, Unique, Check inline; Foreign Keys deferred to post-table ALTER TABLE)
+    let con_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT con.conname::text, con.contype::text, pg_catalog.pg_get_constraintdef(con.oid, true)::text \
+         FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('p', 'u', 'c', 'f') \
+         ORDER BY CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, con.conname",
+    )
+    .bind(namespace)
+    .bind(tbl)
+    .fetch_all(&mut **conn)
+    .await
+    .map_err(|e| AppError::Db(format!("Failed to read constraints for '{}': {}", tbl, e)))?;
+
+    let mut deferred_fks: Vec<String> = Vec::new();
+    for (con_name, con_type, con_def) in con_rows {
+        if con_type == "f" {
+            deferred_fks.push(format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} {};",
+                q_tbl,
+                quote_pg_ident(&con_name),
+                con_def
+            ));
+        } else {
+            items.push(format!(
+                "  CONSTRAINT {} {}",
+                quote_pg_ident(&con_name),
+                con_def
+            ));
         }
     }
 
-    out.push_str("SET FOREIGN_KEY_CHECKS = 1;\n");
-    Ok(out)
+    // Non-constraint indexes
+    let idx_defs: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_indexdef(i.indexrelid)::text \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 \
+           AND NOT i.indisprimary \
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid) \
+         ORDER BY i.indexrelid",
+    )
+    .bind(namespace)
+    .bind(tbl)
+    .fetch_all(&mut **conn)
+    .await
+    .map_err(|e| AppError::Db(format!("Failed to read indexes for '{}': {}", tbl, e)))?;
+
+    let create_sql = format!(
+        "DROP TABLE IF EXISTS {} CASCADE;\nCREATE TABLE {} (\n{}\n);\n",
+        q_tbl,
+        q_tbl,
+        items.join(",\n")
+    );
+    Ok((create_sql, idx_defs, deferred_fks))
 }
 
 pub async fn pg_dump_sql(
@@ -743,7 +1376,7 @@ pub async fn pg_dump_sql(
     tables: &[String],
     include_schema: bool,
     include_data: bool,
-) -> AppResult<String> {
+) -> AppResult<DbDumpResult> {
     let target_tables = if tables.is_empty() {
         pg_list_objects(pool, namespace)
             .await?
@@ -755,42 +1388,157 @@ pub async fn pg_dump_sql(
         tables.to_vec()
     };
 
-    let mut out = format!(
-        "-- Nebula SSH SQL Dump (PostgreSQL)\n-- Schema: {}\n-- Tables: {}\n\n",
-        namespace,
-        target_tables.len()
-    );
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| AppError::Db(format!("Failed to acquire PostgreSQL connection for dump: {}", e)))?;
 
-    for tbl in target_tables {
-        let q_tbl = format!("{}.{}", quote_pg_ident(namespace), quote_pg_ident(&tbl));
-        if include_schema {
-            if let Ok(cols) = pg_describe_object(pool, namespace, &tbl).await {
-                let defs = cols
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "  {} {}{}",
-                            quote_pg_ident(&c.name),
-                            c.data_type,
-                            if c.nullable { "" } else { " NOT NULL" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",\n");
-                out.push_str(&format!(
-                    "DROP TABLE IF EXISTS {} CASCADE;\nCREATE TABLE {} (\n{}\n);\n\n",
-                    q_tbl, q_tbl, defs
-                ));
+    // Consistent read-only repeatable-read snapshot
+    (&mut *conn)
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|e| AppError::Db(format!("Failed to begin PostgreSQL dump snapshot: {}", e)))?;
+
+    let dump_res: AppResult<DbDumpResult> = async {
+        let mut out = format!(
+            "-- Nebula SSH SQL Dump (PostgreSQL)\n-- Schema: {}\n-- Tables: {}\n\nBEGIN;\n\n",
+            namespace,
+            target_tables.len()
+        );
+        let mut table_stats = Vec::with_capacity(target_tables.len());
+        let mut total_rows: u64 = 0;
+        let mut all_deferred_fks: Vec<String> = Vec::new();
+        let mut all_indexes: Vec<String> = Vec::new();
+
+        for tbl in &target_tables {
+            let q_tbl = format!("{}.{}", quote_pg_ident(namespace), quote_pg_ident(tbl));
+            let mut schema_exported = false;
+            let mut rows_exported: u64 = 0;
+
+            if include_schema {
+                let (ddl, idxs, fks) = pg_build_full_table_ddl(&mut conn, namespace, tbl).await?;
+                out.push_str(&ddl);
+                out.push('\n');
+                all_indexes.extend(idxs);
+                all_deferred_fks.extend(fks);
+                schema_exported = true;
             }
-        }
-        if include_data {
-            let sql = format!("SELECT * FROM {} LIMIT 50000", q_tbl);
-            if let Ok(res) = pg_execute_query(pool, Some(namespace), &sql).await {
-                append_insert_batches(&mut out, &q_tbl, &res.columns, &res.rows, quote_pg_ident);
+
+            if include_data {
+                // Exclude generated columns (`attgenerated <> ''`) and detect `GENERATED ALWAYS AS IDENTITY`
+                let pg_cols: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT a.attname::text, a.attgenerated::text, a.attidentity::text \
+                     FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+                     ORDER BY a.attnum",
+                )
+                .bind(namespace)
+                .bind(tbl)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| AppError::Db(format!("Failed to inspect writable columns for '{}': {}", tbl, e)))?;
+
+                if pg_cols.is_empty() && !include_schema {
+                    return Err(AppError::Db(format!(
+                        "Table '{}.{}' does not exist or has no columns",
+                        namespace, tbl
+                    )));
+                }
+
+                let writable_cols: Vec<(String, String)> = pg_cols
+                    .into_iter()
+                    .filter(|(_, gen, _)| gen.trim().is_empty())
+                    .map(|(name, _, ident)| (name, ident))
+                    .collect();
+
+                if !writable_cols.is_empty() {
+                    let has_always_identity = writable_cols.iter().any(|(_, id)| id == "a");
+                    let extra_insert_clause = if has_always_identity {
+                        "OVERRIDING SYSTEM VALUE"
+                    } else {
+                        ""
+                    };
+                    let col_names: Vec<String> =
+                        writable_cols.iter().map(|(n, _)| n.clone()).collect();
+                    let col_list = col_names
+                        .iter()
+                        .map(|c| quote_pg_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let select_sql = format!("SELECT {} FROM {}", col_list, q_tbl);
+                    let mut stream =
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(select_sql)).fetch(&mut *conn);
+                    let col_count = col_names.len();
+                    let mut batch: Vec<String> = Vec::with_capacity(DUMP_INSERT_BATCH_SIZE);
+
+                    while let Some(row) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| AppError::Db(format!("Failed to dump rows for '{}': {}", tbl, e)))?
+                    {
+                        let mut vals = Vec::with_capacity(col_count);
+                        for i in 0..col_count {
+                            let cname = col_names.get(i).map(String::as_str).unwrap_or("?");
+                            vals.push(pg_row_cell_to_sql_literal(&row, i, cname)?);
+                        }
+                        batch.push(vals.join(", "));
+                        rows_exported += 1;
+                        if batch.len() >= DUMP_INSERT_BATCH_SIZE {
+                            flush_insert_literal_batch_with_clause(
+                                &mut out,
+                                &q_tbl,
+                                &col_list,
+                                extra_insert_clause,
+                                &mut batch,
+                            );
+                        }
+                    }
+                    flush_insert_literal_batch_with_clause(
+                        &mut out,
+                        &q_tbl,
+                        &col_list,
+                        extra_insert_clause,
+                        &mut batch,
+                    );
+                }
             }
+
+            total_rows += rows_exported;
+            table_stats.push(DbDumpTableStat {
+                table: tbl.clone(),
+                rows_exported,
+                schema_exported,
+            });
         }
+
+        if include_schema && !all_indexes.is_empty() {
+            out.push_str("-- Indexes\n");
+            for idx_sql in all_indexes {
+                out.push_str(&format!("{};\n", idx_sql.trim_end_matches(';')));
+            }
+            out.push('\n');
+        }
+        if include_schema && !all_deferred_fks.is_empty() {
+            out.push_str("-- Foreign Keys\n");
+            for fk_sql in all_deferred_fks {
+                out.push_str(&format!("{}\n", fk_sql));
+            }
+            out.push('\n');
+        }
+
+        out.push_str("COMMIT;\n");
+        Ok(DbDumpResult {
+            sql: out,
+            table_stats,
+            total_rows,
+        })
     }
-    Ok(out)
+    .await;
+
+    let _ = (&mut *conn).execute("ROLLBACK").await;
+    dump_res
 }
 
 pub async fn sqlite_dump_sql(
@@ -798,7 +1546,7 @@ pub async fn sqlite_dump_sql(
     tables: &[String],
     include_schema: bool,
     include_data: bool,
-) -> AppResult<String> {
+) -> AppResult<DbDumpResult> {
     let target_tables = if tables.is_empty() {
         sqlite_list_objects(conn)
             .await?
@@ -810,29 +1558,342 @@ pub async fn sqlite_dump_sql(
         tables.to_vec()
     };
 
-    let mut out = format!(
-        "-- Nebula SSH SQL Dump (SQLite)\n-- Tables: {}\n\nPRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n",
-        target_tables.len()
-    );
+    let guard = conn.lock().await;
+    let started_tx = if guard.is_autocommit() {
+        guard
+            .execute_batch("BEGIN DEFERRED;")
+            .map_err(|e| AppError::Db(format!("Failed to start SQLite dump snapshot: {}", e)))?;
+        true
+    } else {
+        false
+    };
 
-    for tbl in target_tables {
-        let q_tbl = quote_pg_ident(&tbl);
-        if include_schema {
-            if let Ok(ddl) = sqlite_routine_definition(conn, &tbl).await {
-                if !ddl.trim().is_empty() {
-                    out.push_str(&format!("DROP TABLE IF EXISTS {};\n{};\n\n", q_tbl, ddl.trim_end_matches(';')));
+    let dump_res: AppResult<DbDumpResult> = (|| {
+        let mut out = format!(
+            "-- Nebula SSH SQL Dump (SQLite)\n-- Tables: {}\n\nPRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n",
+            target_tables.len()
+        );
+        let mut table_stats = Vec::with_capacity(target_tables.len());
+        let mut total_rows: u64 = 0;
+        let mut post_objects: Vec<String> = Vec::new();
+
+        for tbl in &target_tables {
+            // Verify table exists in sqlite_master so nonexistent tables always fail explicitly
+            let table_ddl: Option<String> = guard
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    [tbl.as_str()],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+
+            let table_ddl = table_ddl.ok_or_else(|| {
+                AppError::Db(format!("Table '{}' does not exist in SQLite database", tbl))
+            })?;
+
+            let q_tbl = quote_pg_ident(tbl);
+            let mut schema_exported = false;
+            let mut rows_exported: u64 = 0;
+
+            if include_schema {
+                out.push_str(&format!(
+                    "DROP TABLE IF EXISTS {};\n{};\n\n",
+                    q_tbl,
+                    table_ddl.trim_end_matches(';')
+                ));
+                schema_exported = true;
+
+                // Collect indexes and triggers associated with this table
+                let mut obj_stmt = guard
+                    .prepare(
+                        "SELECT sql FROM sqlite_master \
+                         WHERE type IN ('index', 'trigger') AND tbl_name = ?1 AND sql IS NOT NULL \
+                         ORDER BY CASE type WHEN 'index' THEN 1 ELSE 2 END, name",
+                    )
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+                let obj_rows = obj_stmt
+                    .query_map([tbl.as_str()], |r| r.get::<_, String>(0))
+                    .map_err(|e| AppError::Db(e.to_string()))?;
+                for sql_item in obj_rows {
+                    let s = sql_item.map_err(|e| AppError::Db(e.to_string()))?;
+                    if !s.trim().is_empty() {
+                        post_objects.push(format!("{};", s.trim_end_matches(';')));
+                    }
+                }
+            }
+
+            if include_data {
+                // Use PRAGMA table_xinfo to exclude virtual/stored generated columns (hidden = 2 or 3)
+                let xinfo_sql = format!("PRAGMA table_xinfo({})", q_tbl);
+                let writable_cols: Vec<String> = {
+                    let mut xstmt = guard
+                        .prepare(&xinfo_sql)
+                        .map_err(|e| AppError::Db(format!("Failed to inspect columns for '{}': {}", tbl, e)))?;
+                    let rows = xstmt
+                        .query_map([], |r| {
+                            let name: String = r.get(1)?;
+                            let hidden: i64 = r.get(6)?;
+                            Ok((name, hidden))
+                        })
+                        .map_err(|e| AppError::Db(format!("Failed to read table_xinfo for '{}': {}", tbl, e)))?;
+                    let mut cols = Vec::new();
+                    for item in rows {
+                        let (name, hidden) = item.map_err(|e| AppError::Db(e.to_string()))?;
+                        if hidden == 0 {
+                            cols.push(name);
+                        }
+                    }
+                    cols
+                };
+
+                if !writable_cols.is_empty() {
+                    let col_list = writable_cols
+                        .iter()
+                        .map(|c| quote_pg_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let select_sql = format!("SELECT {} FROM {}", col_list, q_tbl);
+                    let mut stmt = guard
+                        .prepare(&select_sql)
+                        .map_err(|e| AppError::Db(format!("Failed to dump rows for '{}': {}", tbl, e)))?;
+                    let col_count = stmt.column_count();
+
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| AppError::Db(format!("Failed to read rows for '{}': {}", tbl, e)))?;
+                    let mut batch: Vec<String> = Vec::with_capacity(DUMP_INSERT_BATCH_SIZE);
+
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| AppError::Db(format!("Failed to iterate rows for '{}': {}", tbl, e)))?
+                    {
+                        let mut vals = Vec::with_capacity(col_count);
+                        for i in 0..col_count {
+                            let vref = row
+                                .get_ref(i)
+                                .map_err(|e| AppError::Db(format!("Failed to read cell: {}", e)))?;
+                            vals.push(sqlite_value_ref_to_sql_literal(vref));
+                        }
+                        batch.push(vals.join(", "));
+                        rows_exported += 1;
+                        if batch.len() >= DUMP_INSERT_BATCH_SIZE {
+                            flush_insert_literal_batch(&mut out, &q_tbl, &col_list, &mut batch);
+                        }
+                    }
+                    flush_insert_literal_batch(&mut out, &q_tbl, &col_list, &mut batch);
+                }
+            }
+
+            total_rows += rows_exported;
+            table_stats.push(DbDumpTableStat {
+                table: tbl.clone(),
+                rows_exported,
+                schema_exported,
+            });
+        }
+
+        if include_schema && !post_objects.is_empty() {
+            out.push_str("-- Indexes & Triggers\n");
+            for obj_sql in post_objects {
+                out.push_str(&format!("{}\n", obj_sql));
+            }
+            out.push('\n');
+        }
+
+        // Preserve AUTOINCREMENT sequence ceilings only on complete schema + data dumps,
+        // using MAX(seq, N) so restoring never lowers an existing higher sequence.
+        if include_schema && include_data {
+            let has_seq_table: bool = guard
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if has_seq_table {
+                let mut seq_entries: Vec<(String, i64)> = Vec::new();
+                for tbl in &target_tables {
+                    let seq_val: Option<i64> = guard
+                        .query_row(
+                            "SELECT seq FROM sqlite_sequence WHERE name = ?1 LIMIT 1",
+                            [tbl.as_str()],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(seq) = seq_val {
+                        seq_entries.push((tbl.clone(), seq));
+                    }
+                }
+                if !seq_entries.is_empty() {
+                    out.push_str("-- AUTOINCREMENT sequences\n");
+                    for (tbl, seq) in seq_entries {
+                        let escaped_tbl = tbl.replace('\'', "''");
+                        out.push_str(&format!(
+                            "UPDATE \"sqlite_sequence\" SET seq = MAX(seq, {}) WHERE name = '{}';\n",
+                            seq, escaped_tbl
+                        ));
+                        out.push_str(&format!(
+                            "INSERT INTO \"sqlite_sequence\" (name, seq) SELECT '{}', {} WHERE NOT EXISTS (SELECT 1 FROM \"sqlite_sequence\" WHERE name = '{}');\n",
+                            escaped_tbl, seq, escaped_tbl
+                        ));
+                    }
+                    out.push('\n');
                 }
             }
         }
-        if include_data {
-            let sql = format!("SELECT * FROM {} LIMIT 50000", q_tbl);
-            if let Ok(res) = sqlite_execute_query(conn, &sql).await {
-                append_insert_batches(&mut out, &q_tbl, &res.columns, &res.rows, quote_pg_ident);
+
+        out.push_str("COMMIT;\nPRAGMA foreign_keys = ON;\n");
+        Ok(DbDumpResult {
+            sql: out,
+            table_stats,
+            total_rows,
+        })
+    })();
+
+    if started_tx {
+        let _ = guard.execute_batch("ROLLBACK;");
+    }
+
+    dump_res
+}
+
+/// Split a SQLite SQL script into individual complete statements using SQLite's native
+/// `sqlite3_complete()` parser, correctly preserving `CREATE TRIGGER ... BEGIN ...; END;`,
+/// `CASE ... END`, quotes, and comments.
+pub fn sqlite_split_statements_native(sql: &str) -> AppResult<Vec<String>> {
+    let clean = sql.strip_prefix('\u{feff}').unwrap_or(sql);
+    let bytes = clean.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && next == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if next == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if next == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if next == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'-' && next == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
+
+        if b == b';' {
+            let candidate_with_semi = &clean[start..=i];
+            if candidate_with_semi.contains('\0') {
+                return Err(AppError::InvalidInput(
+                    "SQL script contains embedded NUL byte".into(),
+                ));
+            }
+            let c_sql = std::ffi::CString::new(candidate_with_semi)
+                .map_err(|_| AppError::InvalidInput("SQL script contains embedded NUL byte".into()))?;
+            let complete = unsafe { rusqlite::ffi::sqlite3_complete(c_sql.as_ptr()) != 0 };
+            if complete {
+                let stmt_text = clean[start..i].trim();
+                let body = crate::db::sql_drivers::strip_leading_sql_comments(stmt_text);
+                if !body.is_empty() {
+                    statements.push(stmt_text.to_string());
+                }
+                start = i + 1;
             }
         }
+        i += 1;
     }
-    out.push_str("COMMIT;\nPRAGMA foreign_keys = ON;\n");
-    Ok(out)
+
+    let tail = clean[start..].trim();
+    if !crate::db::sql_drivers::strip_leading_sql_comments(tail).is_empty() {
+        statements.push(tail.to_string());
+    }
+
+    Ok(statements)
 }
 
 // ==================== Pinned Transaction Connection Execution ====================
@@ -842,88 +1903,7 @@ pub async fn mysql_exec_on_conn(
     namespace: Option<&str>,
     query: &str,
 ) -> AppResult<DbQueryResult> {
-    let start = Instant::now();
-    if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
-        let use_sql = format!("USE {}", quote_mysql_ident(ns));
-        let _ = (&mut **conn).execute(use_sql.as_str()).await;
-    }
-    let upper = query.trim_start().to_ascii_uppercase();
-    let returns_rows = upper.starts_with("SELECT")
-        || upper.starts_with("SHOW")
-        || upper.starts_with("DESCRIBE")
-        || upper.starts_with("DESC ")
-        || upper.starts_with("EXPLAIN")
-        || upper.starts_with("WITH ");
-
-    if returns_rows {
-        let rows = (&mut **conn)
-            .fetch_all(query)
-            .await
-            .map_err(|e| AppError::Db(e.to_string()))?;
-        let columns: Vec<String> = rows
-            .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-        let data: Vec<Vec<Value>> = rows
-            .iter()
-            .map(|r| {
-                (0..r.len())
-                    .map(|i| mysql_generic_cell(r, i))
-                    .collect()
-            })
-            .collect();
-        let count = data.len() as u64;
-        Ok(DbQueryResult {
-            columns,
-            rows: data,
-            affected_rows: count,
-            execution_ms: start.elapsed().as_millis() as u64,
-            raw_json: None,
-            message: None,
-            total_rows: None,
-        })
-    } else {
-        let res = (&mut **conn)
-            .execute(query)
-            .await
-            .map_err(|e| AppError::Db(e.to_string()))?;
-        let affected = res.rows_affected();
-        Ok(DbQueryResult {
-            columns: vec![],
-            rows: vec![],
-            affected_rows: affected,
-            execution_ms: start.elapsed().as_millis() as u64,
-            raw_json: None,
-            message: Some(format!("Query OK, {} row(s) affected", affected)),
-            total_rows: None,
-        })
-    }
-}
-
-fn mysql_generic_cell(row: &sqlx::mysql::MySqlRow, idx: usize) -> Value {
-    if let Ok(raw) = row.try_get_raw(idx) {
-        if raw.is_null() {
-            return Value::Null;
-        }
-    }
-    let tn = row.column(idx).type_info().name().to_ascii_uppercase();
-    if matches!(tn.as_str(), "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT") {
-        if let Ok(v) = row.try_get::<i64, _>(idx) {
-            return json!(v);
-        }
-    }
-    if matches!(tn.as_str(), "FLOAT" | "DOUBLE" | "DECIMAL") {
-        if let Ok(v) = row.try_get::<f64, _>(idx) {
-            return json!(v);
-        }
-    }
-    if let Ok(s) = row.try_get::<String, _>(idx) {
-        return Value::String(s);
-    }
-    if let Ok(b) = row.try_get::<Vec<u8>, _>(idx) {
-        return Value::String(String::from_utf8_lossy(&b).to_string());
-    }
-    Value::Null
+    mysql_execute_query_on_conn(&mut **conn, namespace, query).await
 }
 
 pub async fn pg_exec_on_conn(
@@ -931,86 +1911,7 @@ pub async fn pg_exec_on_conn(
     namespace: Option<&str>,
     query: &str,
 ) -> AppResult<DbQueryResult> {
-    let start = Instant::now();
-    if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
-        let sp = format!("SET search_path TO {}", quote_pg_ident(ns));
-        let _ = (&mut **conn).execute(sp.as_str()).await;
-    }
-    let upper = query.trim_start().to_ascii_uppercase();
-    let returns_rows = upper.starts_with("SELECT")
-        || upper.starts_with("SHOW")
-        || upper.starts_with("EXPLAIN")
-        || upper.starts_with("WITH ")
-        || upper.contains("RETURNING");
-
-    if returns_rows {
-        let rows = (&mut **conn)
-            .fetch_all(query)
-            .await
-            .map_err(|e| AppError::Db(e.to_string()))?;
-        let columns: Vec<String> = rows
-            .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-        let data: Vec<Vec<Value>> = rows
-            .iter()
-            .map(|r| {
-                (0..r.len())
-                    .map(|i| {
-                        if let Ok(raw) = r.try_get_raw(i) {
-                            if raw.is_null() {
-                                return Value::Null;
-                            }
-                        }
-                        if let Ok(v) = r.try_get::<i64, _>(i) {
-                            return json!(v);
-                        }
-                        if let Ok(v) = r.try_get::<i32, _>(i) {
-                            return json!(v);
-                        }
-                        if let Ok(v) = r.try_get::<f64, _>(i) {
-                            return json!(v);
-                        }
-                        if let Ok(v) = r.try_get::<bool, _>(i) {
-                            return json!(v);
-                        }
-                        if let Ok(v) = r.try_get::<String, _>(i) {
-                            return Value::String(v);
-                        }
-                        if let Ok(v) = r.try_get::<Value, _>(i) {
-                            return v;
-                        }
-                        Value::Null
-                    })
-                    .collect()
-            })
-            .collect();
-        let count = data.len() as u64;
-        Ok(DbQueryResult {
-            columns,
-            rows: data,
-            affected_rows: count,
-            execution_ms: start.elapsed().as_millis() as u64,
-            raw_json: None,
-            message: None,
-            total_rows: None,
-        })
-    } else {
-        let res = (&mut **conn)
-            .execute(query)
-            .await
-            .map_err(|e| AppError::Db(e.to_string()))?;
-        let affected = res.rows_affected();
-        Ok(DbQueryResult {
-            columns: vec![],
-            rows: vec![],
-            affected_rows: affected,
-            execution_ms: start.elapsed().as_millis() as u64,
-            raw_json: None,
-            message: Some(format!("Query OK, {} row(s) affected", affected)),
-            total_rows: None,
-        })
-    }
+    pg_execute_query_on_conn(&mut **conn, namespace, query).await
 }
 
 // ==================== Redis Structured Operations ====================
@@ -1023,15 +1924,8 @@ async fn redis_conn_select(
         .get_multiplexed_async_connection()
         .await
         .map_err(|e| AppError::Db(e.to_string()))?;
-    if let Some(idx_str) = namespace.strip_prefix("db") {
-        if let Ok(idx) = idx_str.parse::<i64>() {
-            let _: redis::Value = redis::cmd("SELECT")
-                .arg(idx)
-                .query_async(&mut c)
-                .await
-                .unwrap_or(redis::Value::Okay);
-        }
-    }
+    // Strictly propagate SELECT errors so an invalid DB index NEVER silently falls back to db0 (#3)
+    crate::db::nosql_drivers::select_redis_db(&mut c, namespace).await?;
     Ok(c)
 }
 
@@ -1049,27 +1943,132 @@ pub async fn redis_key_memory(
     Ok(res.ok().flatten())
 }
 
+/// Escape Redis SCAN MATCH glob metacharacters (`\`, `*`, `?`, `[`, `]`) so a literal
+/// prefix like `job[12]:` matches ONLY keys literally starting with `job[12]:` (#3).
+pub fn escape_redis_glob_literal(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 8);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Strictly validate a Redis TTL value (#2):
+/// - Accepts ONLY `-1` (persist) or positive integers (`>= 1`).
+/// - Rejects `0`, decimals (e.g. `0.5`), `NaN`, `inf`, or `< -1` so `EXPIRE 0` can never silently delete a key.
+pub fn validate_redis_ttl_value(score: Option<f64>) -> AppResult<i64> {
+    let raw = score.ok_or_else(|| {
+        AppError::InvalidInput("TTL 不能为空；请输入正整数（>= 1 秒）或 -1（永不过期）。".into())
+    })?;
+    if !raw.is_finite() || raw.fract() != 0.0 {
+        return Err(AppError::InvalidInput(format!(
+            "TTL ({}) 必须是整数（>= 1 秒）或 -1（永不过期），不支持小数或非数字。",
+            raw
+        )));
+    }
+    if raw < -1.0 || raw > i64::MAX as f64 {
+        return Err(AppError::InvalidInput(
+            "TTL 不能小于 -1 或超出整数范围；请输入正整数或 -1。".into(),
+        ));
+    }
+    let ttl = raw as i64;
+    if ttl == 0 {
+        return Err(AppError::InvalidInput(
+            "TTL 不能为 0（EXPIRE 0 会直接删除键）；如需删除请使用删除键按钮，如需永不过期请设为 -1。".into(),
+        ));
+    }
+    Ok(ttl)
+}
+
+pub async fn redis_preview_delete_prefix(
+    client: &redis::Client,
+    namespace: &str,
+    literal_prefix: &str,
+) -> AppResult<crate::models::RedisPrefixPreview> {
+    if literal_prefix.is_empty() {
+        return Err(AppError::InvalidInput("Prefix cannot be empty".into()));
+    }
+    let mut c = redis_conn_select(client, namespace).await?;
+    let scan_pattern = format!("{}*", escape_redis_glob_literal(literal_prefix));
+    let mut cursor: u64 = 0;
+    let mut matched = std::collections::HashSet::<String>::new();
+    let mut sample_keys = Vec::<String>::new();
+    let mut capped = false;
+
+    loop {
+        let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(&scan_pattern)
+            .arg("COUNT")
+            .arg(300)
+            .query_async(&mut c)
+            .await
+            .map_err(|e| AppError::Db(e.to_string()))?;
+        for k in keys {
+            // Always verify literal prefix match in case server glob semantics differ (#3)
+            if k.starts_with(literal_prefix) && matched.insert(k.clone()) {
+                if sample_keys.len() < 8 {
+                    sample_keys.push(k);
+                }
+            }
+        }
+        cursor = next_cursor;
+        if cursor == 0 {
+            break;
+        }
+        if matched.len() >= 50_000 {
+            capped = true;
+            break;
+        }
+    }
+    sample_keys.sort();
+    Ok(crate::models::RedisPrefixPreview {
+        prefix: literal_prefix.to_string(),
+        count: matched.len() as u64,
+        sample_keys,
+        capped,
+    })
+}
+
 pub async fn redis_delete_pattern(
     client: &redis::Client,
     namespace: &str,
     pattern: &str,
+    literal_prefix: Option<&str>,
 ) -> AppResult<u64> {
     let mut c = redis_conn_select(client, namespace).await?;
+    let scan_pattern = match literal_prefix {
+        Some(prefix) => {
+            if prefix.is_empty() {
+                return Err(AppError::InvalidInput("Prefix cannot be empty".into()));
+            }
+            format!("{}*", escape_redis_glob_literal(prefix))
+        }
+        None => pattern.to_string(),
+    };
     let mut cursor: u64 = 0;
     let mut deleted: u64 = 0;
     loop {
         let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
-            .arg(pattern)
+            .arg(&scan_pattern)
             .arg("COUNT")
             .arg(200)
             .query_async(&mut c)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
-        if !keys.is_empty() {
+        let filtered: Vec<String> = match literal_prefix {
+            Some(prefix) => keys.into_iter().filter(|k| k.starts_with(prefix)).collect(),
+            None => keys,
+        };
+        if !filtered.is_empty() {
             let n: u64 = redis::cmd("DEL")
-                .arg(&keys)
+                .arg(&filtered)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
@@ -1083,6 +2082,38 @@ pub async fn redis_delete_pattern(
     Ok(deleted)
 }
 
+fn interpret_redis_lua_mutation_status(
+    status: &str,
+    key: &str,
+    expected_type: &str,
+    exists_error: Option<String>,
+) -> AppResult<()> {
+    match status {
+        "OK" => Ok(()),
+        "NONE" => Err(AppError::NotFound(format!(
+            "Redis 键 {:?} 已过期或不存在，已中止操作（未重建新键），请刷新后重试。",
+            key
+        ))),
+        "EXISTS" => Err(AppError::InvalidInput(exists_error.unwrap_or_else(|| {
+            format!("Redis 键 {:?} 中的目标成员已存在，已阻止隐式覆盖。", key)
+        }))),
+        "MISMATCH" => Err(AppError::InvalidInput(
+            "列表内容已发生变化，目标索引处的元素与预期值不匹配，已中止删除，请刷新列表后重试。"
+                .into(),
+        )),
+        other => {
+            if let Some(actual) = other.strip_prefix("TYPE:") {
+                Err(AppError::InvalidInput(format!(
+                    "Redis 键 {:?} 的类型已变更为 {}（不再是 {}），已中止编辑，请刷新后查看。",
+                    key, actual, expected_type
+                )))
+            } else {
+                Err(AppError::Db(format!("Redis 操作返回未知状态：{}", other)))
+            }
+        }
+    }
+}
+
 pub async fn redis_edit_collection(
     client: &redis::Client,
     namespace: &str,
@@ -1094,124 +2125,332 @@ pub async fn redis_edit_collection(
     score: Option<f64>,
 ) -> AppResult<()> {
     let mut c = redis_conn_select(client, namespace).await?;
-    match (key_type.to_ascii_lowercase().as_str(), action.to_ascii_lowercase().as_str()) {
-        ("hash", "set") => {
+    match (
+        key_type.to_ascii_lowercase().as_str(),
+        action.to_ascii_lowercase().as_str(),
+    ) {
+        ("hash", "add") => {
             let f = field.ok_or_else(|| AppError::InvalidInput("Missing hash field".into()))?;
+            if f.is_empty() {
+                return Err(AppError::InvalidInput("Hash field cannot be empty".into()));
+            }
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("HSET")
+            // Atomically check key still exists as `hash` AND field does not exist (HSETNX semantics) (#6 / #8)
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'hash' then return 'TYPE:' .. t end
+                if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 'EXISTS' end
+                redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(f)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(
+                &status,
+                key,
+                "hash",
+                Some(format!(
+                    "Hash 字段 {:?} 已存在，已阻止隐式覆盖。如需修改请确认覆盖。",
+                    f
+                )),
+            )?;
+        }
+        ("hash", "set") => {
+            let f = field.ok_or_else(|| AppError::InvalidInput("Missing hash field".into()))?;
+            if f.is_empty() {
+                return Err(AppError::InvalidInput("Hash field cannot be empty".into()));
+            }
+            let v = value.unwrap_or("");
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'hash' then return 'TYPE:' .. t end
+                redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
+                .arg(key)
+                .arg(f)
+                .arg(v)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "hash", None)?;
         }
         ("hash", "del") => {
             let f = field.ok_or_else(|| AppError::InvalidInput("Missing hash field".into()))?;
-            let _: redis::Value = redis::cmd("HDEL")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'hash' then return 'TYPE:' .. t end
+                redis.call('HDEL', KEYS[1], ARGV[1])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(f)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "hash", None)?;
         }
         ("list", "push") => {
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("RPUSH")
+            // Atomically verify key still exists as `list` so pushing to an expired queue NEVER recreates a permanent key (#8)
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'list' then return 'TYPE:' .. t end
+                redis.call('RPUSH', KEYS[1], ARGV[1])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "list", None)?;
         }
         ("list", "set") => {
             let idx: i64 = field
                 .and_then(|f| f.parse::<i64>().ok())
                 .ok_or_else(|| AppError::InvalidInput("Invalid list index".into()))?;
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("LSET")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'list' then return 'TYPE:' .. t end
+                redis.call('LSET', KEYS[1], tonumber(ARGV[1]), ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(idx)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "list", None)?;
         }
         ("list", "del") => {
-            let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("LREM")
-                .arg(key)
+            let idx: i64 = field
+                .and_then(|f| f.parse::<i64>().ok())
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "删除列表元素需要提供有效的非负索引位置（防止重复值误删首项）。".into(),
+                    )
+                })?;
+            let expected = value.ok_or_else(|| {
+                AppError::InvalidInput("删除列表元素需要提供预期元素值以校验并发变更。".into())
+            })?;
+            // Atomically verify TYPE == list AND LINDEX == expected, replace with unique tombstone, and LREM 1 (#5 / #8)
+            let tombstone = format!("__nebula_list_del_{}", uuid::Uuid::new_v4());
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'list' then return 'TYPE:' .. t end
+                local cur = redis.call('LINDEX', KEYS[1], tonumber(ARGV[1]))
+                if cur == false or cur ~= ARGV[2] then
+                    return 'MISMATCH'
+                end
+                redis.call('LSET', KEYS[1], tonumber(ARGV[1]), ARGV[3])
+                local removed = redis.call('LREM', KEYS[1], 1, ARGV[3])
+                if removed == 0 then return 'MISMATCH' end
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
                 .arg(1)
-                .arg(v)
+                .arg(key)
+                .arg(idx)
+                .arg(expected)
+                .arg(&tombstone)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "list", None)?;
         }
         ("set", "add") => {
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("SADD")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'set' then return 'TYPE:' .. t end
+                redis.call('SADD', KEYS[1], ARGV[1])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "set", None)?;
         }
         ("set", "del") => {
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("SREM")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'set' then return 'TYPE:' .. t end
+                redis.call('SREM', KEYS[1], ARGV[1])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "set", None)?;
         }
         ("zset", "add") => {
-            let v = value.unwrap_or("");
-            let s = score.unwrap_or(0.0);
-            let _: redis::Value = redis::cmd("ZADD")
+            let v = value.ok_or_else(|| AppError::InvalidInput("Missing ZSet member".into()))?;
+            let s = score
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| AppError::InvalidInput("ZSet 分数不能为空且必须是有效数字。".into()))?;
+            // Atomically check key still exists as `zset` AND member does NOT already exist (#8 / #11)
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'zset' then return 'TYPE:' .. t end
+                if redis.call('ZSCORE', KEYS[1], ARGV[2]) ~= false then return 'EXISTS' end
+                redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(s)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(
+                &status,
+                key,
+                "zset",
+                Some(format!(
+                    "ZSet 成员 {:?} 已存在，已阻止隐式改写分数。如需修改请确认更新分数。",
+                    v
+                )),
+            )?;
+        }
+        ("zset", "set") => {
+            let v = value.ok_or_else(|| AppError::InvalidInput("Missing ZSet member".into()))?;
+            let s = score
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| AppError::InvalidInput("ZSet 分数不能为空且必须是有效数字。".into()))?;
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'zset' then return 'TYPE:' .. t end
+                redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
+                .arg(key)
+                .arg(s)
+                .arg(v)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "zset", None)?;
         }
         ("zset", "del") => {
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("ZREM")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'zset' then return 'TYPE:' .. t end
+                redis.call('ZREM', KEYS[1], ARGV[1])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "zset", None)?;
         }
         ("stream", "add") => {
             let f = field.filter(|s| !s.is_empty()).unwrap_or("data");
             let v = value.unwrap_or("");
-            let _: redis::Value = redis::cmd("XADD")
+            let lua = r#"
+                local t = redis.call('TYPE', KEYS[1]).ok
+                if t == 'none' then return 'NONE' end
+                if t ~= 'stream' then return 'TYPE:' .. t end
+                redis.call('XADD', KEYS[1], '*', ARGV[1], ARGV[2])
+                return 'OK'
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
                 .arg(key)
-                .arg("*")
                 .arg(f)
                 .arg(v)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
+            interpret_redis_lua_mutation_status(&status, key, "stream", None)?;
         }
         ("ttl", "set") => {
-            let ttl = score.unwrap_or(-1.0) as i64;
-            if ttl < 0 {
-                let _: redis::Value = redis::cmd("PERSIST")
-                    .arg(key)
-                    .query_async(&mut c)
-                    .await
-                    .map_err(|e| AppError::Db(e.to_string()))?;
-            } else {
-                let _: redis::Value = redis::cmd("EXPIRE")
-                    .arg(key)
-                    .arg(ttl)
-                    .query_async(&mut c)
-                    .await
-                    .map_err(|e| AppError::Db(e.to_string()))?;
+            let ttl = validate_redis_ttl_value(score)?;
+            // Atomically verify key exists before EXPIRE / PERSIST so expired keys NEVER report success (#9)
+            let lua = r#"
+                if redis.call('EXISTS', KEYS[1]) == 0 then
+                    return 'NONE'
+                end
+                local ttl = tonumber(ARGV[1])
+                if ttl == -1 then
+                    redis.call('PERSIST', KEYS[1])
+                    return 'OK'
+                else
+                    local ok = redis.call('EXPIRE', KEYS[1], ttl)
+                    if ok == 1 then return 'OK' else return 'NONE' end
+                end
+            "#;
+            let status: String = redis::cmd("EVAL")
+                .arg(lua)
+                .arg(1)
+                .arg(key)
+                .arg(ttl)
+                .query_async(&mut c)
+                .await
+                .map_err(|e| AppError::Db(e.to_string()))?;
+            if status != "OK" {
+                return Err(AppError::NotFound(format!(
+                    "Redis 键 {:?} 已过期或不存在，无法修改有效期，请刷新列表。",
+                    key
+                )));
             }
         }
         _ => {
@@ -1510,7 +2749,10 @@ pub async fn mysql_search_database(
         );
         let where_clause = search_cols.join(" OR ");
         let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
-        let matched_rows: u64 = match pool.fetch_one(count_sql.as_str()).await {
+        let matched_rows: u64 = match sqlx::raw_sql(sqlx::AssertSqlSafe(count_sql))
+            .fetch_one(pool)
+            .await
+        {
             Ok(row) => {
                 let n = row
                     .try_get::<i64, _>(0)
@@ -1587,7 +2829,10 @@ pub async fn pg_search_database(
         );
         let where_clause = search_cols.join(" OR ");
         let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, where_clause);
-        let matched_rows: u64 = match sqlx::query_scalar::<_, i64>(&count_sql).fetch_one(pool).await
+        let matched_rows: u64 =
+            match sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql))
+                .fetch_one(pool)
+                .await
         {
             Ok(n) if n > 0 => n as u64,
             _ => continue,
@@ -1681,4 +2926,324 @@ pub async fn sqlite_search_database(
 
     hits.sort_by(|a, b| b.matched_rows.cmp(&a.matched_rows));
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_dump_exports_over_50k_rows_preserves_blobs_and_rejects_missing_tables() {
+        let src = rusqlite::Connection::open_in_memory().unwrap();
+        src.execute_batch(
+            "CREATE TABLE big_tbl (id INTEGER PRIMARY KEY, label TEXT, payload BLOB); \
+             CREATE INDEX idx_big_label ON big_tbl(label);",
+        )
+        .unwrap();
+
+        let blob_45: Vec<u8> = (0u8..45u8).collect();
+        src.execute_batch("BEGIN TRANSACTION;").unwrap();
+        {
+            let mut stmt = src
+                .prepare("INSERT INTO big_tbl (id, label, payload) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 1..=50_001i64 {
+                if i == 1 {
+                    stmt.execute(rusqlite::params![i, "first'row", &blob_45]).unwrap();
+                } else {
+                    stmt.execute(rusqlite::params![i, format!("row_{}", i), Option::<Vec<u8>>::None])
+                        .unwrap();
+                }
+            }
+        }
+        src.execute_batch("COMMIT;").unwrap();
+
+        let src_arc = Arc::new(Mutex::new(src));
+
+        // Nonexistent table must return an explicit error
+        let missing = sqlite_dump_sql(&src_arc, &["does_not_exist".to_string()], true, true).await;
+        assert!(missing.is_err());
+
+        // Dump full 50,001-row table with schema + BLOB
+        let dumped = sqlite_dump_sql(&src_arc, &["big_tbl".to_string()], true, true)
+            .await
+            .expect("dump must succeed");
+        assert_eq!(dumped.total_rows, 50_001);
+        assert_eq!(dumped.table_stats.len(), 1);
+        assert_eq!(dumped.table_stats[0].rows_exported, 50_001);
+        assert!(dumped.sql.contains("CREATE INDEX idx_big_label"));
+
+        // Restore into a fresh SQLite DB and verify exact row count & exact 45-byte BLOB type/bytes!
+        let dst = rusqlite::Connection::open_in_memory().unwrap();
+        dst.execute_batch(&dumped.sql).expect("restore must succeed");
+
+        let restored_count: i64 = dst
+            .query_row("SELECT COUNT(*) FROM big_tbl", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored_count, 50_001);
+
+        let (restored_type, restored_blob, restored_label): (String, Vec<u8>, String) = dst
+            .query_row(
+                "SELECT typeof(payload), payload, label FROM big_tbl WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(restored_type, "blob");
+        assert_eq!(restored_blob, blob_45);
+        assert_eq!(restored_label, "first'row");
+    }
+
+    #[test]
+    fn redis_ttl_validation_and_glob_escape_enforce_r10_safety_guards() {
+        // R10 #2: Strict TTL validation rejects missing, 0, decimals, NaN, and < -1
+        assert!(validate_redis_ttl_value(None).is_err());
+        assert!(validate_redis_ttl_value(Some(0.0)).is_err());
+        assert!(validate_redis_ttl_value(Some(0.5)).is_err());
+        assert!(validate_redis_ttl_value(Some(-2.0)).is_err());
+        assert!(validate_redis_ttl_value(Some(f64::NAN)).is_err());
+        assert_eq!(validate_redis_ttl_value(Some(-1.0)).unwrap(), -1);
+        assert_eq!(validate_redis_ttl_value(Some(60.0)).unwrap(), 60);
+
+        // R10 #3: Glob metacharacters in Redis key prefixes are escaped literally
+        assert_eq!(escape_redis_glob_literal("job[12]:"), "job\\[12\\]:");
+        assert_eq!(escape_redis_glob_literal("a*b?c\\d:"), "a\\*b\\?c\\\\d:");
+
+        // R11 #5/#8/#11: Atomic Lua mutation status interpreter rejects expired keys, type changes, and duplicates
+        assert!(interpret_redis_lua_mutation_status("OK", "k", "list", None).is_ok());
+        assert!(interpret_redis_lua_mutation_status("NONE", "k", "list", None).is_err());
+        let type_err = interpret_redis_lua_mutation_status("TYPE:hash", "k", "string", None)
+            .expect_err("type change must fail");
+        assert!(type_err.to_string().contains("hash"));
+        assert!(interpret_redis_lua_mutation_status("EXISTS", "k", "zset", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn live_isolated_redis_verifies_r11_select_type_ttl_overwrite_and_collection_atomicity() {
+        let redis_bin = [
+            std::path::PathBuf::from(r"C:\Program Files\Redis\redis-server.exe"),
+            std::path::PathBuf::from("redis-server"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+        let Some(bin) = redis_bin else {
+            return;
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let work_dir = std::env::temp_dir().join(format!("nebula_redis_r11_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let mut child = std::process::Command::new(&bin)
+            .arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--databases")
+            .arg("1")
+            .arg("--save")
+            .arg("")
+            .arg("--appendonly")
+            .arg("no")
+            .arg("--dir")
+            .arg(&work_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn isolated redis-server");
+
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/0", port)).unwrap();
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(mut c) = client.get_multiplexed_async_connection().await {
+                if redis::cmd("PING").query_async::<String>(&mut c).await.is_ok() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(ready, "isolated redis-server failed to start");
+
+        let test_res = async {
+            // Seed db0 with a string key
+            crate::db::nosql_drivers::redis_set_key(
+                &client,
+                "db0",
+                "sample:key",
+                "string",
+                serde_json::json!("v1"),
+                Some(7200),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+
+            // R11 #3: SELECT db1 on a 1-DB server MUST fail and NEVER touch db0!
+            assert!(
+                redis_preview_delete_prefix(&client, "db1", "sample:").await.is_err(),
+                "preview on invalid db1 must fail"
+            );
+            assert!(
+                redis_edit_collection(&client, "db1", "sample:key", "ttl", "set", None, None, Some(120.0))
+                    .await
+                    .is_err(),
+                "TTL edit on invalid db1 must fail"
+            );
+            let d0 = crate::db::nosql_drivers::redis_get_key_detail(&client, "db0", "sample:key", 0, 50)
+                .await
+                .unwrap();
+            assert!(d0.ttl_secs > 6000, "db0 key TTL must remain untouched (~7200), got {}", d0.ttl_secs);
+
+            // R11 #7: Overwrite string with new TTL=60 (preserve_ttl=false, overwrite=true)
+            crate::db::nosql_drivers::redis_set_key(
+                &client,
+                "db0",
+                "sample:key",
+                "string",
+                serde_json::json!("v2"),
+                Some(60),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let d0_after =
+                crate::db::nosql_drivers::redis_get_key_detail(&client, "db0", "sample:key", 0, 50)
+                    .await
+                    .unwrap();
+            assert_eq!(d0_after.value, serde_json::json!("v2"));
+            assert!(d0_after.ttl_secs > 0 && d0_after.ttl_secs <= 60);
+
+            // R11 #5: Replace key with Hash, then attempt preserve_ttl string save -> MUST fail & keep Hash!
+            crate::db::nosql_drivers::redis_set_key(
+                &client,
+                "db0",
+                "sample:key",
+                "hash",
+                serde_json::json!({"f1": "a", "f2": "b"}),
+                Some(-1),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let type_mismatch_err = crate::db::nosql_drivers::redis_set_key(
+                &client,
+                "db0",
+                "sample:key",
+                "string",
+                serde_json::json!("stale string"),
+                None,
+                true,
+                false,
+            )
+            .await
+            .expect_err("saving stale string editor over a Hash must fail");
+            assert!(type_mismatch_err.to_string().contains("hash"));
+            let still_hash =
+                crate::db::nosql_drivers::redis_get_key_detail(&client, "db0", "sample:key", 0, 50)
+                    .await
+                    .unwrap();
+            assert_eq!(still_hash.key_type, "hash");
+
+            // R11 #8 & #9: Operations on nonexistent/expired key MUST fail and NEVER recreate permanent key
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:list", "list", "push", None, Some("item"), None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:hash", "hash", "add", Some("f"), Some("v"), None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:set", "set", "add", None, Some("m"), None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:zset", "zset", "add", None, Some("m"), Some(1.0))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:key", "ttl", "set", None, None, Some(60.0))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "expired:key", "ttl", "set", None, None, Some(-1.0))
+                    .await
+                    .is_err()
+            );
+            let mut raw_c = client.get_multiplexed_async_connection().await.unwrap();
+            let recreated: i64 = redis::cmd("EXISTS")
+                .arg("expired:list")
+                .query_async(&mut raw_c)
+                .await
+                .unwrap();
+            assert_eq!(recreated, 0, "expired list must NOT be recreated");
+
+            // R11 #11: ZSet add rejects existing member alice (score 99) and empty/None score; set updates cleanly
+            crate::db::nosql_drivers::redis_set_key(
+                &client,
+                "db0",
+                "board",
+                "zset",
+                serde_json::json!([{"member": "alice", "score": 99}]),
+                Some(-1),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                redis_edit_collection(&client, "db0", "board", "zset", "add", None, Some("alice"), None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                redis_edit_collection(&client, "db0", "board", "zset", "add", None, Some("alice"), Some(0.0))
+                    .await
+                    .is_err()
+            );
+            let score_after_blocked: f64 = redis::cmd("ZSCORE")
+                .arg("board")
+                .arg("alice")
+                .query_async(&mut raw_c)
+                .await
+                .unwrap();
+            assert_eq!(score_after_blocked, 99.0);
+            redis_edit_collection(&client, "db0", "board", "zset", "set", None, Some("alice"), Some(150.0))
+                .await
+                .unwrap();
+            let score_after_set: f64 = redis::cmd("ZSCORE")
+                .arg("board")
+                .arg("alice")
+                .query_async(&mut raw_c)
+                .await
+                .unwrap();
+            assert_eq!(score_after_set, 150.0);
+
+            // PERSIST on an already-persistent existing key succeeds cleanly
+            redis_edit_collection(&client, "db0", "board", "ttl", "set", None, None, Some(-1.0))
+                .await
+                .unwrap();
+        };
+
+        let res = std::panic::AssertUnwindSafe(test_res);
+        let outcome = futures_util::FutureExt::catch_unwind(res).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&work_dir);
+        if let Err(p) = outcome {
+            std::panic::resume_unwind(p);
+        }
+    }
 }

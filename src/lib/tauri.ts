@@ -22,6 +22,7 @@ import type {
   DbSecretInput,
   DbTableMetadata,
   DbTestResult,
+  DirDownloadConflictReport,
   DirListingResponse,
   EncryptedBackupSummary,
   HistoryEntry,
@@ -34,6 +35,7 @@ import type {
   PortForwardState,
   QuickConnectRequest,
   RedisKeyDetail,
+  RedisPrefixPreview,
   ServerMetrics,
   Session,
   SessionGroup,
@@ -174,7 +176,7 @@ export const api = {
   sftpChmodRemote: (connectionId: string, path: string, mode: number) =>
     invoke<void>("sftp_chmod_remote", { connectionId, path, mode }),
   sftpReadText: (connectionId: string, path: string) =>
-    invoke<string>("sftp_read_text", { connectionId, path }),
+    invoke<import("../types").RemoteTextFile>("sftp_read_text", { connectionId, path }),
   sftpWriteText: (connectionId: string, path: string, content: string) =>
     invoke<void>("sftp_write_text", { connectionId, path, content }),
   sftpDeleteLocal: (path: string, isDir: boolean) =>
@@ -278,17 +280,25 @@ export const api = {
       sortJson: opts?.sortJson ?? null,
       projectionJson: opts?.projectionJson ?? null,
     }),
-  dbExecuteQuery: (runtimeId: string, query: string, namespace?: string | null) =>
+  dbExecuteQuery: (
+    runtimeId: string,
+    query: string,
+    namespace?: string | null,
+    queryId?: string | null
+  ) =>
     invoke<DbQueryResult>("db_execute_query", {
       runtimeId,
       namespace: namespace ?? null,
       query,
+      queryId: queryId ?? null,
     }),
-  dbCancelQuery: (runtimeId: string) => invoke<void>("db_cancel_query", { runtimeId }),
+  dbCancelQuery: (runtimeId: string, queryId?: string | null) =>
+    invoke<void>("db_cancel_query", { runtimeId, queryId: queryId ?? null }),
   dbTxBegin: (runtimeId: string, namespace?: string | null) =>
     invoke<void>("db_tx_begin", { runtimeId, namespace: namespace ?? null }),
   dbTxCommit: (runtimeId: string) => invoke<void>("db_tx_commit", { runtimeId }),
   dbTxRollback: (runtimeId: string) => invoke<void>("db_tx_rollback", { runtimeId }),
+  dbTxStatus: (runtimeId: string) => invoke<boolean>("db_tx_status", { runtimeId }),
   dbGetTableMetadata: (runtimeId: string, namespace: string, table: string) =>
     invoke<DbTableMetadata>("db_get_table_metadata", { runtimeId, namespace, table }),
   dbGetErDiagram: (runtimeId: string, namespace: string) =>
@@ -308,17 +318,39 @@ export const api = {
     includeSchema: boolean,
     includeData: boolean
   ) =>
-    invoke<string>("db_dump_sql", {
+    invoke<import("../types").DbDumpResult>("db_dump_sql", {
       runtimeId,
       namespace,
       tables,
       includeSchema,
       includeData,
     }),
+  dbSplitSqliteStatements: (sql: string) =>
+    invoke<string[]>("db_split_sqlite_statements", { sql }),
   dbRedisKeyMemory: (runtimeId: string, namespace: string, key: string) =>
     invoke<number | null>("db_redis_key_memory", { runtimeId, namespace, key }),
-  dbRedisDeletePattern: (runtimeId: string, namespace: string, pattern: string) =>
-    invoke<number>("db_redis_delete_pattern", { runtimeId, namespace, pattern }),
+  dbRedisPreviewDeletePrefix: (
+    runtimeId: string,
+    namespace: string,
+    literalPrefix: string
+  ) =>
+    invoke<RedisPrefixPreview>("db_redis_preview_delete_prefix", {
+      runtimeId,
+      namespace,
+      literalPrefix,
+    }),
+  dbRedisDeletePattern: (
+    runtimeId: string,
+    namespace: string,
+    pattern: string,
+    literalPrefix?: string | null
+  ) =>
+    invoke<number>("db_redis_delete_pattern", {
+      runtimeId,
+      namespace,
+      pattern,
+      literalPrefix: literalPrefix ?? null,
+    }),
   dbRedisEditCollection: (
     runtimeId: string,
     namespace: string,
@@ -367,15 +399,28 @@ export const api = {
       keysJson,
       unique,
     }),
-  dbRedisGetKey: (runtimeId: string, namespace: string, key: string) =>
-    invoke<RedisKeyDetail>("db_redis_get_key", { runtimeId, namespace, key }),
+  dbRedisGetKey: (
+    runtimeId: string,
+    namespace: string,
+    key: string,
+    offset?: number,
+    limit?: number
+  ) =>
+    invoke<RedisKeyDetail>("db_redis_get_key", {
+      runtimeId,
+      namespace,
+      key,
+      offset: offset ?? 0,
+      limit: limit ?? 500,
+    }),
   dbRedisSetKey: (
     runtimeId: string,
     namespace: string,
     key: string,
     keyType: string,
     value: unknown,
-    ttlSecs?: number | null
+    ttlSecs?: number | null,
+    options?: { preserveTtl?: boolean; overwrite?: boolean }
   ) =>
     invoke<void>("db_redis_set_key", {
       runtimeId,
@@ -384,6 +429,8 @@ export const api = {
       keyType,
       value,
       ttlSecs: ttlSecs ?? null,
+      preserveTtl: options?.preserveTtl ?? false,
+      overwrite: options?.overwrite ?? false,
     }),
   dbRedisDeleteKey: (runtimeId: string, namespace: string, key: string) =>
     invoke<number>("db_redis_delete_key", { runtimeId, namespace, key }),
@@ -422,11 +469,19 @@ export const api = {
       path,
       bodyJson: bodyJson ?? null,
     }),
-  dbExecuteBatch: (runtimeId: string, statements: string[], namespace?: string | null) =>
+  dbExecuteBatch: (
+    runtimeId: string,
+    statements: string[],
+    namespace?: string | null,
+    maxAffectedPerStatement?: number | null,
+    minAffectedPerStatement?: number | null
+  ) =>
     invoke<DbQueryResult>("db_execute_batch", {
       runtimeId,
       namespace: namespace ?? null,
       statements,
+      maxAffectedPerStatement: maxAffectedPerStatement ?? null,
+      minAffectedPerStatement: minAffectedPerStatement ?? null,
     }),
 
   // Database Groups
@@ -476,12 +531,34 @@ export const api = {
     invoke<string>("deploy_public_key", { connectionId, publicKey }),
   sftpUploadDir: (connectionId: string, localDir: string, remoteDir: string) =>
     invoke<number>("sftp_upload_dir", { connectionId, localDir, remoteDir }),
-  sftpDownloadDir: (connectionId: string, remoteDir: string, localDir: string) =>
-    invoke<number>("sftp_download_dir", { connectionId, remoteDir, localDir }),
+  sftpInspectDirDownloadConflicts: (
+    connectionId: string,
+    remoteDir: string,
+    localDir: string
+  ) =>
+    invoke<DirDownloadConflictReport>("sftp_inspect_dir_download_conflicts", {
+      connectionId,
+      remoteDir,
+      localDir,
+    }),
+  sftpDownloadDir: (
+    connectionId: string,
+    remoteDir: string,
+    localDir: string,
+    conflictStrategy?: "rename" | "skip" | "overwrite" | "error"
+  ) =>
+    invoke<number>("sftp_download_dir", {
+      connectionId,
+      remoteDir,
+      localDir,
+      conflictStrategy: conflictStrategy ?? null,
+    }),
   sftpDeleteRemoteRecursive: (connectionId: string, path: string, isDir: boolean) =>
     invoke<void>("sftp_delete_remote_recursive", { connectionId, path, isDir }),
   exportEncryptedBackupToFile: (filePath: string, password: string) =>
     invoke<string>("export_encrypted_backup_to_file", { filePath, password }),
+  previewEncryptedBackup: (content: string, password: string) =>
+    invoke<EncryptedBackupSummary>("preview_encrypted_backup", { content, password }),
   importEncryptedBackup: (content: string, password: string) =>
     invoke<EncryptedBackupSummary>("import_encrypted_backup", { content, password }),
   saveTextFile: (path: string, content: string) =>
@@ -523,6 +600,7 @@ export const api = {
     invoke<boolean>("verify_app_lock_password", { password }),
   clearAppLockPassword: (currentPassword: string) =>
     invoke<AppLockStatus>("clear_app_lock_password", { currentPassword }),
+  confirmAppExit: () => invoke<void>("confirm_app_exit"),
 
   // Native File & Directory Dialogs
   pickFile: async (title: string): Promise<string | null> => {
@@ -559,4 +637,6 @@ export const api = {
     listenEvent<TransferTask>("sftp-transfer-update", cb),
   onUpdateDownloadProgress: (cb: (e: UpdateDownloadProgressEvent) => void) =>
     listenEvent<UpdateDownloadProgressEvent>("update-download-progress", cb),
+  onAppExitRequested: (cb: () => void) =>
+    listenEvent<unknown>("app-exit-requested", () => cb()),
 };

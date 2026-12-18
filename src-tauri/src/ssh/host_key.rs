@@ -13,7 +13,8 @@ use crate::storage::json_store::JsonStore;
 
 pub struct HostKeyVerifier {
     store: Arc<JsonStore>,
-    pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// request_id -> (connection_id, response channel)
+    pending: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
 }
 
 impl HostKeyVerifier {
@@ -114,11 +115,17 @@ impl HostKeyVerifier {
         let (tx, rx) = oneshot::channel::<bool>();
         {
             let mut map = self.pending.lock().await;
-            map.insert(request_id.clone(), tx);
+            map.insert(request_id.clone(), (event.connection_id.clone(), tx));
         }
 
-        app.emit("ssh-host-key-prompt", &event)
-            .map_err(|e| AppError::Ssh(format!("Failed to emit host key prompt: {}", e)))?;
+        if let Err(e) = app.emit("ssh-host-key-prompt", &event) {
+            let mut map = self.pending.lock().await;
+            map.remove(&request_id);
+            return Err(AppError::Ssh(format!(
+                "Failed to emit host key prompt: {}",
+                e
+            )));
+        }
 
         match rx.await {
             Ok(accepted) => Ok(accepted),
@@ -127,11 +134,11 @@ impl HostKeyVerifier {
     }
 
     pub async fn respond(&self, request_id: &str, accept: bool) -> AppResult<()> {
-        let tx = {
+        let entry = {
             let mut map = self.pending.lock().await;
             map.remove(request_id)
         };
-        if let Some(tx) = tx {
+        if let Some((_cid, tx)) = entry {
             let _ = tx.send(accept);
             Ok(())
         } else {
@@ -139,6 +146,33 @@ impl HostKeyVerifier {
                 "Host key request {} not found",
                 request_id
             )))
+        }
+    }
+
+    /// Reject and remove all pending host-key prompts associated with a cancelled/closed connection.
+    pub async fn cancel_for_connection(&self, connection_id: &str) {
+        let senders: Vec<oneshot::Sender<bool>> = {
+            let mut map = self.pending.lock().await;
+            let matching_ids: Vec<String> = map
+                .iter()
+                .filter_map(|(req_id, (cid, _))| {
+                    if cid == connection_id {
+                        Some(req_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut removed = Vec::with_capacity(matching_ids.len());
+            for req_id in matching_ids {
+                if let Some((_cid, tx)) = map.remove(&req_id) {
+                    removed.push(tx);
+                }
+            }
+            removed
+        };
+        for tx in senders {
+            let _ = tx.send(false);
         }
     }
 
@@ -150,5 +184,33 @@ impl HostKeyVerifier {
             hosts.push(entry);
         }
         self.store.save_known_hosts(&hosts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_for_connection_rejects_only_matching_pending_prompts() {
+        let dir = std::env::temp_dir().join(format!("nebula-hk-test-{}", Uuid::new_v4()));
+        let store = Arc::new(JsonStore::new(dir.clone()).unwrap());
+        let verifier = HostKeyVerifier::new(store);
+
+        let (tx_a, rx_a) = oneshot::channel::<bool>();
+        let (tx_b, rx_b) = oneshot::channel::<bool>();
+        {
+            let mut map = verifier.pending.lock().await;
+            map.insert("req-a".into(), ("conn-a".into(), tx_a));
+            map.insert("req-b".into(), ("conn-b".into(), tx_b));
+        }
+
+        verifier.cancel_for_connection("conn-a").await;
+
+        assert_eq!(rx_a.await.unwrap(), false);
+        assert!(verifier.respond("req-b", true).await.is_ok());
+        assert_eq!(rx_b.await.unwrap(), true);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,31 +1,41 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use base64::Engine;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::RwLock;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{ConnectionState, ConnectionStateEvent, LocalShellInfo, TerminalOutputEvent};
 
 struct LocalPtySession {
+    instance_id: u64,
     master: StdMutex<Box<dyn MasterPty + Send>>,
     writer: StdMutex<Box<dyn Write + Send>>,
     child: StdMutex<Box<dyn portable_pty::Child + Send + Sync>>,
     last_size: StdMutex<(u16, u16)>,
 }
 
+pub fn should_emit_local_pty_event(
+    active_instance_id: Option<u64>,
+    event_instance_id: u64,
+) -> bool {
+    active_instance_id == Some(event_instance_id)
+}
+
 pub struct LocalPtyManager {
-    sessions: RwLock<HashMap<String, Arc<LocalPtySession>>>,
+    sessions: Arc<StdRwLock<HashMap<String, Arc<LocalPtySession>>>>,
+    next_instance_id: AtomicU64,
 }
 
 impl LocalPtyManager {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(StdRwLock::new(HashMap::new())),
+            next_instance_id: AtomicU64::new(0),
         }
     }
 
@@ -166,16 +176,26 @@ impl LocalPtyManager {
             .take_writer()
             .map_err(|e| AppError::Other(format!("Failed to open PTY writer: {}", e)))?;
 
+        let instance_id = self.next_instance_id.fetch_add(1, Ordering::SeqCst) + 1;
         let session = Arc::new(LocalPtySession {
+            instance_id,
             master: StdMutex::new(pair.master),
             writer: StdMutex::new(writer),
             child: StdMutex::new(child),
             last_size: StdMutex::new((init_cols, init_rows)),
         });
 
-        {
-            let mut map = self.sessions.write().await;
-            map.insert(connection_id.clone(), session);
+        let previous = {
+            let mut map = self
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(connection_id.clone(), session)
+        };
+        if let Some(old_sess) = previous {
+            if let Ok(mut old_child) = old_sess.child.lock() {
+                let _ = old_child.kill();
+            }
         }
 
         let _ = app.emit(
@@ -191,12 +211,25 @@ impl LocalPtyManager {
 
         let app_clone = app.clone();
         let conn_clone = connection_id.clone();
+        let sessions_ref = self.sessions.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let is_current = {
+                            let map = sessions_ref
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner());
+                            should_emit_local_pty_event(
+                                map.get(&conn_clone).map(|s| s.instance_id),
+                                instance_id,
+                            )
+                        };
+                        if !is_current {
+                            break;
+                        }
                         let encoded = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
                         let _ = app_clone.emit(
                             "ssh-terminal-output",
@@ -209,16 +242,33 @@ impl LocalPtyManager {
                     Err(_) => break,
                 }
             }
-            let _ = app_clone.emit(
-                "ssh-connection-state",
-                ConnectionStateEvent {
-                    connection_id: conn_clone,
-                    state: ConnectionState::Disconnected,
-                    message: Some("Local shell exited".into()),
-                    attempt: None,
-                    max_attempts: None,
-                },
-            );
+            // Only emit "Local shell exited" and clear entry if this reader still owns the active instance_id (#12)
+            let should_emit_exit = {
+                let mut map = sessions_ref
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if should_emit_local_pty_event(
+                    map.get(&conn_clone).map(|s| s.instance_id),
+                    instance_id,
+                ) {
+                    map.remove(&conn_clone);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit_exit {
+                let _ = app_clone.emit(
+                    "ssh-connection-state",
+                    ConnectionStateEvent {
+                        connection_id: conn_clone,
+                        state: ConnectionState::Disconnected,
+                        message: Some("Local shell exited".into()),
+                        attempt: None,
+                        max_attempts: None,
+                    },
+                );
+            }
         });
 
         Ok(chosen)
@@ -226,7 +276,10 @@ impl LocalPtyManager {
 
     pub async fn send_input(&self, connection_id: &str, data: &str) -> AppResult<()> {
         let sess = {
-            let map = self.sessions.read().await;
+            let map = self
+                .sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             map.get(connection_id).cloned()
         }
         .ok_or_else(|| AppError::NotFound(format!("Local terminal {} not found", connection_id)))?;
@@ -244,7 +297,10 @@ impl LocalPtyManager {
 
     pub async fn resize(&self, connection_id: &str, cols: u16, rows: u16) -> AppResult<()> {
         let sess = {
-            let map = self.sessions.read().await;
+            let map = self
+                .sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             map.get(connection_id).cloned()
         };
         if let Some(sess) = sess {
@@ -277,7 +333,10 @@ impl LocalPtyManager {
 
     pub async fn close(&self, connection_id: &str) -> AppResult<()> {
         let removed = {
-            let mut map = self.sessions.write().await;
+            let mut map = self
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             map.remove(connection_id)
         };
         if let Some(sess) = removed {
@@ -294,4 +353,18 @@ fn command_exists(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_emit_local_pty_event;
+
+    #[test]
+    fn stale_local_pty_instance_events_are_ignored_after_reconnect() {
+        // Active session is instance #2 (reconnected on same connectionId)
+        assert!(!should_emit_local_pty_event(Some(2), 1));
+        assert!(should_emit_local_pty_event(Some(2), 2));
+        // Already closed (None) -> old reader exit event must not re-emit
+        assert!(!should_emit_local_pty_event(None, 1));
+    }
 }

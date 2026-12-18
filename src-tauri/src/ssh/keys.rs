@@ -134,7 +134,7 @@ pub fn generate_ssh_key(
         )));
     }
 
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
     let alg = match algorithm.to_lowercase().as_str() {
         "rsa" => Algorithm::Rsa { hash: None },
         _ => Algorithm::Ed25519,
@@ -148,7 +148,7 @@ pub fn generate_ssh_key(
     } else {
         comment.trim().to_string()
     };
-    private_key.set_comment(&final_comment);
+    private_key.set_comment(final_comment.as_str());
 
     let public_key_str = private_key
         .public_key()

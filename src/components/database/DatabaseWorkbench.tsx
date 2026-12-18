@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
@@ -60,11 +61,29 @@ import {
   Zap,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
-import { getDbEngineMeta, isSqlEngine } from "../../lib/dbEngines";
+import {
+  registerSqlDraftFlusher,
+  unregisterSqlDraftFlusher,
+} from "../../lib/appExitGuard";
+import {
+  isGridLoadCurrent,
+  isGridSourceAligned,
+  isSameGridObject,
+  type LoadedGridSource,
+} from "../../lib/dbGridState";
+import {
+  registerDbTabDirtyGuard,
+  unregisterDbTabDirtyGuard,
+  type DbTabDirtyGuard,
+} from "../../lib/dbTabGuards";
+import { engineSupportsTransactions, getDbEngineMeta, isSqlEngine } from "../../lib/dbEngines";
 import { classifyDbTlsError, formatSslModeShort, getTlsRecoveryPolicy } from "../../lib/dbTls";
 import {
+  buildCsvText,
+  buildJsonExportPayload,
   buildSqlInserts,
   buildXlsxBytes,
+  findDuplicateSqlExportColumns,
   formatSqlLiteral,
   quoteSqlIdentifier,
   triggerBinaryDownload,
@@ -74,10 +93,59 @@ import {
   groupForeignKeysByColumn,
   type DbForeignKeyGroup,
 } from "../../lib/fkNavigation";
+import {
+  buildGridCopyPayload,
+  buildGridCopyText,
+  buildGridPasteDrafts,
+  computeDisplayedGridRows,
+  computeVisibleColumnEntries,
+  parseClipboardTsv,
+  resolveInternalPasteMatrix,
+  type GridInternalClipboardPayload,
+  type VisibleColumnEntry,
+} from "../../lib/gridClipboard";
+import {
+  createSingleFlightRunner,
+  mergeEditingCellIntoEditedCells,
+} from "../../lib/gridCommitCoordinator";
+import {
+  buildGridSavePlan,
+  canLocateGridRow,
+  decodeGridDraftValue,
+  encodeGridLiteral,
+  GRID_NULL_SENTINEL,
+} from "../../lib/gridMutation";
 import { qualifyTableName } from "../../lib/importUtils";
+import {
+  applyQueryBatchResults,
+  applyQueryFailure,
+  applyQuerySingleResult,
+  applyQueryStart,
+  classifyConsoleSqlPreviewImpact,
+  filterExportColumnsAndRows,
+  hydrateEmptyPreviewColumns,
+  resolveActiveQueryView,
+  resolveQueryResultActionContext,
+  resolveSqlExportTarget,
+} from "../../lib/queryResultState";
+import { buildDbTargetSignature } from "../../lib/reconnectSync";
+import {
+  buildRedisKeyTree,
+  buildRedisPrefixScanPattern,
+  validateNewRedisKeyPayload,
+  type RedisTreeNode,
+} from "../../lib/redisGuards";
 import { detectDangerousDbQuery, getEnvMeta } from "../../lib/safety";
 import { formatSql, validateExplainSql } from "../../lib/sqlFormatter";
 import { extractSqlParams, splitSqlStatements, substituteSqlParams } from "../../lib/sqlParams";
+import {
+  buildSqlDraftScopeKey,
+  closeSqlTabEntry,
+  createNextSqlDraftTab,
+  loadSqlDrafts,
+  restoreSqlDraftTabs,
+  saveSqlDrafts,
+} from "../../lib/sqlTabsStorage";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
 import { DbFilterSortBar } from "./DbFilterSortBar";
@@ -100,6 +168,10 @@ import type {
 const DbImportModal = lazy(() =>
   import("./DbImportModal").then((m) => ({ default: m.DbImportModal }))
 );
+
+// Shared across open DB tabs so copying a Grid range in one tab and pasting in another
+// preserves exact SQL NULL / "" / "  " / literal "NULL" semantics (#8).
+let lastInternalGridClipboard: GridInternalClipboardPayload | null = null;
 const DbCreateTableModal = lazy(() =>
   import("./DbCreateTableModal").then((m) => ({ default: m.DbCreateTableModal }))
 );
@@ -127,98 +199,6 @@ const DbEsInspectorBar = lazy(() =>
 const DbFindInDatabaseModal = lazy(() =>
   import("./DbFindInDatabaseModal").then((m) => ({ default: m.DbFindInDatabaseModal }))
 );
-
-function parseClipboardTsv(text: string): string[][] {
-  const clean = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (clean[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"' && cell.length === 0) {
-      inQuotes = true;
-    } else if (ch === "\t") {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  // Strip trailing completely empty line caused by Excel's trailing newline
-  while (rows.length > 0 && rows[rows.length - 1]!.every((c) => c === "")) {
-    rows.pop();
-  }
-  return rows;
-}
-
-interface RedisTreeNode {
-  name: string;
-  fullPath: string;
-  children: Map<string, RedisTreeNode>;
-  item?: DbObjectItem;
-  count: number;
-}
-
-function buildRedisTree(items: DbObjectItem[]): RedisTreeNode {
-  const root: RedisTreeNode = { name: "", fullPath: "", children: new Map(), count: 0 };
-  for (const item of items) {
-    const parts = item.name.split(":").filter(Boolean);
-    if (parts.length <= 1) {
-      root.children.set(`__leaf__${item.name}`, {
-        name: item.name,
-        fullPath: item.name,
-        children: new Map(),
-        item,
-        count: 1,
-      });
-      root.count++;
-      continue;
-    }
-    let cur = root;
-    cur.count++;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i]!;
-      const isLast = i === parts.length - 1;
-      const prefix = parts.slice(0, i + 1).join(":");
-      const mapKey = isLast ? `__leaf__${item.name}` : `dir:${part}`;
-      let child = cur.children.get(mapKey);
-      if (!child) {
-        child = {
-          name: isLast ? part : `${part}:`,
-          fullPath: isLast ? item.name : prefix,
-          children: new Map(),
-          item: isLast ? item : undefined,
-          count: 0,
-        };
-        cur.children.set(mapKey, child);
-      }
-      child.count++;
-      cur = child;
-    }
-  }
-  return root;
-}
 
 interface QueryResultEntry {
   title: string;
@@ -271,33 +251,7 @@ function isSystemNamespace(engine: DbEngine, name: string): boolean {
   return false;
 }
 
-const SQL_DRAFTS_STORAGE_KEY = "nebula_db_sql_drafts_v1";
 const SAVED_SQL_STORAGE_KEY = "nebula_db_saved_queries_v1";
-
-function loadSqlDrafts(scopeKey: string): { id: string; title: string; sql: string }[] | null {
-  try {
-    const raw = localStorage.getItem(SQL_DRAFTS_STORAGE_KEY);
-    if (!raw) return null;
-    const all = JSON.parse(raw) as Record<string, { id: string; title: string; sql: string }[]>;
-    const list = all[scopeKey];
-    return Array.isArray(list) && list.length > 0 ? list : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveSqlDrafts(scopeKey: string, tabs: { id: string; title: string; sql: string }[]): void {
-  try {
-    const raw = localStorage.getItem(SQL_DRAFTS_STORAGE_KEY);
-    const all = raw
-      ? (JSON.parse(raw) as Record<string, { id: string; title: string; sql: string }[]>)
-      : {};
-    all[scopeKey] = tabs.slice(0, 12);
-    localStorage.setItem(SQL_DRAFTS_STORAGE_KEY, JSON.stringify(all));
-  } catch {
-    // ignore quota error
-  }
-}
 
 function loadSavedSqlQueries(): SavedSqlQuery[] {
   try {
@@ -434,14 +388,6 @@ const ExportDropdown: React.FC<ExportDropdownProps> = ({
   );
 };
 
-function escapeCsvCell(val: unknown): string {
-  const s = formatCopyCell(val);
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
 function downloadTextFile(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -488,6 +434,7 @@ interface DatabaseWorkbenchProps {
 export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbTab }) => {
   const { t } = useI18n();
   const reconnectDbTab = useAppStore((s) => s.reconnectDbTab);
+  const setDbTabTxActive = useAppStore((s) => s.setDbTabTxActive);
   const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
   const openDbModal = useAppStore((s) => s.openDbModal);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -500,9 +447,11 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
   const meta = getDbEngineMeta(dbTab.engine);
   const isSql = isSqlEngine(dbTab.engine);
+  const supportsTx = engineSupportsTransactions(dbTab.engine);
   const isRedis = dbTab.engine === "redis";
   const isMongo = dbTab.engine === "mongodb";
   const isEs = dbTab.engine === "elasticsearch";
+  const activeSqlQueryIdRef = useRef<string | null>(null);
 
   // Root ref & Ctrl+Wheel zoom toast state (zoom value lives globally in AppSettings)
   const rootRef = useRef<HTMLDivElement>(null);
@@ -538,9 +487,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     const initialNonSys = dbTab.namespaces.find((n) => !isSystemNamespace(dbTab.engine, n.name));
     return initialNonSys?.name || dbTab.namespaces[0]?.name || "";
   });
+  const selectedNsRef = useRef(selectedNs);
+  selectedNsRef.current = selectedNs;
   const [fkBackStack, setFkBackStack] = useState<FkNavSnapshot[]>([]);
   const [fkMatchedRowOrigIdx, setFkMatchedRowOrigIdx] = useState<number | null>(null);
   const navReqIdRef = useRef(0);
+  const objectsLoadReqIdRef = useRef(0);
+  const activeRuntimeIdRef = useRef(dbTab.runtimeId);
+  activeRuntimeIdRef.current = dbTab.runtimeId;
   const skipNsResetRef = useRef(false);
   const [objects, setObjects] = useState<DbObjectItem[]>([]);
   const [routines, setRoutines] = useState<DbRoutineItem[]>([]);
@@ -551,6 +505,24 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [redisPattern, setRedisPattern] = useState("*");
   const [loadingObjects, setLoadingObjects] = useState(false);
   const [selectedObj, setSelectedObj] = useState<DbObjectItem | null>(null);
+  const selectedObjRef = useRef<DbObjectItem | null>(null);
+  selectedObjRef.current = selectedObj;
+  const [loadedSource, setLoadedSource] = useState<LoadedGridSource | null>(null);
+  const loadedSourceRef = useRef<LoadedGridSource | null>(null);
+  loadedSourceRef.current = loadedSource;
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
+  const [loadedRedisSource, setLoadedRedisSource] = useState<{
+    runtimeId: string;
+    namespace: string;
+    key: string;
+  } | null>(null);
+  const loadedRedisSourceRef = useRef<{
+    runtimeId: string;
+    namespace: string;
+    key: string;
+  } | null>(null);
+  loadedRedisSourceRef.current = loadedRedisSource;
+  const [redisLoadError, setRedisLoadError] = useState<string | null>(null);
 
   // Main view mode
   const [activeView, setActiveView] = useState<"data" | "structure" | "query">("data");
@@ -589,7 +561,24 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     mode: "view" | "table";
     name: string;
     sql: string;
+    sourceNamespace: string;
+    targetNamespace: string;
   } | null>(null);
+  const [sqlExportModal, setSqlExportModal] = useState<{
+    res: DbQueryResult;
+    targetTable: string;
+    targetNamespace: string;
+    sourceNamespace: string;
+    selectedCols: boolean[];
+    targetColNames: string[];
+    executedSql?: string | null;
+  } | null>(null);
+  const [previewStaleReason, setPreviewStaleReason] = useState<string | null>(null);
+  const previewStaleReasonRef = useRef<string | null>(null);
+  const updatePreviewStaleReason = useCallback((reason: string | null) => {
+    previewStaleReasonRef.current = reason;
+    setPreviewStaleReason(reason);
+  }, []);
   const [createDbOpen, setCreateDbOpen] = useState(false);
   const [newDbName, setNewDbName] = useState("");
   const [sqlParamPrompt, setSqlParamPrompt] = useState<{
@@ -619,6 +608,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [txMode, setTxMode] = useState<"auto" | "manual">("auto");
   const [txActive, setTxActive] = useState(false);
   const [txBusy, setTxBusy] = useState(false);
+  const txBusyRef = useRef(false);
+  txBusyRef.current = txBusy;
 
   // Enhanced Structure Editor (Modify Column + Add Index)
   const [modifyingCol, setModifyingCol] = useState<{
@@ -637,10 +628,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     rowOrigIdx: number;
     colIdx: number;
     value: string;
+    isNull: boolean;
   } | null>(null);
   const [editedCells, setEditedCells] = useState<Record<string, string>>({});
   const [deletedRowIdxs, setDeletedRowIdxs] = useState<number[]>([]);
   const [insertedRows, setInsertedRows] = useState<Record<string, string>[]>([]);
+  const [pasteFirstRowAsHeader, setPasteFirstRowAsHeader] = useState(false);
+  const [pasteEmptyAsNull, setPasteEmptyAsNull] = useState(false);
   const [committingEdits, setCommittingEdits] = useState(false);
   const [sqlPreviewOpen, setSqlPreviewOpen] = useState(false);
 
@@ -677,11 +671,36 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [savedMenuOpen, setSavedMenuOpen] = useState(false);
   const [savingQueryName, setSavingQueryName] = useState<string | null>(null);
 
-  // Multi-tab Query console state (persisted per connection in localStorage)
-  const draftScopeKey = dbTab.dbId.startsWith("quick-")
-    ? `${dbTab.engine}:${dbTab.host}:${dbTab.port}`
-    : dbTab.dbId;
-  const queryTabCounterRef = useRef(1);
+  // Multi-tab Query console state (persisted per connection workspace slot in localStorage)
+  const draftScopeKey = useMemo(
+    () =>
+      buildSqlDraftScopeKey({
+        dbId: dbTab.dbId,
+        engine: dbTab.engine,
+        host: dbTab.host,
+        port: dbTab.port,
+        username: dbTab.username,
+        database: dbTab.database,
+        filePath: dbTab.filePath,
+        draftSlot: dbTab.draftSlot,
+      }),
+    [
+      dbTab.dbId,
+      dbTab.engine,
+      dbTab.host,
+      dbTab.port,
+      dbTab.username,
+      dbTab.database,
+      dbTab.filePath,
+      dbTab.draftSlot,
+    ]
+  );
+  const initialDraftRestore = useMemo(() => {
+    const saved = loadSqlDrafts(draftScopeKey);
+    return restoreSqlDraftTabs(saved, meta.sampleQuery);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const queryTabCounterRef = useRef(initialDraftRestore.nextCounter);
   const [queryTabs, setQueryTabs] = useState<
     {
       id: string;
@@ -691,43 +710,71 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       error: string | null;
       results: QueryResultEntry[];
       activeResultIdx: number;
+      executedSql?: string | null;
+      executedNamespace?: string | null;
+      executedRuntimeId?: string | null;
     }[]
-  >(() => {
-    const saved = loadSqlDrafts(draftScopeKey);
-    if (saved && saved.length > 0) {
-      queryTabCounterRef.current = saved.length;
-      return saved.map((d) => ({
-        ...d,
-        result: null,
-        error: null,
-        results: [],
-        activeResultIdx: 0,
-      }));
-    }
-    return [
-      {
-        id: "q-1",
-        title: "Query 1",
-        sql: meta.sampleQuery,
-        result: null,
-        error: null,
-        results: [],
-        activeResultIdx: 0,
-      },
-    ];
-  });
-  const [activeQueryTabId, setActiveQueryTabId] = useState(() => queryTabs[0]?.id ?? "q-1");
+  >(() =>
+    initialDraftRestore.drafts.map((d) => ({
+      ...d,
+      result: null,
+      error: null,
+      results: [],
+      activeResultIdx: 0,
+      executedSql: null,
+      executedNamespace: null,
+      executedRuntimeId: null,
+    }))
+  );
+  const [activeQueryTabId, setActiveQueryTabId] = useState(
+    () => initialDraftRestore.drafts[0]?.id ?? "q-1"
+  );
+  const latestQueryTabsRef = useRef(queryTabs);
+  latestQueryTabsRef.current = queryTabs;
+  const latestDraftScopeRef = useRef(draftScopeKey);
+  const draftDirtyRef = useRef(false);
+  const isFirstDraftEffectRef = useRef(true);
 
-  // Persist SQL multi-tab drafts automatically
+  // Flush pending SQL drafts immediately on scope change, page unload, or unmount
+  const flushSqlDraftsNow = useCallback(() => {
+    if (!draftDirtyRef.current) return;
+    draftDirtyRef.current = false;
+    saveSqlDrafts(
+      latestDraftScopeRef.current,
+      latestQueryTabsRef.current.map(({ id, title, sql }) => ({ id, title, sql }))
+    );
+  }, []);
+
   useEffect(() => {
+    if (latestDraftScopeRef.current !== draftScopeKey) {
+      flushSqlDraftsNow();
+      latestDraftScopeRef.current = draftScopeKey;
+    }
+  }, [draftScopeKey, flushSqlDraftsNow]);
+
+  // Persist SQL multi-tab drafts automatically (debounced + guaranteed flush on unmount/unload)
+  useEffect(() => {
+    if (isFirstDraftEffectRef.current) {
+      isFirstDraftEffectRef.current = false;
+      return;
+    }
+    draftDirtyRef.current = true;
     const timer = setTimeout(() => {
-      saveSqlDrafts(
-        draftScopeKey,
-        queryTabs.map(({ id, title, sql }) => ({ id, title, sql }))
-      );
+      flushSqlDraftsNow();
     }, 400);
     return () => clearTimeout(timer);
-  }, [draftScopeKey, queryTabs]);
+  }, [draftScopeKey, queryTabs, flushSqlDraftsNow]);
+
+  useEffect(() => {
+    registerSqlDraftFlusher(flushSqlDraftsNow);
+    const onBeforeUnload = () => flushSqlDraftsNow();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      unregisterSqlDraftFlusher(flushSqlDraftsNow);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      flushSqlDraftsNow();
+    };
+  }, [flushSqlDraftsNow]);
 
   // Close object context menu / saved queries menu on outside click
   useEffect(() => {
@@ -755,12 +802,24 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     [queryTabs, activeQueryTabId]
   );
   const queryText = activeQueryTab.sql;
-  const activeResultEntry =
-    activeQueryTab.results.length > 0
-      ? activeQueryTab.results[activeQueryTab.activeResultIdx] ?? activeQueryTab.results[0]
-      : null;
-  const queryResult = activeResultEntry ? (activeResultEntry.result ?? null) : activeQueryTab.result;
-  const queryError = activeResultEntry ? (activeResultEntry.error ?? null) : activeQueryTab.error;
+  const {
+    queryResult,
+    queryError,
+    executedSql: activeExecutedSql,
+    executedNamespace: activeExecutedNamespace,
+    executedRuntimeId: activeExecutedRuntimeId,
+    isStale: isQueryResultStale,
+    staleReason: queryStaleReason,
+  } = useMemo(
+    () =>
+      resolveActiveQueryView(
+        activeQueryTab,
+        activeQueryTab.sql,
+        selectedNs,
+        dbTab.runtimeId
+      ),
+    [activeQueryTab, selectedNs, dbTab.runtimeId]
+  );
 
   const setQueryText = useCallback(
     (nextSql: string) => {
@@ -770,43 +829,45 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     },
     [activeQueryTab.id]
   );
-  const setQueryResult = useCallback(
-    (nextRes: DbQueryResult | null) => {
+  const resetQueryExecutionForTab = useCallback((targetId: string) => {
+    setQueryTabs((prev) => prev.map((q) => (q.id === targetId ? applyQueryStart(q) : q)));
+  }, []);
+  const setQueryResultForTab = useCallback(
+    (
+      targetId: string,
+      nextRes: DbQueryResult | null,
+      meta?: {
+        executedSql?: string | null;
+        executedNamespace?: string | null;
+        executedRuntimeId?: string | null;
+      }
+    ) => {
       setQueryTabs((prev) =>
-        prev.map((q) =>
-          q.id === activeQueryTab.id
-            ? { ...q, result: nextRes, results: [], activeResultIdx: 0 }
-            : q
-        )
+        prev.map((q) => (q.id === targetId ? applyQuerySingleResult(q, nextRes, meta) : q))
       );
     },
-    [activeQueryTab.id]
+    []
+  );
+  const setQueryErrorForTab = useCallback((targetId: string, nextErr: string | null) => {
+    setQueryTabs((prev) =>
+      prev.map((q) => (q.id === targetId ? applyQueryFailure(q, nextErr) : q))
+    );
+  }, []);
+  const setQueryResultsBatchForTab = useCallback(
+    (
+      targetId: string,
+      entries: QueryResultEntry[],
+      meta?: { executedNamespace?: string | null; executedRuntimeId?: string | null }
+    ) => {
+      setQueryTabs((prev) =>
+        prev.map((q) => (q.id === targetId ? applyQueryBatchResults(q, entries, meta) : q))
+      );
+    },
+    []
   );
   const setQueryError = useCallback(
-    (nextErr: string | null) => {
-      setQueryTabs((prev) =>
-        prev.map((q) => (q.id === activeQueryTab.id ? { ...q, error: nextErr } : q))
-      );
-    },
-    [activeQueryTab.id]
-  );
-  const setQueryResultsBatch = useCallback(
-    (entries: QueryResultEntry[]) => {
-      setQueryTabs((prev) =>
-        prev.map((q) =>
-          q.id === activeQueryTab.id
-            ? {
-                ...q,
-                results: entries,
-                activeResultIdx: 0,
-                result: entries[0]?.result ?? null,
-                error: entries[0]?.error ?? null,
-              }
-            : q
-        )
-      );
-    },
-    [activeQueryTab.id]
+    (nextErr: string | null) => setQueryErrorForTab(activeQueryTab.id, nextErr),
+    [activeQueryTab.id, setQueryErrorForTab]
   );
   const setActiveResultIdx = useCallback(
     (idx: number) => {
@@ -818,24 +879,51 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   );
 
   const addQueryTab = () => {
-    queryTabCounterRef.current += 1;
-    const id = `q-${queryTabCounterRef.current}`;
-    const title = `Query ${queryTabCounterRef.current}`;
-    setQueryTabs((prev) => [
-      ...prev,
-      { id, title, sql: "", result: null, error: null, results: [], activeResultIdx: 0 },
-    ]);
-    setActiveQueryTabId(id);
+    let createdId = "";
+    setQueryTabs((prev) => {
+      const { draft, nextCounter } = createNextSqlDraftTab(prev, queryTabCounterRef.current);
+      queryTabCounterRef.current = nextCounter;
+      createdId = draft.id;
+      return [
+        ...prev,
+        {
+          id: draft.id,
+          title: draft.title,
+          sql: draft.sql,
+          result: null,
+          error: null,
+          results: [],
+          activeResultIdx: 0,
+        },
+      ];
+    });
+    if (createdId) {
+      setActiveQueryTabId(createdId);
+    }
     setSelectedSqlText("");
   };
 
   const closeQueryTab = (id: string) => {
-    if (queryTabs.length <= 1) return;
-    const nextTabs = queryTabs.filter((q) => q.id !== id);
+    const { tabs: nextTabs, activeId: nextActive } = closeSqlTabEntry(
+      queryTabs,
+      activeQueryTabId,
+      id,
+      () => {
+        const { draft, nextCounter } = createNextSqlDraftTab([], queryTabCounterRef.current);
+        queryTabCounterRef.current = nextCounter;
+        return {
+          id: draft.id,
+          title: draft.title,
+          sql: meta.sampleQuery,
+          result: null,
+          error: null,
+          results: [],
+          activeResultIdx: 0,
+        };
+      }
+    );
     setQueryTabs(nextTabs);
-    if (activeQueryTabId === id) {
-      setActiveQueryTabId(nextTabs[nextTabs.length - 1]!.id);
-    }
+    setActiveQueryTabId(nextActive);
     setSelectedSqlText("");
   };
 
@@ -843,6 +931,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const [esPath, setEsPath] = useState("/_cluster/health?pretty");
   const [esBody, setEsBody] = useState("");
   const [runningQuery, setRunningQuery] = useState(false);
+  const runningQueryRef = useRef(false);
+  runningQueryRef.current = runningQuery;
+  const queryExecReqIdRef = useRef(0);
   const [recentQueries, setRecentQueries] = useState<string[]>([]);
 
   const envMeta = getEnvMeta(dbTab.environment);
@@ -854,8 +945,46 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       }),
     [columnsSchema]
   );
-  const canEditSqlTable =
-    isSql && activeView === "data" && Boolean(selectedObj) && selectedObj?.kind !== "view";
+  const candidateIdentityKeySets = useMemo(() => {
+    const sets: string[][] = [];
+    const seen = new Set<string>();
+    const addSet = (cols: string[]) => {
+      if (cols.length === 0) return;
+      const key = cols.map((c) => c.toLowerCase()).join("\0");
+      if (!seen.has(key)) {
+        seen.add(key);
+        sets.push(cols);
+      }
+    };
+    if (pkColumns.length > 0) addSet(pkColumns.map((c) => c.name));
+    for (const idx of tableIndexes) {
+      if (idx.unique && idx.columns.length > 0) addSet(idx.columns);
+    }
+    for (const c of columnsSchema) {
+      const k = c.keyKind?.toUpperCase() ?? "";
+      if (k === "UNI" || k === "UNIQUE") addSet([c.name]);
+    }
+    return sets;
+  }, [pkColumns, tableIndexes, columnsSchema]);
+  const hasReliableRowIdentity = candidateIdentityKeySets.length > 0;
+  const gridSourceAligned = useMemo(
+    () => isGridSourceAligned(loadedSource, dbTab.runtimeId, selectedObj),
+    [loadedSource, dbTab.runtimeId, selectedObj]
+  );
+  const committingEditsRef = useRef(false);
+  const commitRunnerRef = useRef(createSingleFlightRunner<boolean>());
+  const inFlightSkipReloadRef = useRef(false);
+  // Decouple "editable table snapshot loaded" (used to guard unsaved drafts even while txBusy/loading)
+  // from "can mutate/commit right now" (blocked while txBusy, loadingData, committingEdits, or stale) (#6).
+  const hasLoadedEditableTable =
+    isSql &&
+    Boolean(selectedObj) &&
+    selectedObj?.kind !== "view" &&
+    gridSourceAligned &&
+    !dataLoadError;
+  const hasEditableTableLoaded = hasLoadedEditableTable && !loadingData && !txBusy;
+  const canEditSqlTable = hasEditableTableLoaded && activeView === "data" && !committingEdits;
+  const canMutateExistingRows = canEditSqlTable && hasReliableRowIdentity;
 
   const resetPendingEdits = useCallback(() => {
     setEditingCell(null);
@@ -1009,6 +1138,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           visibleNamespaces.find((n) => n.name === dbTab.database)?.name ??
           visibleNamespaces.find((n) => n.name === "public")?.name ??
           visibleNamespaces[0]!.name;
+        navReqIdRef.current += 1;
+        loadedSourceRef.current = null;
+        setLoadedSource(null);
         setSelectedNs(preferred);
         setSelectedObj(null);
         setPreviewResult(null);
@@ -1018,23 +1150,90 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     }
   }, [dbTab.state, visibleNamespaces, dbTab.database, selectedNs]);
 
+  // Keep local manual transaction indicator synchronized with store per connection instance
+  useEffect(() => {
+    setTxActive(Boolean(dbTab.txActive));
+  }, [dbTab.runtimeId, dbTab.txActive]);
+
+  const lastDbTargetSigRef = useRef(buildDbTargetSignature(dbTab));
+
+  // Invalidate any in-flight grid/object/query loads whenever the underlying connection runtimeId or target changes (#3)
+  useEffect(() => {
+    const nextSig = buildDbTargetSignature(dbTab);
+    const targetChanged = lastDbTargetSigRef.current !== nextSig;
+    lastDbTargetSigRef.current = nextSig;
+
+    navReqIdRef.current += 1;
+    objectsLoadReqIdRef.current += 1;
+    queryExecReqIdRef.current += 1;
+    runningQueryRef.current = false;
+    activeSqlQueryIdRef.current = null;
+    loadedSourceRef.current = null;
+    loadedRedisSourceRef.current = null;
+    setLoadedSource(null);
+    setLoadedRedisSource(null);
+    setRedisDetail(null);
+    setRedisLoadError(null);
+    setDataLoadError(null);
+    setLoadingData(false);
+    setLoadingObjects(false);
+    setRunningQuery(false);
+    updatePreviewStaleReason(null);
+    if (targetChanged) {
+      resetPendingEdits();
+      setObjects([]);
+      setRoutines([]);
+      setSelectedObj(null);
+      setPreviewResult(null);
+      setColumnsSchema([]);
+      setTableIndexes([]);
+      setTableForeignKeys([]);
+      setCellSelection(null);
+      setFkBackStack([]);
+      setFkMatchedRowOrigIdx(null);
+      setInspectorRowOrigIdx(null);
+      setQueryTabs((prev) => prev.map((q) => applyQueryStart(q)));
+    }
+  }, [
+    dbTab.runtimeId,
+    dbTab.engine,
+    dbTab.host,
+    dbTab.port,
+    dbTab.username,
+    dbTab.database,
+    dbTab.filePath,
+    resetPendingEdits,
+  ]);
+
   const loadObjects = useCallback(
     async (ns: string, pat?: string) => {
       if (dbTab.state !== "connected" || !ns) return;
+      const reqId = ++objectsLoadReqIdRef.current;
+      const reqRuntimeId = dbTab.runtimeId;
       setLoadingObjects(true);
       try {
-        const list = await api.dbListObjects(dbTab.runtimeId, ns, pat);
+        const list = await api.dbListObjects(reqRuntimeId, ns, pat);
+        if (reqId !== objectsLoadReqIdRef.current || reqRuntimeId !== activeRuntimeIdRef.current) {
+          return;
+        }
         setObjects(list);
         if (isSql) {
-          const rtns = await api.dbListRoutines(dbTab.runtimeId, ns).catch(() => [] as DbRoutineItem[]);
+          const rtns = await api.dbListRoutines(reqRuntimeId, ns).catch(() => [] as DbRoutineItem[]);
+          if (reqId !== objectsLoadReqIdRef.current || reqRuntimeId !== activeRuntimeIdRef.current) {
+            return;
+          }
           setRoutines(rtns);
         } else {
           setRoutines([]);
         }
       } catch (err) {
-        pushToast("error", String(err));
+        if (reqId === objectsLoadReqIdRef.current && reqRuntimeId === activeRuntimeIdRef.current) {
+          pushToast("error", String(err));
+        }
       } finally {
-        setLoadingObjects(false);
+        if (reqId === objectsLoadReqIdRef.current) {
+          setLoadingObjects(false);
+        }
       }
     },
     [dbTab.state, dbTab.runtimeId, isSql, pushToast]
@@ -1058,17 +1257,46 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         filterJson?: string;
         sortJson?: string;
         projectionJson?: string;
+        redisOffset?: number;
+        redisLimit?: number;
       }
     ): Promise<DbQueryResult | null> => {
       if (dbTab.state !== "connected") return null;
+      const reqId = ++navReqIdRef.current;
+      const reqRuntimeId = dbTab.runtimeId;
+      const isSwitchingObject = isRedis
+        ? loadedRedisSourceRef.current?.runtimeId !== reqRuntimeId ||
+          loadedRedisSourceRef.current?.namespace !== obj.namespace ||
+          loadedRedisSourceRef.current?.key !== obj.name
+        : !isSameGridObject(loadedSourceRef.current, reqRuntimeId, obj);
+
       setLoadingData(true);
       setQueryError(null);
-      setCellSelection(null);
-      setInspectorRowOrigIdx(null);
-      setFkMatchedRowOrigIdx(null);
-      resetPendingEdits();
-      setSortCol(null);
-      setGridFilter("");
+      if (isRedis) {
+        if (isSwitchingObject) {
+          loadedRedisSourceRef.current = null;
+          setLoadedRedisSource(null);
+          setRedisDetail(null);
+        }
+        setRedisLoadError(null);
+      } else if (isSwitchingObject) {
+        // Switching to another table/object: immediately detach old table's loaded source & rows
+        // so stale rows from table A can never be displayed or edited under table B/C.
+        loadedSourceRef.current = null;
+        setLoadedSource(null);
+        setPreviewResult(null);
+        setColumnsSchema([]);
+        setTableIndexes([]);
+        setTableForeignKeys([]);
+        setDataLoadError(null);
+        setCellSelection(null);
+        setInspectorRowOrigIdx(null);
+        setFkMatchedRowOrigIdx(null);
+        setSortCol(null);
+        setGridFilter("");
+        resetPendingEdits();
+      }
+
       const effectiveLimit = opts?.limit ?? pageSize;
       const effectiveWhere = opts?.whereClause !== undefined ? opts.whereClause : serverWhere;
       const effectiveOrderBy = opts?.orderBy !== undefined ? opts.orderBy : serverOrderBy;
@@ -1079,7 +1307,24 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         opts?.projectionJson !== undefined ? opts.projectionJson : mongoProjection;
       try {
         if (isRedis) {
-          const detail = await api.dbRedisGetKey(dbTab.runtimeId, obj.namespace, obj.name);
+          const detail = await api.dbRedisGetKey(
+            reqRuntimeId,
+            obj.namespace,
+            obj.name,
+            opts?.redisOffset ?? 0,
+            opts?.redisLimit ?? 500
+          );
+          if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+            return null;
+          }
+          const nextRedisSrc = {
+            runtimeId: reqRuntimeId,
+            namespace: obj.namespace,
+            key: detail.key,
+          };
+          loadedRedisSourceRef.current = nextRedisSrc;
+          setLoadedRedisSource(nextRedisSrc);
+          setRedisLoadError(null);
           setRedisDetail(detail);
           setCreatingRedisKey(false);
           setRedisKeyInput(detail.key);
@@ -1092,7 +1337,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           );
           return null;
         } else {
-          const res = await api.dbPreviewObject(dbTab.runtimeId, obj.namespace, obj.name, {
+          const res = await api.dbPreviewObject(reqRuntimeId, obj.namespace, obj.name, {
             limit: effectiveLimit,
             offset: nextPage * effectiveLimit,
             whereClause: isSql && effectiveWhere.trim() ? effectiveWhere.trim() : undefined,
@@ -1103,36 +1348,112 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             projectionJson:
               isMongo && effectiveMongoProj.trim() ? effectiveMongoProj.trim() : undefined,
           });
-          setPreviewResult(res);
-          setPage(nextPage);
-          setPageJumpInput("");
-          if (isSql) {
-            const metaInfo = await api
-              .dbGetTableMetadata(dbTab.runtimeId, obj.namespace, obj.name)
-              .catch(async () => {
-                const cols = await api
-                  .dbDescribeObject(dbTab.runtimeId, obj.namespace, obj.name)
-                  .catch(() => [] as DbColumnInfo[]);
-                return { columns: cols, indexes: [], foreignKeys: [] };
-              });
-            setColumnsSchema(metaInfo.columns);
-            setTableIndexes(metaInfo.indexes);
-            setTableForeignKeys(metaInfo.foreignKeys);
-          } else if (isEs) {
-            const cols = await api
-              .dbDescribeObject(dbTab.runtimeId, obj.namespace, obj.name)
-              .catch(() => [] as DbColumnInfo[]);
-            setColumnsSchema(cols);
-            setTableIndexes([]);
-            setTableForeignKeys([]);
+          if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+            return null;
           }
-          return res;
+
+          let nextColumns: DbColumnInfo[] = [];
+          let nextIndexes: DbIndexInfo[] = [];
+          let nextFks: DbForeignKeyInfo[] = [];
+          let schemaReady = !isSql;
+
+          if (isSql) {
+            try {
+              const metaInfo = await api.dbGetTableMetadata(reqRuntimeId, obj.namespace, obj.name);
+              nextColumns = metaInfo.columns;
+              nextIndexes = metaInfo.indexes;
+              nextFks = metaInfo.foreignKeys;
+              schemaReady = true;
+            } catch {
+              try {
+                const cols = await api.dbDescribeObject(reqRuntimeId, obj.namespace, obj.name);
+                nextColumns = cols;
+                nextIndexes = [];
+                nextFks = [];
+                schemaReady = cols.length > 0;
+              } catch {
+                nextColumns = [];
+                nextIndexes = [];
+                nextFks = [];
+                schemaReady = false;
+              }
+            }
+          } else if (isEs) {
+            nextColumns = await api
+              .dbDescribeObject(reqRuntimeId, obj.namespace, obj.name)
+              .catch(() => [] as DbColumnInfo[]);
+            schemaReady = true;
+          }
+
+          if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+            return null;
+          }
+
+          const nextLoaded: LoadedGridSource = {
+            runtimeId: reqRuntimeId,
+            namespace: obj.namespace,
+            objectName: obj.name,
+            objectKind: obj.kind,
+            page: nextPage,
+            pageSize: effectiveLimit,
+            whereClause: effectiveWhere,
+            orderBy: effectiveOrderBy,
+            orderDir: effectiveOrderDir,
+            schemaReady,
+          };
+
+          // Atomically commit rows, metadata, pagination/filter state, and clear pending edits
+          // ONLY after the latest request has completely succeeded.
+          // Hydrate empty MySQL/PostgreSQL 0-row preview columns from table metadata so "+ Add Row" works (#13).
+          const hydratedRes = hydrateEmptyPreviewColumns(res, nextColumns);
+          loadedSourceRef.current = nextLoaded;
+          setLoadedSource(nextLoaded);
+          setPreviewResult(hydratedRes);
+          setColumnsSchema(nextColumns);
+          setTableIndexes(nextIndexes);
+          setTableForeignKeys(nextFks);
+          setPage(nextPage);
+          setPageSize(effectiveLimit);
+          setServerWhere(effectiveWhere);
+          setServerOrderBy(effectiveOrderBy);
+          setServerOrderDir(effectiveOrderDir);
+          setPageJumpInput("");
+          setDataLoadError(null);
+          updatePreviewStaleReason(null);
+          setCellSelection(null);
+          setInspectorRowOrigIdx(null);
+          setFkMatchedRowOrigIdx(null);
+          setSortCol(null);
+          setGridFilter("");
+          resetPendingEdits();
+          return hydratedRes;
         }
       } catch (err) {
+        if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+          return null;
+        }
+        if (isRedis) {
+          if (isSwitchingObject) {
+            loadedRedisSourceRef.current = null;
+            setLoadedRedisSource(null);
+            setRedisDetail(null);
+          }
+          setRedisLoadError(String(err));
+        } else if (isSwitchingObject) {
+          loadedSourceRef.current = null;
+          setLoadedSource(null);
+          setPreviewResult(null);
+          setColumnsSchema([]);
+          setTableIndexes([]);
+          setTableForeignKeys([]);
+          setDataLoadError(String(err));
+        }
         pushToast("error", String(err));
         return null;
       } finally {
-        setLoadingData(false);
+        if (reqId === navReqIdRef.current) {
+          setLoadingData(false);
+        }
       }
     },
     [
@@ -1155,7 +1476,76 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     ]
   );
 
-  const handleSelectObject = (obj: DbObjectItem) => {
+  const commitPendingEditsRef = useRef<
+    (opts?: { skipReload?: boolean; skipConfirm?: boolean }) => Promise<boolean>
+  >(async () => false);
+  const pendingChangeInfoRef = useRef<{
+    count: number;
+    editedCount: number;
+    insertedCount: number;
+    deletedCount: number;
+    statements: string[];
+    canEdit: boolean;
+    txBusy: boolean;
+  }>({
+    count: 0,
+    editedCount: 0,
+    insertedCount: 0,
+    deletedCount: 0,
+    statements: [],
+    canEdit: false,
+    txBusy: false,
+  });
+
+  const guardUnsavedGridChanges = useCallback(
+    (action: () => void | Promise<void>) => {
+      if (committingEditsRef.current) {
+        pushToast("warning", "正在提交表格修改，请等待保存完成后再执行此操作。");
+        return;
+      }
+      const info = pendingChangeInfoRef.current;
+      if (info.txBusy && info.canEdit && info.count > 0) {
+        pushToast(
+          "warning",
+          "事务状态切换正在执行中，当前表仍有未保存草稿，请等待事务操作完成后再离开。"
+        );
+        return;
+      }
+      if (!info.canEdit || info.count <= 0) {
+        void action();
+        return;
+      }
+      const tblName = loadedSourceRef.current?.objectName ?? selectedObjRef.current?.name ?? "";
+      openConfirmDialog({
+        title: "当前表有未保存的修改",
+        message: `表 “${tblName}” 有 ${info.count} 处未提交改动（修改 ${info.editedCount} 格、新增 ${info.insertedCount} 行、待删 ${info.deletedCount} 行）。继续操作前请选择处理方式：`,
+        detail:
+          info.statements.length > 0
+            ? info.statements.slice(0, 6).join("\n")
+            : undefined,
+        cancelLabel: "留在当前页",
+        secondaryLabel: "放弃修改并继续",
+        secondaryTone: "danger",
+        confirmLabel: "保存并继续",
+        tone: "info",
+        onSecondary: async () => {
+          await action();
+        },
+        onConfirm: async () => {
+          const ok = await commitPendingEditsRef.current({
+            skipReload: true,
+            skipConfirm: true,
+          });
+          if (ok) {
+            await action();
+          }
+        },
+      });
+    },
+    [openConfirmDialog, pushToast]
+  );
+
+  const selectObjectDirect = (obj: DbObjectItem) => {
     setSelectedObj(obj);
     setActiveView("data");
     setCellSelection(null);
@@ -1179,12 +1569,17 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     void loadObjectData(obj, 0, { whereClause: "", orderBy: "", orderDir: "ASC" });
   };
 
-  const handleJumpForeignKey = async (
+  const handleSelectObject = (obj: DbObjectItem) => {
+    guardUnsavedGridChanges(() => selectObjectDirect(obj));
+  };
+
+  const executeJumpForeignKey = async (
     group: DbForeignKeyGroup,
     pairs: DbKeyMatchPair[]
   ) => {
     if (pairs.length === 0) return;
     const reqId = ++navReqIdRef.current;
+    const reqRuntimeId = dbTab.runtimeId;
     const targetNs = group.refSchema?.trim() || selectedNs;
 
     const snap: FkNavSnapshot | null = selectedObj
@@ -1213,13 +1608,42 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     setQueryError(null);
     try {
       const located = await api.dbLocateFkRow(
-        dbTab.runtimeId,
+        reqRuntimeId,
         targetNs,
         group.refTable,
         pairs,
         pageSize
       );
-      if (reqId !== navReqIdRef.current) return;
+      if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+        return;
+      }
+
+      const targetObj: DbObjectItem =
+        (targetNs === selectedNs
+          ? objects.find((o) => o.name.toLowerCase() === group.refTable.toLowerCase())
+          : undefined) ?? { name: group.refTable, namespace: targetNs, kind: "table" };
+
+      let metaColumns: DbColumnInfo[] = [];
+      let metaIndexes: DbIndexInfo[] = [];
+      let metaFks: DbForeignKeyInfo[] = [];
+      let schemaReady = false;
+      try {
+        const metaInfo = await api.dbGetTableMetadata(reqRuntimeId, targetNs, group.refTable);
+        metaColumns = metaInfo.columns;
+        metaIndexes = metaInfo.indexes;
+        metaFks = metaInfo.foreignKeys;
+        schemaReady = true;
+      } catch {
+        try {
+          metaColumns = await api.dbDescribeObject(reqRuntimeId, targetNs, group.refTable);
+          schemaReady = metaColumns.length > 0;
+        } catch {
+          schemaReady = false;
+        }
+      }
+      if (!isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
+        return;
+      }
 
       if (targetNs && targetNs !== selectedNs) {
         if (hideSystemNs && isSystemNamespace(dbTab.engine, targetNs)) {
@@ -1229,15 +1653,25 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         setSelectedNs(targetNs);
       }
 
-      const targetObj: DbObjectItem =
-        (targetNs === selectedNs
-          ? objects.find((o) => o.name.toLowerCase() === group.refTable.toLowerCase())
-          : undefined) ?? { name: group.refTable, namespace: targetNs, kind: "table" };
-
       if (snap) {
         setFkBackStack((prev) => [...prev.slice(-15), snap]);
       }
 
+      const nextLoaded: LoadedGridSource = {
+        runtimeId: reqRuntimeId,
+        namespace: targetObj.namespace,
+        objectName: targetObj.name,
+        objectKind: targetObj.kind,
+        page: located.page,
+        pageSize,
+        whereClause: "",
+        orderBy: "",
+        orderDir: "ASC",
+        schemaReady,
+      };
+
+      loadedSourceRef.current = nextLoaded;
+      setLoadedSource(nextLoaded);
       setSelectedObj(targetObj);
       setActiveView("data");
       setServerWhere("");
@@ -1250,23 +1684,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       setHiddenCols([]);
       setHeaderContextMenu(null);
       setInspectorRowOrigIdx(null);
+      setDataLoadError(null);
       resetPendingEdits();
       setPreviewResult(located.data);
       setPage(located.page);
       setPageJumpInput("");
-
-      const metaInfo = await api
-        .dbGetTableMetadata(dbTab.runtimeId, targetNs, group.refTable)
-        .catch(async () => {
-          const cols = await api
-            .dbDescribeObject(dbTab.runtimeId, targetNs, group.refTable)
-            .catch(() => [] as DbColumnInfo[]);
-          return { columns: cols, indexes: [], foreignKeys: [] };
-        });
-      if (reqId !== navReqIdRef.current) return;
-      setColumnsSchema(metaInfo.columns);
-      setTableIndexes(metaInfo.indexes);
-      setTableForeignKeys(metaInfo.foreignKeys);
+      setColumnsSchema(metaColumns);
+      setTableIndexes(metaIndexes);
+      setTableForeignKeys(metaFks);
 
       const matchIdx = located.found ? (located.rowIndexInPage ?? -1) : -1;
       const labelCols = pairs.map((p) => p.column).join(", ");
@@ -1308,7 +1733,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         );
       }
     } catch (err) {
-      if (reqId === navReqIdRef.current) {
+      if (isGridLoadCurrent(reqId, navReqIdRef.current, reqRuntimeId, activeRuntimeIdRef.current)) {
         pushToast("error", String(err));
       }
     } finally {
@@ -1318,9 +1743,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     }
   };
 
-  const handleFkGoBack = async () => {
+  const handleJumpForeignKey = (group: DbForeignKeyGroup, pairs: DbKeyMatchPair[]) => {
+    guardUnsavedGridChanges(() => executeJumpForeignKey(group, pairs));
+  };
+
+  const executeFkGoBack = async () => {
     if (fkBackStack.length === 0) return;
-    const reqId = ++navReqIdRef.current;
     const prev = fkBackStack[fkBackStack.length - 1]!;
     setFkBackStack((s) => s.slice(0, -1));
 
@@ -1331,35 +1759,32 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
     setSelectedObj(prev.obj);
     setActiveView("data");
-    setPageSize(prev.pageSize);
-    setServerWhere(prev.serverWhere);
-    setServerOrderBy(prev.serverOrderBy);
-    setServerOrderDir(prev.serverOrderDir);
     setColWidths(prev.colWidths);
     setFrozenCols(prev.frozenCols);
     setHiddenCols(prev.hiddenCols);
     setHeaderContextMenu(null);
     setFkMatchedRowOrigIdx(null);
 
+    const reqBeforeLoad = navReqIdRef.current + 1;
     const res = await loadObjectData(prev.obj, prev.page, {
       limit: prev.pageSize,
       whereClause: prev.serverWhere,
       orderBy: prev.serverOrderBy,
       orderDir: prev.serverOrderDir,
     });
-    if (reqId !== navReqIdRef.current) return;
+    if (!res || navReqIdRef.current !== reqBeforeLoad) return;
 
     setGridFilter(prev.gridFilter);
     setSortCol(prev.sortCol);
     setSortDir(prev.sortDir);
     setFkMatchedRowOrigIdx(
-      prev.fkMatchedRowOrigIdx !== null && res && prev.fkMatchedRowOrigIdx < res.rows.length
+      prev.fkMatchedRowOrigIdx !== null && prev.fkMatchedRowOrigIdx < res.rows.length
         ? prev.fkMatchedRowOrigIdx
         : null
     );
     setCellSelection(prev.cellSelection);
     setInspectorRowOrigIdx(
-      prev.inspectorRowOrigIdx !== null && res && prev.inspectorRowOrigIdx < res.rows.length
+      prev.inspectorRowOrigIdx !== null && prev.inspectorRowOrigIdx < res.rows.length
         ? prev.inspectorRowOrigIdx
         : null
     );
@@ -1369,6 +1794,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
         setGridScrollTop(prev.scrollTop);
       }
     });
+  };
+
+  const handleFkGoBack = () => {
+    guardUnsavedGridChanges(() => executeFkGoBack());
   };
 
   const handleOpenRoutine = async (rtn: DbRoutineItem) => {
@@ -1391,6 +1820,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     try {
       await api.dbTxBegin(dbTab.runtimeId, selectedNs || null);
       setTxActive(true);
+      setDbTabTxActive(tabId, true);
       pushToast("info", "BEGIN");
     } catch (err) {
       pushToast("error", String(err));
@@ -1404,8 +1834,40 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     try {
       await api.dbTxCommit(dbTab.runtimeId);
       setTxActive(false);
+      setDbTabTxActive(tabId, false);
       pushToast("success", "COMMIT");
     } catch (err) {
+      const stillActive = await api.dbTxStatus(dbTab.runtimeId).catch(() => txActive);
+      setTxActive(stillActive);
+      setDbTabTxActive(tabId, stillActive);
+      pushToast("error", String(err));
+    } finally {
+      setTxBusy(false);
+    }
+  };
+
+  const executeTxRollback = async () => {
+    setTxBusy(true);
+    try {
+      await api.dbTxRollback(dbTab.runtimeId);
+      setTxActive(false);
+      setDbTabTxActive(tabId, false);
+      // Immediately invalidate transaction-scoped preview rows and row identity so stale PKs can never be edited (#1)
+      resetPendingEdits();
+      loadedSourceRef.current = null;
+      setLoadedSource(null);
+      setPreviewResult(null);
+      setCellSelection(null);
+      setFkMatchedRowOrigIdx(null);
+      pushToast("warning", "ROLLBACK");
+      const activeObj = selectedObjRef.current;
+      if (activeObj) {
+        await loadObjectData(activeObj, page);
+      }
+    } catch (err) {
+      const stillActive = await api.dbTxStatus(dbTab.runtimeId).catch(() => txActive);
+      setTxActive(stillActive);
+      setDbTabTxActive(tabId, stillActive);
       pushToast("error", String(err));
     } finally {
       setTxBusy(false);
@@ -1413,16 +1875,31 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   };
 
   const handleTxRollback = async () => {
-    setTxBusy(true);
-    try {
-      await api.dbTxRollback(dbTab.runtimeId);
-      setTxActive(false);
-      pushToast("warning", "ROLLBACK");
-    } catch (err) {
-      pushToast("error", String(err));
-    } finally {
-      setTxBusy(false);
+    if (committingEditsRef.current) {
+      pushToast("warning", "正在提交表格修改，请等待保存完成后再执行回滚。");
+      return;
     }
+    const info = pendingChangeInfoRef.current;
+    if (info.canEdit && info.count > 0) {
+      const tblName = loadedSourceRef.current?.objectName ?? selectedObjRef.current?.name ?? "";
+      openConfirmDialog({
+        title: "确认回滚事务并丢弃本地表格草稿",
+        message: `表 “${tblName}” 当前还有 ${info.count} 处未保存的表格改动。执行 ROLLBACK 将回滚当前手动事务、丢弃本地草稿并重新加载表数据，是否继续？`,
+        detail: info.statements.length > 0 ? info.statements.slice(0, 6).join("\n") : undefined,
+        cancelLabel: "取消",
+        confirmLabel: "回滚并刷新",
+        tone: "warning",
+        onConfirm: async () => {
+          await executeTxRollback();
+        },
+      });
+      return;
+    }
+    await executeTxRollback();
+  };
+
+  const handleSafeReconnect = () => {
+    void reconnectDbTab(tabId);
   };
 
   // Publish live DB workspace context for RightPanel modules
@@ -1440,8 +1917,16 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   const executeQueryInternal = useCallback(
     async (override?: { query?: string; esMethod?: string; esPath?: string; esBody?: string }) => {
       if (dbTab.state !== "connected") return;
+      if (runningQueryRef.current) return;
+      const execReqId = ++queryExecReqIdRef.current;
+      const execRuntimeId = dbTab.runtimeId;
+      const targetQueryTabId = activeQueryTab.id;
+      const isCurrentExec = () =>
+        execReqId === queryExecReqIdRef.current && execRuntimeId === activeRuntimeIdRef.current;
+
+      runningQueryRef.current = true;
       setRunningQuery(true);
-      setQueryError(null);
+      resetQueryExecutionForTab(targetQueryTabId);
       setCellSelection(null);
       setSortCol(null);
       setQueryFrozenCols([]);
@@ -1449,6 +1934,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       setHeaderContextMenu(null);
 
       let histQueryText = "";
+      let executedSqlStmts: string[] = [];
+      const wasTxActiveBeforeExec = txActive;
       try {
         if (isEs) {
           const method = override?.esMethod ?? esMethod;
@@ -1456,14 +1943,18 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           const body = override?.esBody ?? esBody;
           histQueryText = body.trim() ? `${method} ${path}\n${body.trim()}` : `${method} ${path}`;
           const res = await api.dbEsRequest(
-            dbTab.runtimeId,
+            execRuntimeId,
             method,
             path,
             body.trim() ? body : null
           );
+          if (!isCurrentExec()) return;
           const histItem = `${method} ${path}`;
           setRecentQueries((prev) => [histItem, ...prev.filter((x) => x !== histItem)].slice(0, 12));
-          setQueryResult(res);
+          setQueryResultForTab(targetQueryTabId, res, {
+            executedNamespace: selectedNs,
+            executedRuntimeId: execRuntimeId,
+          });
           if (res.rawJson !== undefined && res.columns.length <= 1) {
             setResultFormat("json");
           }
@@ -1484,13 +1975,31 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           setRecentQueries((prev) => [q, ...prev.filter((x) => x !== q)].slice(0, 12));
 
           // Multi-statement SQL execution -> produce Result 1 / Result 2 / ... sub-tabs!
-          const stmts = isSql ? splitSqlStatements(q) : [q];
+          const stmts = isSql ? splitSqlStatements(q, dbTab.engine) : [q];
+          executedSqlStmts = isSql ? stmts : [];
+
+          // Synchronously lock the open Data Grid BEFORE sending any non-read-only SQL so
+          // there is zero race window during execution or async dbTxStatus polling (#1).
+          if (isSql && loadedSourceRef.current) {
+            const preImpact = classifyConsoleSqlPreviewImpact(stmts, false);
+            if (preImpact.invalidatesPreview) {
+              setEditingCell(null);
+              updatePreviewStaleReason(
+                preImpact.reason ?? "控制台正在执行可能修改数据的 SQL，请等待完成并刷新表格后再编辑。"
+              );
+            }
+          }
+
           if (isSql && stmts.length > 1) {
             const entries: QueryResultEntry[] = [];
             for (let idx = 0; idx < stmts.length; idx++) {
+              if (!isCurrentExec()) return;
               const s = stmts[idx]!;
+              const qid = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+              activeSqlQueryIdRef.current = qid;
               try {
-                const r = await api.dbExecuteQuery(dbTab.runtimeId, s, selectedNs || null);
+                const r = await api.dbExecuteQuery(execRuntimeId, s, selectedNs || null, qid);
+                if (!isCurrentExec()) return;
                 entries.push({ title: `Result ${idx + 1}`, sql: s, result: r });
                 addDbQueryHistory({
                   dbId: dbTab.dbId,
@@ -1503,6 +2012,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   rowCount: r.rows.length,
                 });
               } catch (err) {
+                if (!isCurrentExec()) return;
                 const msg = String(err);
                 entries.push({ title: `Result ${idx + 1} (!)`, sql: s, error: msg });
                 addDbQueryHistory({
@@ -1519,11 +2029,22 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                 break;
               }
             }
-            setQueryResultsBatch(entries);
+            if (!isCurrentExec()) return;
+            setQueryResultsBatchForTab(targetQueryTabId, entries, {
+              executedNamespace: selectedNs,
+              executedRuntimeId: execRuntimeId,
+            });
           } else {
             const single = stmts[0] ?? q;
-            const res = await api.dbExecuteQuery(dbTab.runtimeId, single, selectedNs || null);
-            setQueryResult(res);
+            const qid = `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            activeSqlQueryIdRef.current = qid;
+            const res = await api.dbExecuteQuery(execRuntimeId, single, selectedNs || null, qid);
+            if (!isCurrentExec()) return;
+            setQueryResultForTab(targetQueryTabId, res, {
+              executedSql: single,
+              executedNamespace: selectedNs,
+              executedRuntimeId: execRuntimeId,
+            });
             if (res.rawJson !== undefined && res.columns.length <= 1) {
               setResultFormat("json");
             }
@@ -1540,8 +2061,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           }
         }
       } catch (err) {
+        if (!isCurrentExec()) return;
         const msg = String(err);
-        setQueryError(msg);
+        setQueryErrorForTab(targetQueryTabId, msg);
         if (histQueryText) {
           addDbQueryHistory({
             dbId: dbTab.dbId,
@@ -1556,7 +2078,54 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           });
         }
       } finally {
-        setRunningQuery(false);
+        // Synchronize live backend transaction state AND invalidate/reload stale grid previews
+        // BEFORE releasing runningQuery so no window exists to save against stale PKs (#1/#2/#5).
+        try {
+          let nextTxActive = wasTxActiveBeforeExec;
+          if (supportsTx && execRuntimeId === activeRuntimeIdRef.current) {
+            try {
+              nextTxActive = await api.dbTxStatus(execRuntimeId);
+              if (execRuntimeId === activeRuntimeIdRef.current) {
+                setTxActive(nextTxActive);
+                setDbTabTxActive(tabId, nextTxActive);
+              }
+            } catch {
+              // ignore status sync errors
+            }
+          }
+          if (isSql && execRuntimeId === activeRuntimeIdRef.current) {
+            const impact = classifyConsoleSqlPreviewImpact(
+              executedSqlStmts,
+              wasTxActiveBeforeExec && !nextTxActive
+            );
+            if (impact.invalidatesPreview && loadedSourceRef.current) {
+              if (pendingChangeInfoRef.current.count > 0) {
+                const reason =
+                  impact.reason ?? "控制台执行了变更或回滚语句，请丢弃旧草稿并刷新表格后再编辑。";
+                updatePreviewStaleReason(reason);
+                pushToast("warning", reason);
+              } else {
+                const activeObj = selectedObjRef.current;
+                loadedSourceRef.current = null;
+                setLoadedSource(null);
+                setPreviewResult(null);
+                setCellSelection(null);
+                setFkMatchedRowOrigIdx(null);
+                if (activeObj) {
+                  await loadObjectData(activeObj, page);
+                } else {
+                  updatePreviewStaleReason(null);
+                }
+              }
+            }
+          }
+        } finally {
+          if (execReqId === queryExecReqIdRef.current) {
+            activeSqlQueryIdRef.current = null;
+            runningQueryRef.current = false;
+            setRunningQuery(false);
+          }
+        }
       }
     },
     [
@@ -1565,6 +2134,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       dbTab.dbId,
       dbTab.name,
       dbTab.engine,
+      activeQueryTab.id,
       isEs,
       isSql,
       esMethod,
@@ -1573,9 +2143,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       queryText,
       selectedNs,
       addDbQueryHistory,
-      setQueryError,
-      setQueryResult,
-      setQueryResultsBatch,
+      resetQueryExecutionForTab,
+      setQueryErrorForTab,
+      setQueryResultForTab,
+      setQueryResultsBatchForTab,
     ]
   );
 
@@ -1588,6 +2159,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       skipParams?: boolean;
     }) => {
       if (dbTab.state !== "connected") return;
+      if (runningQueryRef.current) return;
       const effectiveQuery = isEs
         ? `${override?.esMethod ?? esMethod} ${(override?.esPath ?? esPath).trim() || "/"}`
         : (override?.query ?? (selectedSqlText.trim() || queryText)).trim();
@@ -1638,132 +2210,198 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     ]
   );
 
-  // Build SQL statements for pending inline edits / inserts / deletes
-  const pendingSqlStatements = useMemo(() => {
-    if (!canEditSqlTable || !selectedObj || !previewResult) return [] as string[];
-    const stmts: string[] = [];
-    const qTable =
-      selectedObj.namespace && dbTab.engine !== "sqlite"
-        ? `${quoteSqlIdentifier(dbTab.engine, selectedObj.namespace)}.${quoteSqlIdentifier(dbTab.engine, selectedObj.name)}`
-        : quoteSqlIdentifier(dbTab.engine, selectedObj.name);
+  // Include any live unblurred inline cell edit so Ctrl+W / Save / SQL Preview never miss it (#6)
+  const effectiveEditedCells = useMemo(
+    () => mergeEditingCellIntoEditedCells(editedCells, editingCell, previewResult?.rows ?? []),
+    [editedCells, editingCell, previewResult?.rows]
+  );
 
-    const buildWhereClause = (origRow: unknown[]): { where: string; limitOne: boolean } | null => {
-      const targetCols =
-        pkColumns.length > 0
-          ? pkColumns.map((pk) => pk.name)
-          : previewResult.columns;
-      const parts: string[] = [];
-      for (const colName of targetCols) {
-        const idx = previewResult.columns.indexOf(colName);
-        if (idx < 0) continue;
-        const v = origRow[idx];
-        const colIdent = quoteSqlIdentifier(dbTab.engine, colName);
-        parts.push(
-          v === null || v === undefined ? `${colIdent} IS NULL` : `${colIdent} = ${formatSqlLiteral(v)}`
-        );
-      }
-      if (parts.length === 0) return null;
-      const limitOne =
-        pkColumns.length === 0 && (dbTab.engine === "mysql" || dbTab.engine === "mariadb");
-      return { where: parts.join(" AND "), limitOne };
-    };
-
-    // 1) UPDATE statements grouped by original row index
-    const updatesByRow = new Map<number, { colIdx: number; value: string }[]>();
-    for (const [k, val] of Object.entries(editedCells)) {
-      const [rStr, cStr] = k.split(":");
-      const rIdx = Number(rStr);
-      const cIdx = Number(cStr);
-      if (deletedRowIdxs.includes(rIdx)) continue;
-      const list = updatesByRow.get(rIdx) ?? [];
-      list.push({ colIdx: cIdx, value: val });
-      updatesByRow.set(rIdx, list);
+  // Build lossless SQL statements + blocked-row diagnostics (independent of activeView so switching to Query/Structure preserves save plan)
+  const gridSavePlan = useMemo(() => {
+    if (!hasLoadedEditableTable || !selectedObj || !previewResult || !loadedSource || !gridSourceAligned) {
+      return {
+        statements: [] as string[],
+        blockedRows: [] as { rowIdx: number; kind: "update" | "delete" | "insert"; reason: string }[],
+      };
     }
-    for (const [rIdx, changes] of updatesByRow.entries()) {
-      const origRow = previewResult.rows[rIdx];
-      if (!origRow) continue;
-      const cond = buildWhereClause(origRow);
-      if (!cond) continue;
-      const setClauses = changes
-        .map(({ colIdx, value }) => {
-          const colName = previewResult.columns[colIdx];
-          if (!colName) return null;
-          const literal =
-            value.toUpperCase() === "NULL"
-              ? "NULL"
-              : typeof origRow[colIdx] === "number" && value.trim() !== "" && Number.isFinite(Number(value))
-                ? String(Number(value))
-                : formatSqlLiteral(value);
-          return `${quoteSqlIdentifier(dbTab.engine, colName)} = ${literal}`;
-        })
-        .filter(Boolean);
-      if (setClauses.length > 0) {
-        stmts.push(
-          `UPDATE ${qTable} SET ${setClauses.join(", ")} WHERE ${cond.where}${cond.limitOne ? " LIMIT 1" : ""};`
-        );
-      }
-    }
-
-    // 2) INSERT statements
-    for (const draft of insertedRows) {
-      const entries = Object.entries(draft).filter(([, v]) => v.trim() !== "");
-      if (entries.length === 0) continue;
-      const cols = entries.map(([c]) => quoteSqlIdentifier(dbTab.engine, c)).join(", ");
-      const vals = entries
-        .map(([, v]) => (v.trim().toUpperCase() === "NULL" ? "NULL" : formatSqlLiteral(v)))
-        .join(", ");
-      stmts.push(`INSERT INTO ${qTable} (${cols}) VALUES (${vals});`);
-    }
-
-    // 3) DELETE statements
-    for (const rIdx of deletedRowIdxs) {
-      const origRow = previewResult.rows[rIdx];
-      if (!origRow) continue;
-      const cond = buildWhereClause(origRow);
-      if (cond) {
-        stmts.push(`DELETE FROM ${qTable} WHERE ${cond.where}${cond.limitOne ? " LIMIT 1" : ""};`);
-      }
-    }
-
-    return stmts;
-  }, [canEditSqlTable, selectedObj, previewResult, dbTab.engine, pkColumns, editedCells, insertedRows, deletedRowIdxs]);
+    return buildGridSavePlan({
+      engine: dbTab.engine,
+      namespace: loadedSource.namespace,
+      tableName: loadedSource.objectName,
+      columns: previewResult.columns,
+      rows: previewResult.rows,
+      columnsSchema,
+      candidateKeySets: candidateIdentityKeySets,
+      editedCells: effectiveEditedCells,
+      insertedRows,
+      deletedRowIdxs,
+    });
+  }, [
+    hasLoadedEditableTable,
+    gridSourceAligned,
+    loadedSource,
+    candidateIdentityKeySets,
+    columnsSchema,
+    selectedObj,
+    previewResult,
+    dbTab.engine,
+    effectiveEditedCells,
+    insertedRows,
+    deletedRowIdxs,
+  ]);
+  const pendingSqlStatements = gridSavePlan.statements;
+  const blockedGridRows = gridSavePlan.blockedRows;
 
   const pendingChangeCount =
-    Object.keys(editedCells).length + insertedRows.length + deletedRowIdxs.length;
+    Object.keys(effectiveEditedCells).length + insertedRows.length + deletedRowIdxs.length;
 
-  const commitPendingEdits = async () => {
-    if (pendingSqlStatements.length === 0 || !selectedObj) return;
-    const runCommit = async () => {
-      setCommittingEdits(true);
-      try {
-        const res = await api.dbExecuteBatch(
-          dbTab.runtimeId,
-          pendingSqlStatements,
-          selectedNs || null
-        );
-        pushToast("success", res.message || t("db.editsCommitted"));
+  pendingChangeInfoRef.current = {
+    count: pendingChangeCount,
+    editedCount: Object.keys(effectiveEditedCells).length,
+    insertedCount: insertedRows.length,
+    deletedCount: deletedRowIdxs.length,
+    statements: pendingSqlStatements,
+    canEdit: hasLoadedEditableTable,
+    txBusy,
+  };
+
+  // Register live dirty-grid guard for unified tab close (X / Ctrl+W) and side-panel reconnect checks
+  useEffect(() => {
+    const guard: DbTabDirtyGuard = {
+      getPendingSummary: () => {
+        const info = pendingChangeInfoRef.current;
+        return {
+          count: info.canEdit ? info.count : 0,
+          tableName: loadedSourceRef.current?.objectName ?? selectedObjRef.current?.name ?? "",
+          editedCount: info.editedCount,
+          insertedCount: info.insertedCount,
+          deletedCount: info.deletedCount,
+          statements: info.statements,
+        };
+      },
+      commitPending: async () =>
+        await commitPendingEditsRef.current({ skipReload: true, skipConfirm: true }),
+      discardPending: () => {
         resetPendingEdits();
-        await loadObjectData(selectedObj, page);
-      } catch (err) {
-        pushToast("error", String(err));
-      } finally {
-        setCommittingEdits(false);
+      },
+    };
+    registerDbTabDirtyGuard(tabId, guard);
+    return () => {
+      unregisterDbTabDirtyGuard(tabId, guard);
+    };
+  }, [tabId, resetPendingEdits]);
+
+  const commitPendingEdits = async (opts?: {
+    skipReload?: boolean;
+    skipConfirm?: boolean;
+  }): Promise<boolean> => {
+    // Share the single in-flight commit promise if a save is already executing (#2)
+    if (commitRunnerRef.current.isInFlight()) {
+      if (opts?.skipReload) {
+        inFlightSkipReloadRef.current = true;
       }
+      return await commitRunnerRef.current.run(async () => false);
+    }
+
+    if (txBusyRef.current) {
+      pushToast("warning", "事务状态切换正在执行中，请等待事务操作完成后再保存表格修改。");
+      return false;
+    }
+    if (previewStaleReasonRef.current || previewStaleReason) {
+      pushToast("error", previewStaleReasonRef.current ?? previewStaleReason ?? "表格预览已失效，请刷新后再保存。");
+      return false;
+    }
+    const currentSource = loadedSourceRef.current;
+    const currentObj = selectedObjRef.current;
+    const currentRuntimeId = activeRuntimeIdRef.current;
+    if (!currentObj || !isGridSourceAligned(currentSource, currentRuntimeId, currentObj)) {
+      pushToast("error", "当前显示的数据与所选表不匹配，已阻止生成或执行修改 SQL，请刷新表数据后重试。");
+      return false;
+    }
+    if (blockedGridRows.length > 0) {
+      const details = blockedGridRows.map((b) => b.reason).join("；");
+      pushToast(
+        "error",
+        `已阻止保存（未清空任何草稿）：存在 ${blockedGridRows.length} 行无法通过非空唯一键定位 — ${details}`
+      );
+      return false;
+    }
+    if (pendingSqlStatements.length === 0) return true;
+    const snapshotStatements = [...pendingSqlStatements];
+    const snapshotSource = currentSource!;
+    const snapshotEffectiveEdits = effectiveEditedCells;
+    const hadEditingCell = editingCell !== null;
+
+    const runCommit = async (): Promise<boolean> => {
+      if (opts?.skipReload) {
+        inFlightSkipReloadRef.current = true;
+      }
+      return await commitRunnerRef.current.run(async (): Promise<boolean> => {
+        if (
+          !isGridSourceAligned(
+            loadedSourceRef.current,
+            activeRuntimeIdRef.current,
+            selectedObjRef.current
+          ) ||
+          loadedSourceRef.current?.namespace !== snapshotSource.namespace ||
+          loadedSourceRef.current?.objectName !== snapshotSource.objectName ||
+          loadedSourceRef.current?.runtimeId !== snapshotSource.runtimeId
+        ) {
+          pushToast("error", "活动表或连接已变化，已取消提交以防误写其他表。");
+          return false;
+        }
+        inFlightSkipReloadRef.current = Boolean(opts?.skipReload);
+        committingEditsRef.current = true;
+        setCommittingEdits(true);
+        // Persist live unblurred editingCell into editedCells before clearing input so failed commits never lose it
+        if (hadEditingCell) {
+          setEditedCells(snapshotEffectiveEdits);
+          setEditingCell(null);
+        }
+        try {
+          // Enforce atomic transaction/savepoint + exact 1-row-affected safety (min=1, max=1)
+          const res = await api.dbExecuteBatch(
+            snapshotSource.runtimeId,
+            snapshotStatements,
+            snapshotSource.namespace || selectedNs || null,
+            1,
+            1
+          );
+          pushToast("success", res.message || t("db.editsCommitted"));
+          resetPendingEdits();
+          if (!opts?.skipReload && !inFlightSkipReloadRef.current) {
+            await loadObjectData(currentObj, page);
+          }
+          return true;
+        } catch (err) {
+          pushToast("error", String(err));
+          return false;
+        } finally {
+          inFlightSkipReloadRef.current = false;
+          committingEditsRef.current = false;
+          setCommittingEdits(false);
+        }
+      });
     };
 
-    if (dbTab.environment === "prod" || deletedRowIdxs.length > 0) {
-      openConfirmDialog({
-        title: t("db.commitEditsTitle"),
-        message: t("db.commitEditsConfirm", { count: pendingSqlStatements.length }),
-        detail: pendingSqlStatements.slice(0, 6).join("\n"),
-        confirmLabel: t("db.commitEditsBtn"),
-        tone: deletedRowIdxs.length > 0 || dbTab.environment === "prod" ? "danger" : "warning",
-        onConfirm: runCommit,
+    if (!opts?.skipConfirm && (dbTab.environment === "prod" || deletedRowIdxs.length > 0)) {
+      return await new Promise<boolean>((resolve) => {
+        openConfirmDialog({
+          title: t("db.commitEditsTitle"),
+          message: t("db.commitEditsConfirm", { count: snapshotStatements.length }),
+          detail: snapshotStatements.slice(0, 6).join("\n"),
+          confirmLabel: t("db.commitEditsBtn"),
+          tone: deletedRowIdxs.length > 0 || dbTab.environment === "prod" ? "danger" : "warning",
+          onConfirm: async () => {
+            const ok = await runCommit();
+            resolve(ok);
+          },
+        });
       });
-    } else {
-      await runCommit();
     }
+    return await runCommit();
   };
+  commitPendingEditsRef.current = commitPendingEdits;
 
   // Consume queries dispatched from RightPanel (Quick Templates / Query History)
   useEffect(() => {
@@ -1800,33 +2438,91 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     [dbTab.state, dbTab.runtimeId, selectedNs]
   );
 
+  const finalizeCreatedRedisKey = async (
+    reqRuntimeId: string,
+    reqNs: string,
+    keyName: string,
+    keyType: string,
+    startNavReqId: number
+  ) => {
+    pushToast("success", t("db.keySaved"));
+    // If user switched connection, DB namespace (e.g. db0 -> db1), or navigated elsewhere while
+    // creating the key, do NOT hijack the current selection or inject old-DB detail into new DB (#2).
+    const currentNs = selectedNsRef.current || "db0";
+    if (
+      activeRuntimeIdRef.current !== reqRuntimeId ||
+      currentNs !== reqNs ||
+      navReqIdRef.current !== startNavReqId
+    ) {
+      return;
+    }
+    setCreatingRedisKey(false);
+    const createdObj: DbObjectItem = {
+      name: keyName,
+      kind: "key",
+      namespace: reqNs,
+      extra: keyType,
+    };
+    selectedObjRef.current = createdObj;
+    setSelectedObj(createdObj);
+    await loadObjects(reqNs, redisPattern);
+    if (
+      activeRuntimeIdRef.current !== reqRuntimeId ||
+      (selectedNsRef.current || "db0") !== reqNs ||
+      navReqIdRef.current !== startNavReqId
+    ) {
+      return;
+    }
+    await loadObjectData(createdObj, 0, { redisOffset: 0, redisLimit: 500 });
+  };
+
   const handleSaveRedisKey = async () => {
-    if (!redisKeyInput.trim()) return;
+    const validated = validateNewRedisKeyPayload({
+      key: redisKeyInput,
+      keyType: redisTypeInput,
+      valueText: redisValueInput,
+      ttlText: redisTtlInput,
+    });
+    if (!validated.ok) {
+      pushToast("warning", validated.error ?? "Redis 键配置无效");
+      return;
+    }
+    const { key, keyType, value, ttlSecs } = validated.payload;
+    const reqRuntimeId = dbTab.runtimeId;
+    const reqNs = selectedNsRef.current || "db0";
+    const startNavReqId = navReqIdRef.current;
     try {
-      let parsedVal: unknown = redisValueInput;
-      if (redisTypeInput !== "string") {
-        parsedVal = JSON.parse(redisValueInput);
-      }
-      const ttlNum = Number(redisTtlInput);
-      await api.dbRedisSetKey(
-        dbTab.runtimeId,
-        selectedNs || "db0",
-        redisKeyInput.trim(),
-        redisTypeInput,
-        parsedVal,
-        Number.isFinite(ttlNum) ? ttlNum : -1
-      );
-      pushToast("success", t("db.keySaved"));
-      setCreatingRedisKey(false);
-      await loadObjects(selectedNs || "db0", redisPattern);
-      const refreshed = await api.dbRedisGetKey(
-        dbTab.runtimeId,
-        selectedNs || "db0",
-        redisKeyInput.trim()
-      );
-      setRedisDetail(refreshed);
+      await api.dbRedisSetKey(reqRuntimeId, reqNs, key, keyType, value, ttlSecs, {
+        preserveTtl: false,
+        overwrite: false,
+      });
+      await finalizeCreatedRedisKey(reqRuntimeId, reqNs, key, keyType, startNavReqId);
     } catch (err) {
-      pushToast("error", String(err));
+      const errMsg = String(err);
+      if (errMsg.includes("已存在") || errMsg.toLowerCase().includes("already exists")) {
+        openConfirmDialog({
+          title: "确认覆盖现有 Redis 键？",
+          message: `键 ${JSON.stringify(key)} 在 ${reqNs} 中已存在。是否使用新类型（${keyType.toUpperCase()}）与新内容覆盖原键？`,
+          detail: `${reqNs} · ${JSON.stringify(key)}`,
+          confirmLabel: "覆盖原键",
+          tone: "warning",
+          onConfirm: async () => {
+            try {
+              // Explicitly pass named options: preserveTtl=false, overwrite=true so collections overwrite
+              // AND string replacements apply the newly requested TTL (#7).
+              await api.dbRedisSetKey(reqRuntimeId, reqNs, key, keyType, value, ttlSecs, {
+                preserveTtl: false,
+                overwrite: true,
+              });
+              await finalizeCreatedRedisKey(reqRuntimeId, reqNs, key, keyType, startNavReqId);
+            } catch (overwriteErr) {
+              pushToast("error", String(overwriteErr));
+            }
+          },
+        });
+        return;
+      }
+      pushToast("error", errMsg);
     }
   };
 
@@ -1874,69 +2570,151 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     });
   };
 
-  const handleExport = (res: DbQueryResult | null, fmt: "csv" | "json" | "sql" | "xlsx") => {
+  const handleExport = (
+    res: DbQueryResult | null,
+    fmt: "csv" | "json" | "sql" | "xlsx",
+    sourceKind: "preview" | "query" = "preview"
+  ) => {
     if (!res) return;
-    const tableName = selectedObj?.name || dbTab.name;
-    const baseName = `${tableName}-${Date.now()}`;
-    if (fmt === "json") {
-      const payload =
-        res.rawJson ??
-        res.rows.map((r) => {
-          const obj: Record<string, unknown> = {};
-          res.columns.forEach((c, idx) => {
-            obj[c] = r[idx];
+    if (fmt === "sql") {
+      const decision = resolveSqlExportTarget({
+        sourceKind,
+        loadedSourceAligned: gridSourceAligned,
+        loadedTableName: loadedSourceRef.current?.objectName ?? null,
+        executedSql: sourceKind === "query" ? activeExecutedSql : null,
+      });
+      if (!decision.autoExport) {
+        if (sourceKind === "query") {
+          const ctx = resolveQueryResultActionContext({
+            executedNamespace: activeExecutedNamespace,
+            currentNamespace: selectedNs,
+            executedRuntimeId: activeExecutedRuntimeId,
+            currentRuntimeId: dbTab.runtimeId,
           });
-          return obj;
+          if (!ctx.ok) {
+            pushToast("warning", ctx.error ?? "旧查询结果已失效，请重新执行后再导出。");
+            return;
+          }
+          setSqlExportModal({
+            res,
+            targetTable: decision.suggestedTable,
+            targetNamespace: ctx.targetNamespace,
+            sourceNamespace: ctx.sourceNamespace,
+            selectedCols: res.columns.map(() => true),
+            targetColNames: [...res.columns],
+            executedSql: activeExecutedSql,
+          });
+          return;
+        }
+        setSqlExportModal({
+          res,
+          targetTable: decision.suggestedTable,
+          targetNamespace: selectedNs,
+          sourceNamespace: selectedNs,
+          selectedCols: res.columns.map(() => true),
+          targetColNames: [...res.columns],
+          executedSql: null,
         });
+        return;
+      }
+      try {
+        const baseName = `${decision.targetTable}-${Date.now()}`;
+        const sql = buildSqlInserts(
+          dbTab.engine,
+          selectedNs,
+          decision.targetTable,
+          res.columns,
+          res.rows
+        );
+        downloadTextFile(`${baseName}.sql`, sql, "text/sql;charset=utf-8");
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+      return;
+    }
+    const labelName =
+      sourceKind === "preview" && gridSourceAligned && loadedSourceRef.current?.objectName
+        ? loadedSourceRef.current.objectName
+        : sourceKind === "query"
+          ? `${dbTab.name}-query`
+          : selectedObj?.name || dbTab.name;
+    const baseName = `${labelName}-${Date.now()}`;
+    if (fmt === "json") {
+      const payload = buildJsonExportPayload(res.columns, res.rows, res.rawJson);
       downloadTextFile(`${baseName}.json`, JSON.stringify(payload, null, 2), "application/json");
-    } else if (fmt === "sql") {
-      const sql = buildSqlInserts(dbTab.engine, selectedNs, tableName, res.columns, res.rows);
-      downloadTextFile(`${baseName}.sql`, sql, "text/sql;charset=utf-8");
     } else if (fmt === "xlsx") {
-      const bytes = buildXlsxBytes(tableName, res.columns, res.rows);
+      const bytes = buildXlsxBytes(labelName, res.columns, res.rows);
       triggerBinaryDownload(
         `${baseName}.xlsx`,
         bytes,
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
       );
     } else {
-      const lines = [
-        res.columns.map(escapeCsvCell).join(","),
-        ...res.rows.map((r) => r.map(escapeCsvCell).join(",")),
-      ];
-      downloadTextFile(`${baseName}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
+      const csvText = buildCsvText(res.columns, res.rows);
+      downloadTextFile(`${baseName}.csv`, csvText, "text/csv;charset=utf-8");
     }
   };
 
-  const handleDeleteRedisPrefix = (prefix: string) => {
-    const pattern = `${prefix}:*`;
-    openConfirmDialog({
-      title: t("db.redisDeletePrefix"),
-      message: `${t("db.redisDeletePrefix")}: ${pattern}`,
-      detail: `${selectedNs || "db0"} · ${pattern}`,
-      confirmLabel: t("common.delete"),
-      tone: "danger",
-      onConfirm: async () => {
-        try {
-          const deleted = await api.dbRedisDeletePattern(
-            dbTab.runtimeId,
-            selectedNs || "db0",
-            pattern
-          );
-          pushToast("success", `${t("db.keyDeleted")} (${deleted})`);
-          if (selectedObj?.name.startsWith(`${prefix}:`)) {
-            setSelectedObj(null);
-            setRedisDetail(null);
+  const handleDeleteRedisPrefix = async (literalPrefix: string) => {
+    const ns = selectedNs || "db0";
+    try {
+      const preview = await api.dbRedisPreviewDeletePrefix(dbTab.runtimeId, ns, literalPrefix);
+      if (preview.count === 0) {
+        pushToast("info", `前缀 ${JSON.stringify(literalPrefix)} 下没有可删除的键。`);
+        return;
+      }
+      const samples = preview.sampleKeys.slice(0, 8).map((k) => JSON.stringify(k));
+      const moreCount = Math.max(0, preview.count - samples.length);
+      const countLabel = preview.capped ? `${preview.count}+` : String(preview.count);
+      const detailLines = [
+        `${ns} · 字面量前缀 ${JSON.stringify(literalPrefix)} · 命中 ${countLabel} 个键`,
+        ...samples,
+        ...(moreCount > 0 ? [`… 以及其余 ${moreCount}${preview.capped ? "+" : ""} 个键`] : []),
+      ].join("\n");
+      const escapedScanPattern = buildRedisPrefixScanPattern(literalPrefix);
+      openConfirmDialog({
+        title: t("db.redisDeletePrefix"),
+        message: `确认仅删除以字面量前缀 ${JSON.stringify(literalPrefix)} 开头的 ${countLabel} 个 Redis 键？（通配符 *, ?, [ ] 将按字面量匹配，不会误删其他前缀）`,
+        detail: detailLines,
+        confirmLabel: `${t("common.delete")} (${countLabel})`,
+        tone: "danger",
+        onConfirm: async () => {
+          try {
+            const deleted = await api.dbRedisDeletePattern(
+              dbTab.runtimeId,
+              ns,
+              escapedScanPattern,
+              literalPrefix
+            );
+            pushToast("success", `${t("db.keyDeleted")} (${deleted})`);
+            if (selectedObjRef.current?.name.startsWith(literalPrefix)) {
+              loadedRedisSourceRef.current = null;
+              setLoadedRedisSource(null);
+              selectedObjRef.current = null;
+              setSelectedObj(null);
+              setRedisDetail(null);
+            }
+            await loadObjects(ns, redisPattern);
+          } catch (err) {
+            pushToast("error", String(err));
           }
-          await loadObjects(selectedNs || "db0", redisPattern);
-        } catch (err) {
-          pushToast("error", String(err));
-        }
-      },
-    });
+        },
+      });
+    } catch (err) {
+      pushToast("error", String(err));
+    }
   };
 
   const activeGridResult = activeView === "query" ? queryResult : previewResult;
+  const activeVisibleColEntries = useMemo(() => {
+    if (!activeGridResult) return [] as VisibleColumnEntry[];
+    const isQueryTab = activeView === "query";
+    return computeVisibleColumnEntries(
+      activeGridResult.columns,
+      isQueryTab ? queryHiddenCols : hiddenCols,
+      isQueryTab ? queryFrozenCols : frozenCols
+    );
+  }, [activeGridResult, activeView, hiddenCols, frozenCols, queryHiddenCols, queryFrozenCols]);
   const normSel = useMemo(() => normalizeSelection(cellSelection), [cellSelection]);
 
   // Live Selection Aggregation Stats (Count / Non-Null / Sum / Avg / Min / Max)
@@ -1953,10 +2731,11 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       const origR = origIdxs[r] ?? r;
       const row = activeGridResult.rows[origR];
       if (!row) continue;
-      for (let c = normSel.minC; c <= normSel.maxC; c++) {
-        if (c >= activeGridResult.columns.length) continue;
+      for (let visC = normSel.minC; visC <= normSel.maxC; visC++) {
+        const entry = activeVisibleColEntries[visC];
+        if (!entry) continue;
         count++;
-        const v = row[c];
+        const v = row[entry.origColIdx];
         if (v !== null && v !== undefined && v !== "") {
           nonNull++;
           const num =
@@ -1983,7 +2762,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       min: numericCount > 0 ? min : 0,
       max: numericCount > 0 ? max : 0,
     };
-  }, [normSel, activeGridResult]);
+  }, [normSel, activeGridResult, activeVisibleColEntries]);
 
   const fkGroupsByCol = useMemo(
     () => groupForeignKeysByColumn(tableForeignKeys),
@@ -2003,62 +2782,85 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   }, [activeView, resultFormat]);
 
   const copySelection = useCallback(
-    async (res: DbQueryResult | null, format: "tsv" | "csv" | "json") => {
+    async (
+      res: DbQueryResult | null,
+      format: "tsv" | "csv" | "json",
+      alreadyDisplayed = false,
+      explicitVisibleCols?: VisibleColumnEntry[]
+    ) => {
       if (!res || !normSel) return;
-      const clampedMaxR = Math.min(normSel.maxR, res.rows.length - 1);
-      const clampedMaxC = Math.min(normSel.maxC, res.columns.length - 1);
-      if (normSel.minR > clampedMaxR || normSel.minC > clampedMaxC) return;
-
-      let text = "";
+      const displayedRows = alreadyDisplayed
+        ? res.rows
+        : computeDisplayedGridRows(res.columns, res.rows, gridFilter, sortCol, sortDir)
+            .displayedRows;
+      const isDataRes = res === previewResult;
+      const visibleColEntries =
+        explicitVisibleCols ??
+        computeVisibleColumnEntries(
+          res.columns,
+          isDataRes ? hiddenCols : queryHiddenCols,
+          isDataRes ? frozenCols : queryFrozenCols
+        );
+      let text: string | null = null;
+      let tsvPayload: GridInternalClipboardPayload | null = null;
       if (format === "tsv") {
-        const lines: string[] = [];
-        for (let r = normSel.minR; r <= clampedMaxR; r++) {
-          const row = res.rows[r] ?? [];
-          const vals: string[] = [];
-          for (let c = normSel.minC; c <= clampedMaxC; c++) {
-            vals.push(formatCopyCell(row[c]).replace(/\r?\n/g, " "));
-          }
-          lines.push(vals.join("\t"));
-        }
-        text = lines.join("\n");
-      } else if (format === "csv") {
-        const lines: string[] = [];
-        const headers: string[] = [];
-        for (let c = normSel.minC; c <= clampedMaxC; c++) {
-          headers.push(escapeCsvCell(res.columns[c]));
-        }
-        lines.push(headers.join(","));
-        for (let r = normSel.minR; r <= clampedMaxR; r++) {
-          const row = res.rows[r] ?? [];
-          const vals: string[] = [];
-          for (let c = normSel.minC; c <= clampedMaxC; c++) {
-            vals.push(escapeCsvCell(row[c]));
-          }
-          lines.push(vals.join(","));
-        }
-        text = lines.join("\n");
+        const payload = buildGridCopyPayload({
+          columns: res.columns,
+          displayedRows,
+          normSel,
+          visibleColEntries,
+        });
+        if (!payload) return;
+        tsvPayload = payload;
+        text = payload.tsv;
       } else {
-        const items: Record<string, unknown>[] = [];
-        for (let r = normSel.minR; r <= clampedMaxR; r++) {
-          const row = res.rows[r] ?? [];
-          const obj: Record<string, unknown> = {};
-          for (let c = normSel.minC; c <= clampedMaxC; c++) {
-            const colName = res.columns[c] ?? `col_${c}`;
-            obj[colName] = row[c] ?? null;
-          }
-          items.push(obj);
-        }
-        text = JSON.stringify(items.length === 1 ? items[0] : items, null, 2);
+        text = buildGridCopyText({
+          columns: res.columns,
+          displayedRows,
+          normSel,
+          format,
+          visibleColEntries,
+        });
       }
+      if (text === null) return;
 
+      // Clear any previous cache BEFORE writing; only commit cache after origin-tagged write succeeds (#15)
+      lastInternalGridClipboard = null;
       try {
-        await navigator.clipboard.writeText(text);
+        if (
+          tsvPayload &&
+          typeof ClipboardItem !== "undefined" &&
+          typeof navigator.clipboard?.write === "function"
+        ) {
+          await navigator.clipboard.write([
+            new ClipboardItem({
+              "text/plain": new Blob([tsvPayload.tsv], { type: "text/plain" }),
+              "text/html": new Blob([tsvPayload.html], { type: "text/html" }),
+            }),
+          ]);
+          lastInternalGridClipboard = tsvPayload;
+        } else {
+          await navigator.clipboard.writeText(text);
+        }
         pushToast("info", t("db.copiedResult"));
       } catch {
-        pushToast("warning", t("db.copiedResult"));
+        lastInternalGridClipboard = null;
+        pushToast("error", t("db.copyFailed"));
       }
     },
-    [normSel, pushToast, t]
+    [
+      normSel,
+      gridFilter,
+      sortCol,
+      sortDir,
+      previewResult,
+      hiddenCols,
+      frozenCols,
+      queryHiddenCols,
+      queryFrozenCols,
+      pushToast,
+      t,
+    ]
   );
 
   const autoFitColumnWidth = useCallback(
@@ -2083,21 +2885,25 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
   );
 
   // Keyboard shortcuts for Data Grid: Ctrl+C copy selection, Ctrl+A select all, Arrow navigation, Esc clear
-  const handleGridKeyDown = (e: React.KeyboardEvent, res: DbQueryResult | null) => {
-    if (!res || res.rows.length === 0 || res.columns.length === 0) return;
+  const handleGridKeyDown = (
+    e: React.KeyboardEvent,
+    res: DbQueryResult | null,
+    visibleCols: VisibleColumnEntry[]
+  ) => {
+    if (!res || res.rows.length === 0 || visibleCols.length === 0) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     const inEditor = tag === "INPUT" || tag === "TEXTAREA";
     const mod = e.ctrlKey || e.metaKey;
     if (!inEditor && mod && e.key.toLowerCase() === "c" && normSel) {
       e.preventDefault();
-      void copySelection(res, "tsv");
+      void copySelection(res, "tsv", true, visibleCols);
     } else if (!inEditor && mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       setCellSelection({
         startRow: 0,
         startCol: 0,
         endRow: res.rows.length - 1,
-        endCol: res.columns.length - 1,
+        endCol: visibleCols.length - 1,
       });
     } else if (
       !inEditor &&
@@ -2114,7 +2920,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       if (e.key === "ArrowUp") nextRow = Math.max(0, curRow - 1);
       if (e.key === "ArrowDown") nextRow = Math.min(res.rows.length - 1, curRow + 1);
       if (e.key === "ArrowLeft") nextCol = Math.max(0, curCol - 1);
-      if (e.key === "ArrowRight") nextCol = Math.min(res.columns.length - 1, curCol + 1);
+      if (e.key === "ArrowRight") nextCol = Math.min(visibleCols.length - 1, curCol + 1);
       if (e.shiftKey && cellSelection) {
         setCellSelection({ ...cellSelection, endRow: nextRow, endCol: nextCol });
       } else {
@@ -2163,7 +2969,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     [filteredRoutines]
   );
   const redisTreeRoot = useMemo(
-    () => (isRedis ? buildRedisTree(filteredObjects) : null),
+    () => (isRedis ? buildRedisKeyTree(filteredObjects) : null),
     [isRedis, filteredObjects]
   );
 
@@ -2219,15 +3025,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     }
 
     if (resultFormat === "json") {
-      const jsonObj =
-        res.rawJson ??
-        res.rows.map((row) => {
-          const o: Record<string, unknown> = {};
-          res.columns.forEach((c, idx) => {
-            o[c] = row[idx];
-          });
-          return o;
-        });
+      const jsonObj = buildJsonExportPayload(res.columns, res.rows, res.rawJson);
       return (
         <div className="h-full select-text overflow-auto p-3">
           {isMongo && Array.isArray(res.rawJson) ? (
@@ -2267,7 +3065,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       );
     }
 
-    if (res.columns.length === 0 || (res.rows.length === 0 && insertedRows.length === 0)) {
+    const editable = canEditSqlTable && res === previewResult && !previewStaleReason;
+    if (res.columns.length === 0 || (res.rows.length === 0 && !(editable && insertedRows.length > 0))) {
       return (
         <div className="flex h-full items-center justify-center text-xs text-text-muted">
           {t("db.noRows")}
@@ -2275,35 +3074,20 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       );
     }
 
-    const filterLower = gridFilter.trim().toLowerCase();
-    const indexedRows = res.rows
-      .map((row, origIdx) => ({ row, origIdx }))
-      .filter(({ row }) => {
-        if (!filterLower) return true;
-        return row.some((cell) => formatCell(cell).toLowerCase().includes(filterLower));
-      });
-
-    if (sortCol !== null && sortCol >= 0 && sortCol < res.columns.length) {
-      const col = sortCol;
-      const mult = sortDir === "asc" ? 1 : -1;
-      indexedRows.sort((a, b) => {
-        const va = a.row[col];
-        const vb = b.row[col];
-        const aNull = va === null || va === undefined;
-        const bNull = vb === null || vb === undefined;
-        if (aNull && bNull) return 0;
-        if (aNull) return 1;
-        if (bNull) return -1;
-        if (typeof va === "number" && typeof vb === "number") return (va - vb) * mult;
-        return String(va).localeCompare(String(vb), undefined, { numeric: true }) * mult;
-      });
-    }
+    const { displayedRows, origIdxs } = computeDisplayedGridRows(
+      res.columns,
+      res.rows,
+      gridFilter,
+      sortCol,
+      sortDir
+    );
+    const indexedRows = displayedRows.map((row, idx) => ({ row, origIdx: origIdxs[idx]! }));
 
     const displayRes: DbQueryResult = {
       ...res,
-      rows: indexedRows.map((x) => x.row),
+      rows: displayedRows,
     };
-    displayedOrigIdxsRef.current = indexedRows.map((x) => x.origIdx);
+    displayedOrigIdxsRef.current = origIdxs;
 
     const toggleSort = (cIdx: number) => {
       if (sortCol !== cIdx) {
@@ -2316,21 +3100,19 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
       }
     };
 
-    const editable = canEditSqlTable && res === previewResult;
+    // editable is computed above to allow rendering insertedRows on empty tables (#13)
     const isDataTab = res === previewResult;
     const curHiddenCols = isDataTab ? hiddenCols : queryHiddenCols;
     const curFrozenCols = isDataTab ? frozenCols : queryFrozenCols;
+    const visibleColEntries = computeVisibleColumnEntries(
+      res.columns,
+      curHiddenCols,
+      curFrozenCols
+    );
     const hiddenSet = new Set(curHiddenCols);
-    const allVisibleEntries = res.columns
-      .map((name, origColIdx) => ({ name, origColIdx }))
-      .filter((c) => !hiddenSet.has(c.name));
-    const frozenEntries = curFrozenCols
-      .map((name) => allVisibleEntries.find((c) => c.name === name))
-      .filter((c): c is { name: string; origColIdx: number } => Boolean(c));
-    const frozenSet = new Set(frozenEntries.map((c) => c.name));
-    const unfrozenEntries = allVisibleEntries.filter((c) => !frozenSet.has(c.name));
-    const visibleColEntries = [...frozenEntries, ...unfrozenEntries];
-    const effectiveFrozen = frozenEntries.length;
+    const effectiveFrozen = curFrozenCols.filter(
+      (name) => !hiddenSet.has(name) && res.columns.includes(name)
+    ).length;
 
     // Precompute sticky left offsets for frozen columns
     const ROW_NUM_W = 44;
@@ -2365,50 +3147,49 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
     };
 
     const handleGridPaste = (e: React.ClipboardEvent) => {
-      if (!editable) return;
+      if (!editable || committingEditsRef.current) return;
       // Don't hijack paste inside an active cell input
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const text = e.clipboardData?.getData("text/plain") ?? "";
-      if (!text.trim()) return;
-      const matrix = parseClipboardTsv(text);
-      if (matrix.length === 0) return;
+      const html = e.clipboardData?.getData("text/html") ?? "";
+      const typedMatrix = resolveInternalPasteMatrix(text, lastInternalGridClipboard, html);
+      if (!typedMatrix && text === "") return;
+      const matrix = typedMatrix ? [] : parseClipboardTsv(text);
+      if (!typedMatrix && matrix.length === 0) return;
       e.preventDefault();
 
-      // Auto-detect if first row is column headers (at least 2 matching column names)
-      const colLowerMap = new Map<string, string>();
-      res.columns.forEach((c) => colLowerMap.set(c.toLowerCase(), c));
-      const firstRowMatches = matrix[0]!.filter((h) => colLowerMap.has(h.trim().toLowerCase()));
-      const hasHeaderRow = firstRowMatches.length >= 2 && matrix.length > 1;
-      const startColOffset = normSel ? Math.min(normSel.minC, Math.max(0, visibleColEntries.length - 1)) : 0;
-
-      const dataRows = hasHeaderRow ? matrix.slice(1) : matrix;
-      const headerCols = hasHeaderRow
-        ? matrix[0]!.map((h) => colLowerMap.get(h.trim().toLowerCase()) ?? null)
-        : null;
-
-      const newDrafts: Record<string, string>[] = [];
-      for (const vals of dataRows) {
-        if (vals.every((v) => v.trim() === "")) continue;
-        const draft: Record<string, string> = {};
-        res.columns.forEach((c) => {
-          draft[c] = "";
-        });
-        vals.forEach((cellVal, idx) => {
-          if (headerCols) {
-            const targetCol = headerCols[idx];
-            if (targetCol) draft[targetCol] = cellVal;
-          } else {
-            const entry = visibleColEntries[startColOffset + idx];
-            if (entry) draft[entry.name] = cellVal;
-          }
-        });
-        newDrafts.push(draft);
+      const selectedVisEntry = normSel ? visibleColEntries[normSel.minC] : null;
+      const pastePlan = buildGridPasteDrafts({
+        matrix,
+        typedMatrix,
+        allColumns: res.columns,
+        visibleColEntries,
+        selectedOrigColIdx: selectedVisEntry ? selectedVisEntry.origColIdx : null,
+        treatFirstRowAsHeader: pasteFirstRowAsHeader,
+        emptyExternalAsNull: pasteEmptyAsNull,
+      });
+      if (pastePlan.error) {
+        pushToast("warning", pastePlan.error);
+        return;
       }
-
-      if (newDrafts.length > 0) {
-        setInsertedRows((prev) => [...newDrafts, ...prev]);
-        pushToast("success", t("db.pastedRows", { count: newDrafts.length }));
+      if (pastePlan.drafts.length > 0) {
+        setInsertedRows((prev) => [...pastePlan.drafts, ...prev]);
+        const notes: string[] = [];
+        if (pastePlan.unmatchedHeaders.length > 0) {
+          notes.push(`未匹配列名已忽略：${pastePlan.unmatchedHeaders.join(", ")}`);
+        }
+        if (pastePlan.overflowCols > 0) {
+          notes.push(`有 ${pastePlan.overflowCols} 列超出当前可见列范围已忽略`);
+        }
+        if (notes.length > 0) {
+          pushToast(
+            "warning",
+            `${t("db.pastedRows", { count: pastePlan.drafts.length })}（${notes.join("；")}）`
+          );
+        } else {
+          pushToast("success", t("db.pastedRows", { count: pastePlan.drafts.length }));
+        }
       }
     };
 
@@ -2436,7 +3217,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           }
           setGridScrollTop(el.scrollTop);
         }}
-        onKeyDown={(e) => handleGridKeyDown(e, displayRes)}
+        onKeyDown={(e) => handleGridKeyDown(e, displayRes, visibleColEntries)}
         className="relative h-full select-none overflow-auto focus:outline-none"
       >
         <table
@@ -2452,7 +3233,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     startRow: 0,
                     startCol: 0,
                     endRow: Math.max(0, displayRes.rows.length - 1),
-                    endCol: Math.max(0, res.columns.length - 1),
+                    endCol: Math.max(0, visibleColEntries.length - 1),
                   })
                 }
                 onContextMenu={(e) => {
@@ -2484,7 +3265,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               </th>
               {visibleColEntries.map(({ name: col, origColIdx }, visIdx) => {
                 const colSelected =
-                  normSel !== null && origColIdx >= normSel.minC && origColIdx <= normSel.maxC;
+                  normSel !== null && visIdx >= normSel.minC && visIdx <= normSel.maxC;
                 const isSorted = sortCol === origColIdx;
                 const isFrozen = visIdx < effectiveFrozen;
                 const isLastFrozen = isFrozen && visIdx === effectiveFrozen - 1;
@@ -2496,9 +3277,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     onClick={() =>
                       setCellSelection({
                         startRow: 0,
-                        startCol: origColIdx,
+                        startCol: visIdx,
                         endRow: Math.max(0, displayRes.rows.length - 1),
-                        endCol: origColIdx,
+                        endCol: visIdx,
                       })
                     }
                     onContextMenu={(e) => {
@@ -2613,6 +3394,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   </td>
                   {visibleColEntries.map(({ name: colName }, visIdx) => {
                     const isFrozen = visIdx < effectiveFrozen;
+                    const hasKey =
+                      Object.prototype.hasOwnProperty.call(draftRow, colName) &&
+                      draftRow[colName] !== undefined;
+                    const decoded = hasKey ? decodeGridDraftValue(draftRow[colName]!) : null;
+                    const isNullCell = decoded?.isNull === true;
+                    const isEmptyStrCell = hasKey && !isNullCell && decoded?.text === "";
                     return (
                       <td
                         key={colName}
@@ -2624,18 +3411,84 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         }}
                         className="border-r border-border/50 bg-app"
                       >
-                        <input
-                          type="text"
-                          value={draftRow[colName] ?? ""}
-                          placeholder="NULL"
-                          onChange={(e) => {
-                            const v = e.target.value;
-                            setInsertedRows((prev) =>
-                              prev.map((r, idx) => (idx === insIdx ? { ...r, [colName]: v } : r))
-                            );
-                          }}
-                          className="w-full min-w-[60px] select-text rounded-sm border border-success/40 bg-app px-1.5 py-0.5 font-mono text-text-primary focus:border-accent focus:outline-none"
-                        />
+                        <div className="flex items-center gap-0.5">
+                          <input
+                            type="text"
+                            disabled={committingEdits}
+                            value={decoded && !decoded.isNull ? decoded.text : ""}
+                            placeholder={
+                              !hasKey
+                                ? "DEFAULT"
+                                : isNullCell
+                                  ? "NULL"
+                                  : isEmptyStrCell
+                                    ? '""'
+                                    : ""
+                            }
+                            onChange={(e) => {
+                              if (committingEditsRef.current) return;
+                              const v = e.target.value;
+                              const encoded =
+                                v.trim().toUpperCase() === "NULL" ? encodeGridLiteral(v) : v;
+                              setInsertedRows((prev) =>
+                                prev.map((r, idx) =>
+                                  idx === insIdx ? { ...r, [colName]: encoded } : r
+                                )
+                              );
+                            }}
+                            className={`w-full min-w-[54px] select-text rounded-sm border bg-app px-1.5 py-0.5 font-mono focus:border-accent focus:outline-none disabled:opacity-50 ${
+                              isNullCell
+                                ? "border-warning/50 italic text-text-muted"
+                                : "border-success/40 text-text-primary"
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            disabled={committingEdits}
+                            title={isNullCell ? "当前为 SQL NULL" : "设为 SQL NULL"}
+                            onClick={() => {
+                              if (committingEditsRef.current) return;
+                              setInsertedRows((prev) =>
+                                prev.map((r, idx) =>
+                                  idx === insIdx
+                                    ? {
+                                        ...r,
+                                        [colName]: isNullCell ? "" : GRID_NULL_SENTINEL,
+                                      }
+                                    : r
+                                )
+                              );
+                            }}
+                            className={`shrink-0 rounded-sm border px-1 py-0.5 font-mono text-[9px] leading-none disabled:opacity-40 ${
+                              isNullCell
+                                ? "border-warning bg-warning/20 text-warning"
+                                : "border-border text-text-muted hover:bg-hover hover:text-text-primary"
+                            }`}
+                          >
+                            NULL
+                          </button>
+                          {hasKey && (
+                            <button
+                              type="button"
+                              disabled={committingEdits}
+                              title="恢复未设置（使用数据库 DEFAULT）"
+                              onClick={() => {
+                                if (committingEditsRef.current) return;
+                                setInsertedRows((prev) =>
+                                  prev.map((r, idx) => {
+                                    if (idx !== insIdx) return r;
+                                    const next = { ...r };
+                                    delete next[colName];
+                                    return next;
+                                  })
+                                );
+                              }}
+                              className="shrink-0 rounded-sm border border-border px-1 py-0.5 font-mono text-[9px] leading-none text-text-muted hover:bg-hover hover:text-text-primary disabled:opacity-40"
+                            >
+                              DEF
+                            </button>
+                          )}
+                        </div>
                       </td>
                     );
                   })}
@@ -2677,7 +3530,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         startRow: rIdx,
                         startCol: 0,
                         endRow: rIdx,
-                        endCol: res.columns.length - 1,
+                        endCol: Math.max(0, visibleColEntries.length - 1),
                       });
                       if (res === previewResult && inspectorRowOrigIdx !== null) {
                         setInspectorRowOrigIdx(origIdx);
@@ -2690,7 +3543,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           startRow: rIdx,
                           startCol: 0,
                           endRow: rIdx,
-                          endCol: res.columns.length - 1,
+                          endCol: Math.max(0, visibleColEntries.length - 1),
                         });
                         setInspectorRowOrigIdx(origIdx);
                       }
@@ -2720,7 +3573,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               startRow: rIdx,
                               startCol: 0,
                               endRow: rIdx,
-                              endCol: res.columns.length - 1,
+                              endCol: Math.max(0, visibleColEntries.length - 1),
                             });
                             setInspectorRowOrigIdx(origIdx);
                           }}
@@ -2735,10 +3588,20 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     const cell = row[cIdx];
                     const editKey = `${origIdx}:${cIdx}`;
                     const hasEdit = editable && editKey in editedCells;
-                    const displayVal = hasEdit ? editedCells[editKey]! : cell;
-                    const isNull =
-                      !hasEdit && (cell === null || cell === undefined);
-                    const text = hasEdit ? editedCells[editKey]! : formatCell(cell);
+                    const decodedEdit = hasEdit ? decodeGridDraftValue(editedCells[editKey]!) : null;
+                    const displayVal = hasEdit
+                      ? decodedEdit?.isNull
+                        ? null
+                        : decodedEdit?.text ?? ""
+                      : cell;
+                    const isNull = hasEdit
+                      ? Boolean(decodedEdit?.isNull)
+                      : cell === null || cell === undefined;
+                    const text = hasEdit
+                      ? decodedEdit?.isNull
+                        ? "NULL"
+                        : decodedEdit?.text ?? ""
+                      : formatCell(cell);
                     const fkGroups =
                       isSql && res === previewResult && !isNull
                         ? fkGroupsByCol.get(colName.toLowerCase())
@@ -2751,8 +3614,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       normSel !== null &&
                       rIdx >= normSel.minR &&
                       rIdx <= normSel.maxR &&
-                      cIdx >= normSel.minC &&
-                      cIdx <= normSel.maxC;
+                      visIdx >= normSel.minC &&
+                      visIdx <= normSel.maxC;
                     const isFrozen = visIdx < effectiveFrozen;
                     const isLastFrozen = isFrozen && visIdx === effectiveFrozen - 1;
                     const customW = colWidths[colName] ?? (isFrozen ? 140 : undefined);
@@ -2760,8 +3623,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     if (inSelection && normSel) {
                       if (rIdx === normSel.minR) boxShadows.push("inset 0 1.5px 0 0 var(--accent)");
                       if (rIdx === normSel.maxR) boxShadows.push("inset 0 -1.5px 0 0 var(--accent)");
-                      if (cIdx === normSel.minC) boxShadows.push("inset 1.5px 0 0 0 var(--accent)");
-                      if (cIdx === normSel.maxC) boxShadows.push("inset -1.5px 0 0 0 var(--accent)");
+                      if (visIdx === normSel.minC) boxShadows.push("inset 1.5px 0 0 0 var(--accent)");
+                      if (visIdx === normSel.maxC) boxShadows.push("inset -1.5px 0 0 0 var(--accent)");
                     }
                     if (isLastFrozen) {
                       boxShadows.push("2px 0 6px -2px rgba(0, 0, 0, 0.35)");
@@ -2780,15 +3643,15 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             setCellSelection({
                               ...cellSelection,
                               endRow: rIdx,
-                              endCol: cIdx,
+                              endCol: visIdx,
                             });
                           } else {
                             isDraggingCellsRef.current = true;
                             setCellSelection({
                               startRow: rIdx,
-                              startCol: cIdx,
+                              startCol: visIdx,
                               endRow: rIdx,
-                              endCol: cIdx,
+                              endCol: visIdx,
                             });
                           }
                           if (res === previewResult && inspectorRowOrigIdx !== null) {
@@ -2798,7 +3661,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         onMouseEnter={() => {
                           if (!isDraggingCellsRef.current) return;
                           setCellSelection((prev) =>
-                            prev ? { ...prev, endRow: rIdx, endCol: cIdx } : prev
+                            prev ? { ...prev, endRow: rIdx, endCol: visIdx } : prev
                           );
                           if (res === previewResult && inspectorRowOrigIdx !== null) {
                             setInspectorRowOrigIdx(origIdx);
@@ -2810,9 +3673,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           if (!inSelection) {
                             setCellSelection({
                               startRow: rIdx,
-                              startCol: cIdx,
+                              startCol: visIdx,
                               endRow: rIdx,
-                              endCol: cIdx,
+                              endCol: visIdx,
                             });
                           }
                           if (res === previewResult && inspectorRowOrigIdx !== null) {
@@ -2822,20 +3685,59 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         }}
                         onDoubleClick={() => {
                           if (editable && !isDeleted) {
-                            setEditingCell({
-                              rowOrigIdx: origIdx,
-                              colIdx: cIdx,
-                              value: hasEdit
-                                ? editedCells[editKey]!
-                                : cell === null || cell === undefined
-                                  ? "NULL"
-                                  : formatCopyCell(cell),
-                            });
+                            if (!canMutateExistingRows) {
+                              pushToast(
+                                "warning",
+                                "当前表无主键或唯一索引，已禁用单行单元格修改以防误更新重复行（请使用 SQL 编辑器明确条件更新）。"
+                              );
+                              return;
+                            }
+                            if (
+                              !canLocateGridRow(
+                                res.rows[origIdx],
+                                res.columns,
+                                candidateIdentityKeySets
+                              )
+                            ) {
+                              pushToast(
+                                "warning",
+                                `第 ${origIdx + 1} 行的唯一标识键包含 NULL，无法可靠定位单行，已禁用行内修改。`
+                              );
+                              return;
+                            }
+                            if (hasEdit) {
+                              const decoded = decodeGridDraftValue(editedCells[editKey]!);
+                              setEditingCell({
+                                rowOrigIdx: origIdx,
+                                colIdx: cIdx,
+                                value: decoded.text,
+                                isNull: decoded.isNull,
+                              });
+                            } else if (cell === null || cell === undefined) {
+                              setEditingCell({
+                                rowOrigIdx: origIdx,
+                                colIdx: cIdx,
+                                value: "",
+                                isNull: true,
+                              });
+                            } else {
+                              setEditingCell({
+                                rowOrigIdx: origIdx,
+                                colIdx: cIdx,
+                                value: formatCopyCell(cell),
+                                isNull: false,
+                              });
+                            }
                             return;
                           }
-                          void navigator.clipboard.writeText(formatCopyCell(displayVal)).then(() => {
-                            pushToast("info", t("db.copiedResult"));
-                          });
+                          void navigator.clipboard
+                            .writeText(formatCopyCell(displayVal))
+                            .then(() => {
+                              pushToast("info", t("db.copiedResult"));
+                            })
+                            .catch(() => {
+                              pushToast("error", t("db.copyFailed"));
+                            });
                         }}
                         style={{
                           padding: isEditingThis ? "2px 4px" : `${cellPadY}px ${cellPadX}px`,
@@ -2863,40 +3765,67 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         }`}
                       >
                         {isEditingThis ? (
-                          <input
-                            autoFocus
-                            type="text"
-                            value={editingCell.value}
-                            onChange={(e) =>
-                              setEditingCell({ ...editingCell, value: e.target.value })
-                            }
-                            onBlur={() => {
-                              const origText =
-                                cell === null || cell === undefined ? "NULL" : formatCopyCell(cell);
-                              if (editingCell.value !== origText) {
-                                setEditedCells((prev) => ({
-                                  ...prev,
-                                  [editKey]: editingCell.value,
-                                }));
-                              } else {
-                                setEditedCells((prev) => {
-                                  const next = { ...prev };
-                                  delete next[editKey];
-                                  return next;
-                                });
+                          <div className="flex items-center gap-0.5">
+                            <input
+                              autoFocus
+                              type="text"
+                              value={editingCell.isNull ? "" : editingCell.value}
+                              placeholder={editingCell.isNull ? "NULL" : '""'}
+                              onChange={(e) =>
+                                setEditingCell({
+                                  ...editingCell,
+                                  value: e.target.value,
+                                  isNull: false,
+                                })
                               }
-                              setEditingCell(null);
-                            }}
-                            onKeyDown={(e) => {
-                              e.stopPropagation();
-                              if (e.key === "Enter") {
-                                (e.currentTarget as HTMLInputElement).blur();
-                              } else if (e.key === "Escape") {
+                              onBlur={() => {
+                                if (committingEditsRef.current) {
+                                  setEditingCell(null);
+                                  return;
+                                }
+                                setEditedCells((prev) =>
+                                  mergeEditingCellIntoEditedCells(prev, editingCell, res.rows)
+                                );
                                 setEditingCell(null);
+                              }}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                } else if (e.key === "Escape") {
+                                  setEditingCell(null);
+                                }
+                              }}
+                              className={`w-full min-w-[64px] select-text rounded-sm border border-accent bg-app px-1.5 py-0.5 font-mono focus:outline-none ${
+                                editingCell.isNull
+                                  ? "italic text-text-muted"
+                                  : "text-text-primary"
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              title={editingCell.isNull ? "取消 NULL，输入文本" : "设为 SQL NULL"}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() =>
+                                setEditingCell((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        isNull: !prev.isNull,
+                                        value: prev.isNull ? prev.value : "",
+                                      }
+                                    : null
+                                )
                               }
-                            }}
-                            className="w-full min-w-[72px] select-text rounded-sm border border-accent bg-app px-1.5 py-0.5 font-mono text-text-primary focus:outline-none"
-                          />
+                              className={`shrink-0 rounded-sm border px-1 py-0.5 font-mono text-[9px] leading-none ${
+                                editingCell.isNull
+                                  ? "border-warning bg-warning/20 text-warning"
+                                  : "border-border text-text-muted hover:bg-hover hover:text-text-primary"
+                              }`}
+                            >
+                              NULL
+                            </button>
+                          </div>
                         ) : fkGroups && fkGroups.length > 0 ? (
                           <div className="flex items-center justify-between gap-1">
                             <span className="truncate">{text}</span>
@@ -3004,6 +3933,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       type="button"
                       onClick={() => {
                         setMenuFrozen((prev) => prev.filter((c) => c !== colName));
+                        setCellSelection(null);
                         setHeaderContextMenu(null);
                       }}
                       className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
@@ -3019,6 +3949,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           setMenuFrozen((prev) =>
                             prev.includes(colName) ? prev : [...prev, colName]
                           );
+                          setCellSelection(null);
                           setHeaderContextMenu(null);
                         }}
                         className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover"
@@ -3036,6 +3967,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                 headerContextMenu.visIdx! + 1
                               );
                               setMenuFrozen(upTo);
+                              setCellSelection(null);
                               setHeaderContextMenu(null);
                             }}
                             className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-secondary hover:bg-hover hover:text-text-primary"
@@ -3058,6 +3990,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   type="button"
                   onClick={() => {
                     setMenuFrozen([]);
+                    setCellSelection(null);
                     setHeaderContextMenu(null);
                   }}
                   className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-secondary hover:bg-hover hover:text-text-primary"
@@ -3082,6 +4015,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     setMenuHidden((prev) =>
                       prev.includes(colName) ? prev : [...prev, colName]
                     );
+                    setCellSelection(null);
                     setHeaderContextMenu(null);
                   }}
                   className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-text-primary hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
@@ -3097,6 +4031,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     type="button"
                     onClick={() => {
                       setMenuHidden([]);
+                      setCellSelection(null);
                       setHeaderContextMenu(null);
                     }}
                     className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-left text-accent hover:bg-hover"
@@ -3115,6 +4050,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           type="button"
                           onClick={() => {
                             setMenuHidden((prev) => prev.filter((c) => c !== hCol));
+                            setCellSelection(null);
                             setHeaderContextMenu(null);
                           }}
                           className="flex w-full items-center gap-2 rounded-sm px-2.5 py-1 text-left font-mono text-[11px] text-text-secondary hover:bg-hover hover:text-text-primary"
@@ -3202,7 +4138,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                 startRow: 0,
                 startCol: 0,
                 endRow: Math.max(0, activeGridResult.rows.length - 1),
-                endCol: Math.max(0, activeGridResult.columns.length - 1),
+                endCol: Math.max(0, activeVisibleColEntries.length - 1),
               });
               setGridContextMenu(null);
             }}
@@ -3418,7 +4354,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           <button
             type="button"
             title={t("common.reconnect")}
-            onClick={() => void reconnectDbTab(tabId)}
+            onClick={handleSafeReconnect}
             className="rounded-sm border border-border bg-app p-1 text-text-secondary hover:bg-hover hover:text-text-primary"
           >
             <RefreshCw
@@ -3676,16 +4612,27 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               <select
                 value={selectedNs}
                 onChange={(e) => {
-                  setSelectedNs(e.target.value);
-                  setSelectedObj(null);
-                  setPreviewResult(null);
-                  setRedisDetail(null);
-                  setCellSelection(null);
-                  setInspectorRowOrigIdx(null);
-                  setFkBackStack([]);
-                  setFkMatchedRowOrigIdx(null);
-                  setServerWhere("");
-                  setServerOrderBy("");
+                  const nextNs = e.target.value;
+                  guardUnsavedGridChanges(() => {
+                    navReqIdRef.current += 1;
+                    loadedSourceRef.current = null;
+                    setLoadedSource(null);
+                    setDataLoadError(null);
+                    setSelectedNs(nextNs);
+                    setSelectedObj(null);
+                    setPreviewResult(null);
+                    setColumnsSchema([]);
+                    setTableIndexes([]);
+                    setTableForeignKeys([]);
+                    setRedisDetail(null);
+                    setCellSelection(null);
+                    setInspectorRowOrigIdx(null);
+                    setFkBackStack([]);
+                    setFkMatchedRowOrigIdx(null);
+                    setServerWhere("");
+                    setServerOrderBy("");
+                    resetPendingEdits();
+                  });
                 }}
                 className="w-full rounded-sm border border-border bg-app px-2 py-1.5 font-mono text-[12.5px] text-text-primary"
               >
@@ -3882,8 +4829,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             </button>
                             <button
                               type="button"
-                              title={`${t("db.redisDeletePrefix")} ${child.fullPath}:*`}
-                              onClick={() => handleDeleteRedisPrefix(child.fullPath)}
+                              title={`${t("db.redisDeletePrefix")} ${child.fullPath}*`}
+                              onClick={() => void handleDeleteRedisPrefix(child.fullPath)}
                               className="hidden rounded-sm p-0.5 text-text-muted hover:text-error group-hover:inline-flex"
                             >
                               <Trash2 className="h-3 w-3" />
@@ -4099,21 +5046,63 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         }
                       >
                         <DbRedisStructuredEditor
-                          runtimeId={dbTab.runtimeId}
-                          namespace={selectedNs || "db0"}
+                          key={`${loadedRedisSource?.runtimeId ?? dbTab.runtimeId}:${loadedRedisSource?.namespace ?? (selectedNs || "db0")}:${redisDetail.key}`}
+                          runtimeId={loadedRedisSource?.runtimeId ?? dbTab.runtimeId}
+                          namespace={loadedRedisSource?.namespace ?? (selectedNs || "db0")}
+                          expectedRuntimeId={dbTab.runtimeId}
+                          expectedNamespace={selectedNs || "db0"}
+                          expectedKey={selectedObj?.name ?? redisDetail.key}
                           detail={redisDetail}
                           onRefresh={async () => {
-                            if (selectedObj) {
-                              await loadObjectData(selectedObj, 0);
-                            }
+                            const target = selectedObjRef.current ?? {
+                              name: redisDetail.key,
+                              kind: "key",
+                              namespace: selectedNs || "db0",
+                              extra: redisDetail.keyType,
+                            };
+                            await loadObjectData(target, 0, {
+                              redisOffset: redisDetail.offset ?? 0,
+                              redisLimit: redisDetail.limit ?? 500,
+                            });
+                          }}
+                          onPageChange={async (nextOffset: number) => {
+                            const target = selectedObjRef.current ?? {
+                              name: redisDetail.key,
+                              kind: "key",
+                              namespace: selectedNs || "db0",
+                              extra: redisDetail.keyType,
+                            };
+                            await loadObjectData(target, 0, {
+                              redisOffset: nextOffset,
+                              redisLimit: redisDetail.limit ?? 500,
+                            });
                           }}
                           onDeleted={async () => {
+                            loadedRedisSourceRef.current = null;
+                            setLoadedRedisSource(null);
+                            selectedObjRef.current = null;
                             setSelectedObj(null);
                             setRedisDetail(null);
                             await loadObjects(selectedNs || "db0", redisPattern);
                           }}
                         />
                       </Suspense>
+                    ) : redisLoadError && !creatingRedisKey ? (
+                      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+                        <div className="max-w-lg select-text break-all rounded-md border border-error/40 bg-error/10 px-4 py-2.5 font-mono text-error">
+                          {redisLoadError}
+                        </div>
+                        {selectedObj && (
+                          <button
+                            type="button"
+                            onClick={() => void loadObjectData(selectedObj, 0)}
+                            className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-panel px-3 py-1.5 text-text-primary hover:bg-hover"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            <span>{t("common.refresh")}</span>
+                          </button>
+                        )}
+                      </div>
                     ) : creatingRedisKey ? (
                       <div className="flex min-h-0 flex-1 flex-col gap-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4139,10 +5128,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
                               <span>TTL:</span>
                               <input
-                                type="number"
+                                type="text"
+                                inputMode="numeric"
                                 value={redisTtlInput}
                                 onChange={(e) => setRedisTtlInput(e.target.value)}
-                                className="w-20 rounded-sm border border-border bg-panel px-2 py-1 font-mono text-xs text-text-primary"
+                                placeholder="-1 或正整数秒"
+                                className="w-24 rounded-sm border border-border bg-panel px-2 py-1 font-mono text-xs text-text-primary"
                               />
                             </label>
                           </div>
@@ -4164,6 +5155,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             </button>
                           </div>
                         </div>
+
+                        {redisKeyInput.length > 0 && redisKeyInput !== redisKeyInput.trim() && (
+                          <div className="rounded-sm border border-warning/40 bg-warning/10 px-2.5 py-1 text-[11px] text-warning">
+                            键名包含首尾空格，将按原样保存（{JSON.stringify(redisKeyInput)}），不会自动去除空格。
+                          </div>
+                        )}
 
                         <div className="text-[11px] text-text-muted">{t("db.keyValue")}</div>
                         <textarea
@@ -4302,11 +5299,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               type="button"
                               title={t("db.addRowTip")}
                               onClick={() => {
-                                const empty: Record<string, string> = {};
-                                previewResult.columns.forEach((c) => {
-                                  empty[c] = "";
-                                });
-                                setInsertedRows((prev) => [empty, ...prev]);
+                                // Start with empty object so untouched columns use DB DEFAULT (#8)
+                                setInsertedRows((prev) => [{}, ...prev]);
                               }}
                               className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[11px] font-medium text-success hover:bg-hover"
                             >
@@ -4315,17 +5309,63 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             </button>
                             <button
                               type="button"
-                              disabled={!normSel}
-                              title={t("db.deleteRowTip")}
+                              title="粘贴多行数据时将首行作为列名匹配；默认关闭，严格按当前可见列顺序粘贴"
+                              onClick={() => setPasteFirstRowAsHeader((v) => !v)}
+                              className={`inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-[11px] font-medium ${
+                                pasteFirstRowAsHeader
+                                  ? "border-accent bg-accent/15 text-accent"
+                                  : "border-border bg-app text-text-muted hover:bg-hover hover:text-text-primary"
+                              }`}
+                            >
+                              <span>首行作列名</span>
+                            </button>
+                            <button
+                              type="button"
+                              title="从外部应用粘贴空单元格时的写入规则：关闭=写入空字符串 ''，开启=写入 SQL NULL"
+                              onClick={() => setPasteEmptyAsNull((v) => !v)}
+                              className={`inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-[11px] font-medium ${
+                                pasteEmptyAsNull
+                                  ? "border-warning bg-warning/15 text-warning"
+                                  : "border-border bg-app text-text-muted hover:bg-hover hover:text-text-primary"
+                              }`}
+                            >
+                              <span>外部空值→NULL</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!normSel || !canMutateExistingRows}
+                              title={
+                                canMutateExistingRows
+                                  ? t("db.deleteRowTip")
+                                  : "当前表无主键或唯一索引，已禁用单行删除以防误删重复行"
+                              }
                               onClick={() => {
-                                if (!normSel) return;
+                                if (!normSel || !canMutateExistingRows || !previewResult) return;
                                 const toToggle: number[] = [];
+                                const unlocatable: number[] = [];
                                 for (let r = normSel.minR; r <= normSel.maxR; r++) {
                                   const origIdx = displayedOrigIdxsRef.current[r];
                                   if (origIdx !== undefined) {
-                                    toToggle.push(origIdx);
+                                    if (
+                                      canLocateGridRow(
+                                        previewResult.rows[origIdx],
+                                        previewResult.columns,
+                                        candidateIdentityKeySets
+                                      )
+                                    ) {
+                                      toToggle.push(origIdx);
+                                    } else {
+                                      unlocatable.push(origIdx + 1);
+                                    }
                                   }
                                 }
+                                if (unlocatable.length > 0) {
+                                  pushToast(
+                                    "warning",
+                                    `第 ${unlocatable.join(", ")} 行的唯一标识键包含 NULL，无法安全标记删除。`
+                                  );
+                                }
+                                if (toToggle.length === 0) return;
                                 setDeletedRowIdxs((prev) => {
                                   const set = new Set(prev);
                                   for (const idx of toToggle) {
@@ -4356,11 +5396,16 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                   : 0;
                                 const targetOrigIdx = origList[displayIdx] ?? 0;
                                 if (!cellSelection && previewResult.columns.length > 0) {
+                                  const visCount = computeVisibleColumnEntries(
+                                    previewResult.columns,
+                                    hiddenCols,
+                                    frozenCols
+                                  ).length;
                                   setCellSelection({
                                     startRow: displayIdx,
                                     startCol: 0,
                                     endRow: displayIdx,
-                                    endCol: previewResult.columns.length - 1,
+                                    endCol: Math.max(0, visCount - 1),
                                   });
                                 }
                                 setInspectorRowOrigIdx(targetOrigIdx);
@@ -4446,14 +5491,28 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         </div>
                         {selectedObj && (
                           <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={loadingData}
+                              title={t("common.refresh")}
+                              onClick={() =>
+                                guardUnsavedGridChanges(() => {
+                                  void loadObjectData(selectedObj, page);
+                                })
+                              }
+                              className="rounded-sm border border-border bg-app p-1 text-text-secondary hover:bg-hover hover:text-text-primary disabled:opacity-40"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${loadingData ? "animate-spin" : ""}`} />
+                            </button>
                             <select
                               title={t("db.pageSizeTip")}
                               value={pageSize}
                               onChange={(e) => {
                                 const nextSize = Number(e.target.value) || 100;
-                                setPageSize(nextSize);
-                                setGridScrollTop(0);
-                                void loadObjectData(selectedObj, 0, { limit: nextSize });
+                                guardUnsavedGridChanges(() => {
+                                  setGridScrollTop(0);
+                                  void loadObjectData(selectedObj, 0, { limit: nextSize });
+                                });
                               }}
                               className="h-6 rounded-sm border border-border bg-app px-1 font-mono text-[10.5px] text-text-secondary"
                             >
@@ -4465,7 +5524,11 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             <button
                               type="button"
                               disabled={page === 0 || loadingData}
-                              onClick={() => void loadObjectData(selectedObj, Math.max(0, page - 1))}
+                              onClick={() =>
+                                guardUnsavedGridChanges(() => {
+                                  void loadObjectData(selectedObj, Math.max(0, page - 1));
+                                })
+                              }
                               className="rounded-sm border border-border bg-app p-1 text-text-secondary hover:bg-hover disabled:opacity-40"
                               title={t("db.prevPage")}
                             >
@@ -4481,7 +5544,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                     Number.parseInt(pageJumpInput, 10) || page + 1
                                   )
                                 );
-                                void loadObjectData(selectedObj, target - 1);
+                                guardUnsavedGridChanges(() => {
+                                  void loadObjectData(selectedObj, target - 1);
+                                });
                               }}
                               className="inline-flex items-center gap-1 font-mono text-[11px] text-text-secondary"
                             >
@@ -4506,7 +5571,11 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                   ? page + 1 >= totalPages
                                   : (previewResult?.rows.length ?? 0) < pageSize)
                               }
-                              onClick={() => void loadObjectData(selectedObj, page + 1)}
+                              onClick={() =>
+                                guardUnsavedGridChanges(() => {
+                                  void loadObjectData(selectedObj, page + 1);
+                                })
+                              }
                               className="rounded-sm border border-border bg-app p-1 text-text-secondary hover:bg-hover disabled:opacity-40"
                               title={t("db.nextPage")}
                             >
@@ -4529,11 +5598,34 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           <ExportDropdown
                             label={t("db.exportShort")}
                             showSql={isSql}
-                            onSelect={(fmt) => handleExport(previewResult, fmt)}
+                            onSelect={(fmt) => handleExport(previewResult, fmt, "preview")}
                           />
                         )}
                       </div>
                     </div>
+
+                    {/* Stale Preview Warning Banner after SQL Console ROLLBACK/DML (#2) */}
+                    {previewStaleReason && (
+                      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-error/40 bg-error/10 px-3 py-1.5 text-[11px] text-error">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{previewStaleReason}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            // Keep previewStaleReason locked until fresh data ACTUALLY finishes loading (#1)
+                            resetPendingEdits();
+                            if (selectedObj) {
+                              void loadObjectData(selectedObj, page);
+                            }
+                          }}
+                          className="shrink-0 rounded-sm border border-error/40 bg-panel px-2 py-0.5 text-[11px] font-medium text-error hover:bg-hover"
+                        >
+                          丢弃草稿并刷新
+                        </button>
+                      </div>
+                    )}
 
                     {/* Server-side Visual WHERE & ORDER BY Bar (SQL) */}
                     {isSql && selectedObj && (
@@ -4544,23 +5636,21 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         orderBy={serverOrderBy}
                         orderDir={serverOrderDir}
                         onApply={(w, ob, od) => {
-                          setServerWhere(w);
-                          setServerOrderBy(ob);
-                          setServerOrderDir(od);
-                          void loadObjectData(selectedObj, 0, {
-                            whereClause: w,
-                            orderBy: ob,
-                            orderDir: od,
+                          guardUnsavedGridChanges(() => {
+                            void loadObjectData(selectedObj, 0, {
+                              whereClause: w,
+                              orderBy: ob,
+                              orderDir: od,
+                            });
                           });
                         }}
                         onReset={() => {
-                          setServerWhere("");
-                          setServerOrderBy("");
-                          setServerOrderDir("ASC");
-                          void loadObjectData(selectedObj, 0, {
-                            whereClause: "",
-                            orderBy: "",
-                            orderDir: "ASC",
+                          guardUnsavedGridChanges(() => {
+                            void loadObjectData(selectedObj, 0, {
+                              whereClause: "",
+                              orderBy: "",
+                              orderDir: "ASC",
+                            });
                           });
                         }}
                       />
@@ -4612,7 +5702,25 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
 
                     <div className="flex min-h-0 flex-1 overflow-hidden">
                       <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-                        {renderDataGrid(previewResult, loadingData)}
+                        {dataLoadError && !previewResult && !loadingData ? (
+                          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs">
+                            <div className="max-w-lg select-text break-all rounded-md border border-error/40 bg-error/10 px-4 py-2.5 font-mono text-error">
+                              {dataLoadError}
+                            </div>
+                            {selectedObj && (
+                              <button
+                                type="button"
+                                onClick={() => void loadObjectData(selectedObj, page)}
+                                className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-panel px-3 py-1.5 text-text-primary hover:bg-hover"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                <span>{t("common.refresh")}</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          renderDataGrid(previewResult, loadingData)
+                        )}
                       </div>
                       {inspectorRowOrigIdx !== null &&
                         previewResult &&
@@ -4627,7 +5735,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                               row={previewResult.rows[inspectorRowOrigIdx]!}
                               schemaColumns={columnsSchema}
                               foreignKeys={tableForeignKeys}
-                              editable={canEditSqlTable}
+                              editable={canMutateExistingRows}
                               editedRowValues={Object.fromEntries(
                                 Object.entries(editedCells)
                                   .filter(([k]) => k.startsWith(`${inspectorRowOrigIdx}:`))
@@ -4698,7 +5806,13 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                                 deletes: deletedRowIdxs.length,
                               })}
                             </span>
-                            <span className="text-text-muted">({t("db.doubleClickEditHint")})</span>
+                            {blockedGridRows.length > 0 ? (
+                              <span className="font-medium text-error">
+                                （{blockedGridRows.length} 行键含 NULL 不可保存）
+                              </span>
+                            ) : (
+                              <span className="text-text-muted">({t("db.doubleClickEditHint")})</span>
+                            )}
                           </div>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -4720,7 +5834,10 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             </button>
                             <button
                               type="button"
-                              disabled={committingEdits || pendingSqlStatements.length === 0}
+                              disabled={
+                                committingEdits ||
+                                (pendingSqlStatements.length === 0 && blockedGridRows.length === 0)
+                              }
                               onClick={() => void commitPendingEdits()}
                               className="inline-flex items-center gap-1 rounded-sm bg-accent px-3 py-1 text-[11px] font-medium text-white hover:bg-accent-hover disabled:opacity-50"
                             >
@@ -4761,13 +5878,19 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         type="button"
                         onClick={() => {
                           if (!selectedObj) return;
+                          const reqRuntimeId = dbTab.runtimeId;
+                          const targetNs = selectedObj.namespace;
+                          const targetName = selectedObj.name;
                           void api
-                            .dbGetTableMetadata(
-                              dbTab.runtimeId,
-                              selectedObj.namespace,
-                              selectedObj.name
-                            )
+                            .dbGetTableMetadata(reqRuntimeId, targetNs, targetName)
                             .then((m) => {
+                              if (
+                                activeRuntimeIdRef.current !== reqRuntimeId ||
+                                selectedObjRef.current?.namespace !== targetNs ||
+                                selectedObjRef.current?.name !== targetName
+                              ) {
+                                return;
+                              }
                               setColumnsSchema(m.columns);
                               setTableIndexes(m.indexes);
                               setTableForeignKeys(m.foreignKeys);
@@ -5629,6 +6752,7 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                             value={queryText}
                             onChange={setQueryText}
                             onSelectionChange={setSelectedSqlText}
+                            executing={runningQuery}
                             onExecute={(sel) =>
                               void handleExecuteQuery(sel ? { query: sel } : undefined)
                             }
@@ -5676,8 +6800,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           ))}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {/* Manual Transaction Mode Controls (SQL) */}
-                          {isSql && (
+                          {/* Manual Transaction Mode Controls (Transactional SQL engines only) */}
+                          {supportsTx && (
                             <div className="flex items-center gap-1 rounded-sm border border-border bg-app px-1 py-0.5">
                               <button
                                 type="button"
@@ -5768,7 +6892,12 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           {runningQuery && (
                             <button
                               type="button"
-                              onClick={() => void api.dbCancelQuery(dbTab.runtimeId)}
+                              onClick={() =>
+                                void api.dbCancelQuery(
+                                  dbTab.runtimeId,
+                                  activeSqlQueryIdRef.current
+                                )
+                              }
                               className="inline-flex items-center gap-1 rounded-sm bg-error px-2.5 py-1 font-medium text-white hover:opacity-90"
                             >
                               <Square className="h-3 w-3 fill-current" />
@@ -5889,8 +7018,26 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                       </button>
                     )}
                   </div>
-                  {queryResult && (
+                  {queryResult && !queryError && (
                     <div className="flex items-center gap-1.5">
+                      {isQueryResultStale && (
+                        <span
+                          title={
+                            queryStaleReason === "runtime_changed"
+                              ? "连接已重连或切换目标，旧结果已失效，请重新执行查询"
+                              : queryStaleReason === "namespace_changed"
+                                ? `结果来自模式 "${activeExecutedNamespace ?? ""}"，当前已切换至 "${selectedNs}"，导出/另存将绑定原模式或需重新执行`
+                                : "编辑器中的 SQL 已修改，当前结果与导出/另存均绑定上次实际执行的语句"
+                          }
+                          className="rounded-sm border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[10px] text-warning"
+                        >
+                          {queryStaleReason === "runtime_changed"
+                            ? "连接已变更（结果已过期，请重跑）"
+                            : queryStaleReason === "namespace_changed"
+                              ? `模式已切换（结果来自 ${activeExecutedNamespace || "原模式"}）`
+                              : "SQL 已修改（结果来自上次执行）"}
+                        </span>
+                      )}
                       {resultFormat === "table" && (
                         <div className="relative flex items-center">
                           <Filter className="pointer-events-none absolute left-1.5 h-3 w-3 text-text-muted" />
@@ -5907,20 +7054,35 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                         label={t("db.exportShort")}
                         showSql={isSql}
                         compact
-                        onSelect={(fmt) => handleExport(queryResult, fmt)}
+                        onSelect={(fmt) => handleExport(queryResult, fmt, "query")}
                       />
                       {isSql && queryResult.columns.length > 0 && (
                         <>
                           <button
                             type="button"
                             onClick={() => {
-                              const baseSql = (
-                                activeResultEntry?.sql ||
-                                selectedSqlText.trim() ||
-                                queryText.trim()
-                              ).replace(/;+$/, "");
-                              if (!baseSql) return;
-                              setSaveAsModal({ mode: "view", name: "v_query_result", sql: baseSql });
+                              const baseSql = (activeExecutedSql ?? "").trim().replace(/;+$/, "");
+                              if (!baseSql) {
+                                pushToast("warning", "当前结果未绑定已执行的 SQL，请重新执行查询后再另存为视图。");
+                                return;
+                              }
+                              const ctx = resolveQueryResultActionContext({
+                                executedNamespace: activeExecutedNamespace,
+                                currentNamespace: selectedNs,
+                                executedRuntimeId: activeExecutedRuntimeId,
+                                currentRuntimeId: dbTab.runtimeId,
+                              });
+                              if (!ctx.ok) {
+                                pushToast("warning", ctx.error ?? "旧查询结果已失效，请重新执行查询后再另存为视图。");
+                                return;
+                              }
+                              setSaveAsModal({
+                                mode: "view",
+                                name: "v_query_result",
+                                sql: baseSql,
+                                sourceNamespace: ctx.sourceNamespace,
+                                targetNamespace: ctx.targetNamespace,
+                              });
                             }}
                             className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[10.5px] text-text-secondary hover:bg-hover hover:text-accent"
                           >
@@ -5930,16 +7092,27 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                           <button
                             type="button"
                             onClick={() => {
-                              const baseSql = (
-                                activeResultEntry?.sql ||
-                                selectedSqlText.trim() ||
-                                queryText.trim()
-                              ).replace(/;+$/, "");
-                              if (!baseSql) return;
+                              const baseSql = (activeExecutedSql ?? "").trim().replace(/;+$/, "");
+                              if (!baseSql) {
+                                pushToast("warning", "当前结果未绑定已执行的 SQL，请重新执行查询后再另存为表。");
+                                return;
+                              }
+                              const ctx = resolveQueryResultActionContext({
+                                executedNamespace: activeExecutedNamespace,
+                                currentNamespace: selectedNs,
+                                executedRuntimeId: activeExecutedRuntimeId,
+                                currentRuntimeId: dbTab.runtimeId,
+                              });
+                              if (!ctx.ok) {
+                                pushToast("warning", ctx.error ?? "旧查询结果已失效，请重新执行查询后再另存为表。");
+                                return;
+                              }
                               setSaveAsModal({
                                 mode: "table",
                                 name: "t_query_result",
                                 sql: baseSql,
+                                sourceNamespace: ctx.sourceNamespace,
+                                targetNamespace: ctx.targetNamespace,
                               });
                             }}
                             className="inline-flex items-center gap-1 rounded-sm border border-border bg-app px-2 py-0.5 text-[10.5px] text-text-secondary hover:bg-hover hover:text-accent"
@@ -6047,10 +7220,14 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                     .join(",\n")}\n);`;
                 }
                 if (ddl) {
-                  await navigator.clipboard.writeText(ddl).catch(() => {});
                   setQueryText(ddl);
                   setActiveView("query");
-                  pushToast("success", t("db.ddlCopied"));
+                  try {
+                    await navigator.clipboard.writeText(ddl);
+                    pushToast("success", t("db.ddlCopied"));
+                  } catch {
+                    pushToast("warning", t("db.copyFailed"));
+                  }
                 }
               } catch (err) {
                 pushToast("error", String(err));
@@ -6121,6 +7298,9 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                   try {
                     await api.dbExecuteQuery(dbTab.runtimeId, sql, target.namespace);
                     if (selectedObj?.name === target.name) {
+                      navReqIdRef.current += 1;
+                      loadedSourceRef.current = null;
+                      setLoadedSource(null);
                       setSelectedObj(null);
                       setPreviewResult(null);
                     }
@@ -6372,15 +7552,17 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
                 return `LOWER(CAST(${qCol} AS ${castType})) LIKE LOWER('%${escaped}%')`;
               });
               const whereClause = whereParts.join(" OR ");
-              setSelectedObj(targetObj);
-              setActiveView("data");
-              setServerWhere(whereClause);
-              setServerOrderBy("");
-              setServerOrderDir("ASC");
-              void loadObjectData(targetObj, 0, {
-                whereClause,
-                orderBy: "",
-                orderDir: "ASC",
+              guardUnsavedGridChanges(() => {
+                setSelectedObj(targetObj);
+                setActiveView("data");
+                setServerWhere(whereClause);
+                setServerOrderBy("");
+                setServerOrderDir("ASC");
+                void loadObjectData(targetObj, 0, {
+                  whereClause,
+                  orderBy: "",
+                  orderDir: "ASC",
+                });
               });
             }}
           />
@@ -6399,16 +7581,19 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
               e.preventDefault();
               const targetName = saveAsModal.name.trim();
               if (!targetName) return;
-              const qTarget = qualifyTableName(dbTab.engine, selectedNs, targetName);
+              const targetNs = saveAsModal.targetNamespace.trim();
+              const sourceNs = saveAsModal.sourceNamespace.trim();
+              const qTarget = qualifyTableName(dbTab.engine, targetNs, targetName);
               const ddl =
                 saveAsModal.mode === "view"
                   ? `CREATE VIEW ${qTarget} AS\n${saveAsModal.sql};`
                   : `CREATE TABLE ${qTarget} AS\n${saveAsModal.sql};`;
               try {
-                await api.dbExecuteQuery(dbTab.runtimeId, ddl, selectedNs || null);
+                // Execute in the original query's sourceNamespace so unqualified tables resolve against the original schema (#4)
+                await api.dbExecuteQuery(dbTab.runtimeId, ddl, sourceNs || null);
                 setSaveAsModal(null);
                 pushToast("success", t("db.alterSuccess"));
-                await loadObjects(selectedNs);
+                await loadObjects(targetNs || selectedNs);
               } catch (err) {
                 pushToast("error", String(err));
               }
@@ -6418,6 +7603,30 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             <div className="text-sm font-semibold text-text-primary">
               {saveAsModal.mode === "view" ? t("db.saveAsView") : t("db.saveAsTable")}
             </div>
+            {dbTab.engine !== "sqlite" && (
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <label className="space-y-1">
+                  <span className="text-text-muted">查询执行模式（源）</span>
+                  <input
+                    value={saveAsModal.sourceNamespace}
+                    onChange={(e) =>
+                      setSaveAsModal({ ...saveAsModal, sourceNamespace: e.target.value })
+                    }
+                    className="w-full rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary focus:border-accent focus:outline-none"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-text-muted">保存目标模式</span>
+                  <input
+                    value={saveAsModal.targetNamespace}
+                    onChange={(e) =>
+                      setSaveAsModal({ ...saveAsModal, targetNamespace: e.target.value })
+                    }
+                    className="w-full rounded-sm border border-border bg-app px-2 py-1 font-mono text-xs text-text-primary focus:border-accent focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
             <input
               autoFocus
               required
@@ -6428,8 +7637,8 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             />
             <pre className="max-h-36 overflow-auto rounded-sm border border-border bg-app p-2 font-mono text-[11px] text-accent">
               {saveAsModal.mode === "view"
-                ? `CREATE VIEW ${qualifyTableName(dbTab.engine, selectedNs, saveAsModal.name.trim() || "v_result")} AS\n${saveAsModal.sql};`
-                : `CREATE TABLE ${qualifyTableName(dbTab.engine, selectedNs, saveAsModal.name.trim() || "t_result")} AS\n${saveAsModal.sql};`}
+                ? `CREATE VIEW ${qualifyTableName(dbTab.engine, saveAsModal.targetNamespace.trim(), saveAsModal.name.trim() || "v_result")} AS\n${saveAsModal.sql};`
+                : `CREATE TABLE ${qualifyTableName(dbTab.engine, saveAsModal.targetNamespace.trim(), saveAsModal.name.trim() || "t_result")} AS\n${saveAsModal.sql};`}
             </pre>
             <div className="flex justify-end gap-2">
               <button
@@ -6449,6 +7658,200 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
           </form>
         </div>
       )}
+
+      {/* Explicit Target Table & Column Selector for Query Result SQL Export (#6/#9/#10) */}
+      {sqlExportModal &&
+        (() => {
+          const selectedIndices = sqlExportModal.selectedCols
+            .map((checked, idx) => (checked ? idx : -1))
+            .filter((idx) => idx >= 0);
+          const selectedTargetNames = selectedIndices.map(
+            (idx) => sqlExportModal.targetColNames[idx] ?? sqlExportModal.res.columns[idx] ?? ""
+          );
+          const hasEmptyTargetCol = selectedTargetNames.some((n) => n.length === 0);
+          const duplicateExportCols = findDuplicateSqlExportColumns(
+            selectedTargetNames,
+            dbTab.engine
+          );
+          const duplicateOrigIdxSet = new Set<number>();
+          for (const d of duplicateExportCols) {
+            for (const pos of d.indices) {
+              const orig = selectedIndices[pos];
+              if (orig !== undefined) duplicateOrigIdxSet.add(orig);
+            }
+          }
+          const exportBlocked =
+            !sqlExportModal.targetTable.trim() ||
+            selectedIndices.length === 0 ||
+            hasEmptyTargetCol ||
+            duplicateExportCols.length > 0;
+
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+              onClick={() => setSqlExportModal(null)}
+            >
+              <form
+                onClick={(e) => e.stopPropagation()}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (exportBlocked) return;
+                  const target = sqlExportModal.targetTable;
+                  const filtered = filterExportColumnsAndRows(
+                    selectedTargetNames.length === sqlExportModal.res.columns.length
+                      ? sqlExportModal.targetColNames
+                      : sqlExportModal.res.columns,
+                    sqlExportModal.res.rows,
+                    selectedIndices
+                  );
+                  try {
+                    const sql = buildSqlInserts(
+                      dbTab.engine,
+                      sqlExportModal.targetNamespace.trim(),
+                      target,
+                      selectedTargetNames,
+                      filtered.rows
+                    );
+                    downloadTextFile(
+                      `${target.trim()}-${Date.now()}.sql`,
+                      sql,
+                      "text/sql;charset=utf-8"
+                    );
+                    setSqlExportModal(null);
+                  } catch (err) {
+                    pushToast("error", String(err));
+                  }
+                }}
+                className="w-full max-w-md space-y-3 rounded-lg border border-border bg-panel p-4 shadow-2xl"
+              >
+                <div className="text-sm font-semibold text-text-primary">
+                  导出查询结果为 SQL INSERT
+                </div>
+                <p className="text-[11px] leading-relaxed text-text-secondary">
+                  查询控制台的结果可能来自任意表、联表或聚合查询，请明确确认要写入的目标模式、目标表名与唯一导出列名（默认绑定查询执行时的模式，不随左侧切换漂移）。
+                </p>
+                {dbTab.engine !== "sqlite" && (
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-text-secondary">
+                      目标模式 / 数据库（源查询：{sqlExportModal.sourceNamespace || "默认"}）
+                    </label>
+                    <input
+                      value={sqlExportModal.targetNamespace}
+                      onChange={(e) =>
+                        setSqlExportModal({ ...sqlExportModal, targetNamespace: e.target.value })
+                      }
+                      placeholder="留空则不带模式前缀"
+                      className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-xs text-text-primary focus:border-accent focus:outline-none"
+                    />
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-text-secondary">
+                    目标表名
+                  </label>
+                  <input
+                    autoFocus
+                    required
+                    list="nebula-sql-export-tables"
+                    value={sqlExportModal.targetTable}
+                    onChange={(e) =>
+                      setSqlExportModal({ ...sqlExportModal, targetTable: e.target.value })
+                    }
+                    placeholder="请输入或选择目标表名..."
+                    className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-xs text-text-primary focus:border-accent focus:outline-none"
+                  />
+                  <datalist id="nebula-sql-export-tables">
+                    {sqlTables.map((tbl) => (
+                      <option key={tbl.name} value={tbl.name} />
+                    ))}
+                  </datalist>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-text-secondary">
+                    <span>
+                      导出列 ({selectedIndices.length}/{sqlExportModal.res.columns.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allChecked = sqlExportModal.selectedCols.every(Boolean);
+                        setSqlExportModal({
+                          ...sqlExportModal,
+                          selectedCols: sqlExportModal.res.columns.map(() => !allChecked),
+                        });
+                      }}
+                      className="text-accent hover:underline"
+                    >
+                      {sqlExportModal.selectedCols.every(Boolean) ? "取消全选" : "全选"}
+                    </button>
+                  </div>
+                  {duplicateExportCols.length > 0 && (
+                    <div className="rounded-sm border border-error/40 bg-error/10 px-2 py-1 text-[11px] text-error">
+                      存在重复目标列：
+                      {duplicateExportCols.map((d) => `"${d.name}"`).join("、")}
+                      。请取消勾选其中一列或修改下方目标列名。
+                    </div>
+                  )}
+                  <div className="max-h-40 space-y-1 overflow-y-auto rounded-sm border border-border bg-app p-2">
+                    {sqlExportModal.res.columns.map((col, idx) => {
+                      const isDup = duplicateOrigIdxSet.has(idx);
+                      const checked = sqlExportModal.selectedCols[idx] ?? true;
+                      return (
+                        <div
+                          key={`${col}-${idx}`}
+                          className="flex items-center gap-2 font-mono text-[11px] text-text-primary"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = [...sqlExportModal.selectedCols];
+                              next[idx] = e.target.checked;
+                              setSqlExportModal({ ...sqlExportModal, selectedCols: next });
+                            }}
+                            className="accent-accent"
+                          />
+                          <span className="w-24 shrink-0 truncate text-text-muted" title={col}>
+                            #{idx + 1} {col}
+                          </span>
+                          <input
+                            type="text"
+                            disabled={!checked}
+                            value={sqlExportModal.targetColNames[idx] ?? col}
+                            onChange={(e) => {
+                              const nextNames = [...sqlExportModal.targetColNames];
+                              nextNames[idx] = e.target.value;
+                              setSqlExportModal({ ...sqlExportModal, targetColNames: nextNames });
+                            }}
+                            className={`min-w-0 flex-1 rounded-sm border bg-panel px-1.5 py-0.5 font-mono text-[11px] text-text-primary focus:border-accent focus:outline-none disabled:opacity-40 ${
+                              isDup ? "border-error text-error" : "border-border"
+                            }`}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setSqlExportModal(null)}
+                    className="rounded-sm border border-border bg-app px-3 py-1 text-xs text-text-secondary hover:bg-hover"
+                  >
+                    {t("common.cancel")}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={exportBlocked}
+                    className="rounded-sm bg-accent px-3 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-40"
+                  >
+                    导出 SQL ({sqlExportModal.res.rows.length} 行)
+                  </button>
+                </div>
+              </form>
+            </div>
+          );
+        })()}
 
       {/* Logical SQL Dump Modal */}
       {isSql && dumpModalOpen && (
@@ -6474,19 +7877,21 @@ export const DatabaseWorkbench: React.FC<DatabaseWorkbenchProps> = ({ tabId, dbT
             namespace={selectedNs}
             objects={objects}
             defaultTable={selectedObj?.name ?? null}
+            manualTxActive={txActive}
             onImported={async (targetTable) => {
               try {
                 const refreshed = await api.dbListObjects(dbTab.runtimeId, selectedNs);
                 setObjects(refreshed);
                 if (targetTable) {
-                  const found = refreshed.find(
-                    (o) => o.name.toLowerCase() === targetTable.toLowerCase()
-                  );
+                  const found =
+                    refreshed.find((o) => o.name === targetTable) ??
+                    refreshed.find((o) => o.name.toLowerCase() === targetTable.toLowerCase());
                   if (found) {
                     handleSelectObject(found);
                   } else if (
                     selectedObj &&
-                    selectedObj.name.toLowerCase() === targetTable.toLowerCase()
+                    (selectedObj.name === targetTable ||
+                      selectedObj.name.toLowerCase() === targetTable.toLowerCase())
                   ) {
                     void loadObjectData(selectedObj, 0);
                   }

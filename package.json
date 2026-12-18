@@ -1,12 +1,12 @@
 {
   "name": "nebula-ssh",
   "private": true,
-  "version": "0.6.5",
+  "version": "0.6.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test tests/fkNavigation.test.ts tests/dbSslMode.test.ts tests/treeReorder.test.ts tests/rightPanelState.test.ts",
+    "test": "node --test tests/fkNavigation.test.ts tests/dbSslMode.test.ts tests/treeReorder.test.ts tests/rightPanelState.test.ts tests/sqlParams.test.ts tests/sqlImportPlanner.test.ts tests/gridMutation.test.ts tests/terminalLogger.test.ts tests/workspaceSnapshot.test.ts tests/importPrecision.test.ts tests/exportAndPaths.test.ts tests/dbGridAndDrafts.test.ts tests/sftpAndEditorGuards.test.ts tests/round5GuardsAndClipboard.test.ts tests/sqlFormatterAndCsvRoundtrip.test.ts tests/round6TerminalAndWorkspace.test.ts tests/round6ImportGuards.test.ts tests/round6GridCopyAndSql.test.ts tests/round7DbAndImport.test.ts tests/round7SftpAndExit.test.ts tests/round7TerminalLifecycle.test.ts tests/round8BroadcastAndReconnect.test.ts tests/round8SqlAndImport.test.ts tests/round8GridPasteAndSftp.test.ts tests/round9BatchAndWorkspace.test.ts tests/round9DbAndClipboard.test.ts tests/round10SqlAndRedisGuards.test.ts tests/round10SftpBroadcastAndSsh.test.ts tests/round11SqlAndRedis.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

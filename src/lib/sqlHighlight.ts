@@ -1,5 +1,5 @@
 import type { AppTheme } from "../types";
-import { getTerminalScheme } from "./themes";
+import { getTerminalScheme } from "./themes.ts";
 
 export type SqlTokenType =
   | "keyword"

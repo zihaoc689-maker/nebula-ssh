@@ -1,4 +1,4 @@
-import { SQL_KEYWORDS } from "./sqlHighlight";
+import { SQL_KEYWORDS } from "./sqlHighlight.ts";
 
 const KEYWORD_SET = new Set(SQL_KEYWORDS);
 
@@ -100,7 +100,31 @@ const NEWLINE_BEFORE_SINGLE = new Set([
 
 const INDENT_NEWLINE_SINGLE = new Set(["AND", "OR", "ON"]);
 
-const MULTI_CHAR_OPS = ["<=", ">=", "<>", "!=", ":=", "||", "&&", "::", "->>", "->"];
+// Ordered longest-first so 3-char operators match before 2-char prefixes
+const MULTI_CHAR_OPS = [
+  "<=>",
+  "->>",
+  "#>>",
+  "!~*",
+  "<<",
+  ">>",
+  "<=",
+  ">=",
+  "<>",
+  "!=",
+  ":=",
+  "||",
+  "&&",
+  "::",
+  "->",
+  "#>",
+  "@>",
+  "<@",
+  "?&",
+  "?|",
+  "~*",
+  "!~",
+];
 
 const EXPLAINABLE_KEYWORDS = new Set([
   "SELECT",
@@ -221,6 +245,90 @@ function tokenizeSql(trimmed: string): SqlToken[] {
       continue;
     }
 
+    // Template placeholder `{{param}}`
+    if (ch === "{" && next === "{") {
+      const end = trimmed.indexOf("}}", i + 2);
+      if (end >= 0) {
+        rawTokens.push({ kind: "protected", text: trimmed.slice(i, end + 2) });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // PostgreSQL dollar-quoted strings `$$...$$` / `$tag$...$tag$` or positional/named `$1` / `$param`
+    if (ch === "$") {
+      const dqMatch = /^\$[A-Za-z0-9_]*\$/.exec(trimmed.slice(i));
+      if (dqMatch) {
+        const tag = dqMatch[0]!;
+        const end = trimmed.indexOf(tag, i + tag.length);
+        const stop = end >= 0 ? end + tag.length : len;
+        rawTokens.push({ kind: "protected", text: trimmed.slice(i, stop) });
+        i = stop;
+        continue;
+      }
+      const dollarParam = /^\$(?:\d+|[A-Za-z_][A-Za-z0-9_]*)/.exec(trimmed.slice(i));
+      if (dollarParam) {
+        rawTokens.push({ kind: "protected", text: dollarParam[0]! });
+        i += dollarParam[0]!.length;
+        continue;
+      }
+    }
+
+    // Multi-char operators (checked BEFORE single-char `:param` / `@param` so `::`, `:=`, `@>` stay operators)
+    const matchedOpBefore = MULTI_CHAR_OPS.find((op) => trimmed.startsWith(op, i));
+    if (matchedOpBefore) {
+      rawTokens.push({ kind: "operator", text: matchedOpBefore });
+      i += matchedOpBefore.length;
+      continue;
+    }
+
+    // Named parameter placeholders `:param` / `@param` / `@@sys_var`
+    if (ch === ":" && /[A-Za-z_]/.test(next)) {
+      let j = i + 2;
+      while (j < len && /[A-Za-z0-9_]/.test(trimmed[j]!)) j++;
+      rawTokens.push({ kind: "protected", text: trimmed.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (ch === "@" && (next === "@" || /[A-Za-z_]/.test(next))) {
+      let j = i + 1;
+      if (trimmed[j] === "@") j++;
+      if (j < len && /[A-Za-z_]/.test(trimmed[j]!)) {
+        j++;
+        while (j < len && /[A-Za-z0-9_.]/.test(trimmed[j]!)) j++;
+        rawTokens.push({ kind: "protected", text: trimmed.slice(i, j) });
+        i = j;
+        continue;
+      }
+    }
+
+    // Prefixed string/binary literals: x'41', X'41', b'101', e'...', n'...', u&'...', _utf8mb4'...'
+    if (/[A-Za-z_]/.test(ch)) {
+      const prefixMatch = /^(?:[xXbBeEnN]|[uU]&|_[A-Za-z0-9_]+)(?=')/.exec(trimmed.slice(i));
+      if (prefixMatch) {
+        const prefixLen = prefixMatch[0]!.length;
+        let j = i + prefixLen + 1;
+        while (j < len) {
+          if (trimmed[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (trimmed[j] === "'") {
+            if (j + 1 < len && trimmed[j + 1] === "'") {
+              j += 2;
+              continue;
+            }
+            j++;
+            break;
+          }
+          j++;
+        }
+        rawTokens.push({ kind: "protected", text: trimmed.slice(i, j) });
+        i = j;
+        continue;
+      }
+    }
+
     // Numbers (integers, decimals, scientific notation, hex literals)
     if (/[0-9]/.test(ch)) {
       let j = i + 1;
@@ -258,14 +366,6 @@ function tokenizeSql(trimmed: string): SqlToken[] {
         text: KEYWORD_SET.has(upper) ? upper : word,
       });
       i = j;
-      continue;
-    }
-
-    // Multi-char operators
-    const matchedOp = MULTI_CHAR_OPS.find((op) => trimmed.startsWith(op, i));
-    if (matchedOp) {
-      rawTokens.push({ kind: "operator", text: matchedOp });
-      i += matchedOp.length;
       continue;
     }
 
@@ -326,6 +426,19 @@ export function formatSql(input: string): string {
   let out = "";
   const parenStack: ("ddlBlock" | "inline")[] = [];
 
+  const isLineCommentToken = (t: SqlToken | null | undefined): boolean =>
+    Boolean(t && t.kind === "protected" && (t.text.startsWith("--") || t.text.startsWith("#")));
+
+  // Preserve the mandatory newline terminating a `--` or `#` line comment so punctuation
+  // like `,`, `)`, `;`, `.`, `=`, `::` is never pulled back into the comment line (#17).
+  const trimBeforePunctuation = (current: string, prevTok: SqlToken | null | undefined): string => {
+    if (isLineCommentToken(prevTok)) {
+      const withoutSpaces = current.replace(/[ \t]+$/, "");
+      return withoutSpaces.endsWith("\n") ? withoutSpaces : `${withoutSpaces}\n`;
+    }
+    return current.trimEnd();
+  };
+
   for (let idx = 0; idx < tokens.length; idx++) {
     const tok = tokens[idx]!;
     const prev = idx > 0 ? tokens[idx - 1] : null;
@@ -337,7 +450,7 @@ export function formatSql(input: string): string {
       if (tok.text === "(") {
         if (parenDepth === 0 && isCreateTableBlockStart(tokens, idx)) {
           parenStack.push("ddlBlock");
-          out = out.trimEnd() + " (\n  ";
+          out = trimBeforePunctuation(out, prev) + (isLineCommentToken(prev) ? "(\n  " : " (\n  ");
         } else {
           parenStack.push("inline");
           const tightBefore =
@@ -353,21 +466,21 @@ export function formatSql(input: string): string {
       } else if (tok.text === ")") {
         const popped = parenStack.pop();
         if (popped === "ddlBlock") {
-          out = out.trimEnd() + "\n)";
+          out = trimBeforePunctuation(out, prev) + (isLineCommentToken(prev) ? ")" : "\n)");
         } else {
-          out = out.trimEnd() + ")";
+          out = trimBeforePunctuation(out, prev) + ")";
         }
       } else if (tok.text === ",") {
         if (parenDepth === 0 || inDirectDdlBlock) {
-          out = out.trimEnd() + ",\n  ";
+          out = trimBeforePunctuation(out, prev) + ",\n  ";
         } else {
-          out = out.trimEnd() + ", ";
+          out = trimBeforePunctuation(out, prev) + ", ";
         }
       } else if (tok.text === ";") {
         parenStack.length = 0;
-        out = out.trimEnd() + ";\n\n";
+        out = trimBeforePunctuation(out, prev) + ";\n\n";
       } else if (tok.text === ".") {
-        out = out.trimEnd() + ".";
+        out = trimBeforePunctuation(out, prev) + ".";
       } else if (
         tok.text === "=" &&
         parenDepth === 0 &&
@@ -375,7 +488,7 @@ export function formatSql(input: string): string {
         TABLE_OPTION_KEYS.has(prev.text.toUpperCase())
       ) {
         // Keep MySQL table options compact: ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4
-        out = out.trimEnd() + "=";
+        out = trimBeforePunctuation(out, prev) + "=";
       } else {
         const noSpaceBefore =
           (prev?.kind === "symbol" && (prev.text === "(" || prev.text === ".")) ||
@@ -389,7 +502,7 @@ export function formatSql(input: string): string {
 
     if (tok.kind === "operator") {
       if (tok.text === "::") {
-        out = out.trimEnd() + "::";
+        out = trimBeforePunctuation(out, prev) + "::";
       } else {
         const noSpaceBefore = !out || out.endsWith("\n") || out.endsWith("  ") || out.endsWith("(");
         out += noSpaceBefore ? tok.text : ` ${tok.text}`;

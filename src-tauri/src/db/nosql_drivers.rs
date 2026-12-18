@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use mongodb::bson::{self, doc, Document};
 use futures_util::TryStreamExt;
-use mongodb::options::{ClientOptions, Credential, FindOptions};
+use mongodb::options::{ClientOptions, FindOptions};
 use serde_json::{json, Value};
 
 use crate::db::sql_drivers::{
@@ -263,18 +263,31 @@ pub async fn redis_list_namespaces(client: &redis::Client) -> AppResult<Vec<DbNa
     Ok(out)
 }
 
-async fn select_redis_db(c: &mut redis::aio::MultiplexedConnection, ns: &str) -> AppResult<()> {
-    let db_num: i64 = ns
-        .trim()
-        .trim_start_matches("db")
-        .parse()
-        .unwrap_or(0)
-        .max(0);
+pub(crate) async fn select_redis_db(
+    c: &mut redis::aio::MultiplexedConnection,
+    ns: &str,
+) -> AppResult<()> {
+    let trimmed = ns.trim();
+    let db_num: i64 = if trimmed.is_empty() {
+        0
+    } else {
+        let raw = trimmed.strip_prefix("db").unwrap_or(trimmed);
+        let parsed = raw.parse::<i64>().map_err(|_| {
+            AppError::InvalidInput(format!("无效的 Redis 数据库名称：{:?}", ns))
+        })?;
+        if parsed < 0 {
+            return Err(AppError::InvalidInput(format!(
+                "无效的 Redis 数据库索引：{:?}",
+                ns
+            )));
+        }
+        parsed
+    };
     let _: () = redis::cmd("SELECT")
         .arg(db_num)
         .query_async(c)
         .await
-        .map_err(|e| AppError::Db(e.to_string()))?;
+        .map_err(|e| AppError::Db(format!("Redis SELECT {} 失败: {}", db_num, e)))?;
     Ok(())
 }
 
@@ -345,6 +358,8 @@ pub async fn redis_get_key_detail(
     client: &redis::Client,
     namespace: &str,
     key: &str,
+    offset: u64,
+    limit: u64,
 ) -> AppResult<RedisKeyDetail> {
     let mut c = client
         .get_multiplexed_async_connection()
@@ -352,6 +367,7 @@ pub async fn redis_get_key_detail(
         .map_err(|e| AppError::Db(e.to_string()))?;
     select_redis_db(&mut c, namespace).await?;
 
+    let page_limit = limit.clamp(1, 5000);
     let key_type: String = redis::cmd("TYPE")
         .arg(key)
         .query_async(&mut c)
@@ -363,7 +379,7 @@ pub async fn redis_get_key_detail(
         .await
         .unwrap_or(-1);
 
-    let (value, size_hint) = match key_type.as_str() {
+    let (value, size_hint, total_items, returned_count) = match key_type.as_str() {
         "string" => {
             let v: Option<String> = redis::cmd("GET")
                 .arg(key)
@@ -371,61 +387,99 @@ pub async fn redis_get_key_detail(
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
             let len = v.as_ref().map(|s| s.len() as u64);
-            (v.map(Value::String).unwrap_or(Value::Null), len)
+            (v.map(Value::String).unwrap_or(Value::Null), len, None, 0u64)
         }
         "hash" => {
-            let pairs: Vec<(String, String)> = redis::cmd("HGETALL")
+            let total: u64 = redis::cmd("HLEN")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(0);
+            let mut pairs: Vec<(String, String)> = redis::cmd("HGETALL")
                 .arg(key)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
-            let len = pairs.len() as u64;
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let total_actual = total.max(pairs.len() as u64);
+            let slice: Vec<(String, String)> = pairs
+                .into_iter()
+                .skip(offset as usize)
+                .take(page_limit as usize)
+                .collect();
+            let returned = slice.len() as u64;
             let mut map = serde_json::Map::new();
-            for (k, v) in pairs {
+            for (k, v) in slice {
                 map.insert(k, Value::String(v));
             }
-            (Value::Object(map), Some(len))
+            (Value::Object(map), Some(total_actual), Some(total_actual), returned)
         }
         "list" => {
+            let total: u64 = redis::cmd("LLEN")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(0);
+            let stop = offset.saturating_add(page_limit).saturating_sub(1);
             let items: Vec<String> = redis::cmd("LRANGE")
                 .arg(key)
-                .arg(0)
-                .arg(499)
+                .arg(offset as i64)
+                .arg(stop as i64)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
-            let len: u64 = redis::cmd("LLEN")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .unwrap_or(items.len() as u64);
+            let returned = items.len() as u64;
+            let total_actual = total.max(offset.saturating_add(returned));
             (
                 Value::Array(items.into_iter().map(Value::String).collect()),
-                Some(len),
+                Some(total_actual),
+                Some(total_actual),
+                returned,
             )
         }
         "set" => {
-            let items: Vec<String> = redis::cmd("SMEMBERS")
+            let total: u64 = redis::cmd("SCARD")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(0);
+            let mut items: Vec<String> = redis::cmd("SMEMBERS")
                 .arg(key)
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
-            let len = items.len() as u64;
+            items.sort();
+            let total_actual = total.max(items.len() as u64);
+            let slice: Vec<String> = items
+                .into_iter()
+                .skip(offset as usize)
+                .take(page_limit as usize)
+                .collect();
+            let returned = slice.len() as u64;
             (
-                Value::Array(items.into_iter().map(Value::String).collect()),
-                Some(len),
+                Value::Array(slice.into_iter().map(Value::String).collect()),
+                Some(total_actual),
+                Some(total_actual),
+                returned,
             )
         }
         "zset" => {
+            let total: u64 = redis::cmd("ZCARD")
+                .arg(key)
+                .query_async(&mut c)
+                .await
+                .unwrap_or(0);
+            let stop = offset.saturating_add(page_limit).saturating_sub(1);
             let items: Vec<(String, f64)> = redis::cmd("ZRANGE")
                 .arg(key)
-                .arg(0)
-                .arg(499)
+                .arg(offset as i64)
+                .arg(stop as i64)
                 .arg("WITHSCORES")
                 .query_async(&mut c)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
-            let len = items.len() as u64;
+            let returned = items.len() as u64;
+            let total_actual = total.max(offset.saturating_add(returned));
             (
                 Value::Array(
                     items
@@ -433,11 +487,17 @@ pub async fn redis_get_key_detail(
                         .map(|(m, s)| json!({ "member": m, "score": s }))
                         .collect(),
                 ),
-                Some(len),
+                Some(total_actual),
+                Some(total_actual),
+                returned,
             )
         }
-        _ => (Value::Null, None),
+        _ => (Value::Null, None, None, 0u64),
     };
+
+    let truncated = total_items
+        .map(|t| offset.saturating_add(returned_count) < t)
+        .unwrap_or(false);
 
     Ok(RedisKeyDetail {
         key: key.to_string(),
@@ -445,7 +505,34 @@ pub async fn redis_get_key_detail(
         ttl_secs,
         value,
         size_hint,
+        total_items,
+        offset,
+        limit: page_limit,
+        truncated,
     })
+}
+
+pub fn build_redis_string_set_args(key: &str, value: &str, preserve_ttl: bool) -> Vec<String> {
+    let mut args = vec![key.to_string(), value.to_string()];
+    if preserve_ttl {
+        // XX prevents silently recreating an already-expired key as persistent (-1);
+        // KEEPTTL preserves the exact remaining TTL on Redis >= 6.0 (#13).
+        args.push("XX".to_string());
+        args.push("KEEPTTL".to_string());
+    }
+    args
+}
+
+pub fn is_redis_keepttl_unsupported_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("syntax error") || lower.contains("keepttl")
+}
+
+pub fn format_redis_expired_key_error(key: &str) -> String {
+    format!(
+        "Redis 键 \"{}\" 已过期或不存在，已中止保存（不会将其重建为永不过期键）。如需重建请使用新建键功能。",
+        key
+    )
 }
 
 pub async fn redis_set_key(
@@ -455,7 +542,22 @@ pub async fn redis_set_key(
     key_type: &str,
     value: Value,
     ttl_secs: Option<i64>,
+    preserve_ttl: bool,
+    overwrite: bool,
 ) -> AppResult<()> {
+    if key.is_empty() {
+        return Err(AppError::InvalidInput("Redis key cannot be empty".into()));
+    }
+    if !preserve_ttl {
+        if let Some(ttl) = ttl_secs {
+            if ttl == 0 || ttl < -1 {
+                return Err(AppError::InvalidInput(
+                    "TTL 必须是正整数（>= 1 秒）或 -1（永不过期）。".into(),
+                ));
+            }
+        }
+    }
+
     let mut c = client
         .get_multiplexed_async_connection()
         .await
@@ -468,120 +570,259 @@ pub async fn redis_set_key(
                 Value::String(v) => v,
                 other => other.to_string(),
             };
-            let _: () = redis::cmd("SET")
-                .arg(key)
-                .arg(s)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-        }
-        "hash" => {
-            let obj = value
-                .as_object()
-                .ok_or_else(|| AppError::InvalidInput("Hash value must be a JSON object".into()))?;
-            let _: () = redis::cmd("DEL")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            if !obj.is_empty() {
-                let mut cmd = redis::cmd("HSET");
-                cmd.arg(key);
-                for (f, v) in obj {
-                    let s = match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    cmd.arg(f).arg(s);
-                }
-                let _: () = cmd
+            if preserve_ttl {
+                // Atomically verify key still exists AND is still type `string`, then update while
+                // preserving remaining PTTL (works on both Redis 3.x and Redis 6/7+) (#5).
+                let lua = r#"
+                    local t = redis.call('TYPE', KEYS[1]).ok
+                    if t == 'none' then
+                        return 'NONE'
+                    end
+                    if t ~= 'string' then
+                        return 'TYPE:' .. t
+                    end
+                    local pttl = redis.call('PTTL', KEYS[1])
+                    if pttl > 0 then
+                        redis.call('SET', KEYS[1], ARGV[1], 'PX', pttl)
+                    else
+                        redis.call('SET', KEYS[1], ARGV[1])
+                    end
+                    return 'OK'
+                "#;
+                let status: String = redis::cmd("EVAL")
+                    .arg(lua)
+                    .arg(1)
+                    .arg(key)
+                    .arg(&s)
                     .query_async(&mut c)
                     .await
                     .map_err(|e| AppError::Db(e.to_string()))?;
-            }
-        }
-        "list" => {
-            let arr = value
-                .as_array()
-                .ok_or_else(|| AppError::InvalidInput("List value must be a JSON array".into()))?;
-            let _: () = redis::cmd("DEL")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            if !arr.is_empty() {
-                let mut cmd = redis::cmd("RPUSH");
-                cmd.arg(key);
-                for item in arr {
-                    let s = match item {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    cmd.arg(s);
+                if status == "NONE" {
+                    return Err(AppError::NotFound(format_redis_expired_key_error(key)));
                 }
-                let _: () = cmd
+                if let Some(actual_type) = status.strip_prefix("TYPE:") {
+                    return Err(AppError::InvalidInput(format!(
+                        "Redis 键 {:?} 的类型已变更为 {}（不再是 string），已中止保存以防覆盖其他类型数据，请刷新后查看。",
+                        key, actual_type
+                    )));
+                }
+            } else {
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(key).arg(s);
+                if !overwrite {
+                    cmd.arg("NX");
+                }
+                if let Some(ttl) = ttl_secs {
+                    if ttl > 0 {
+                        cmd.arg("EX").arg(ttl);
+                    }
+                }
+                let res: redis::Value = cmd
                     .query_async(&mut c)
                     .await
                     .map_err(|e| AppError::Db(e.to_string()))?;
-            }
-        }
-        "set" => {
-            let arr = value
-                .as_array()
-                .ok_or_else(|| AppError::InvalidInput("Set value must be a JSON array".into()))?;
-            let _: () = redis::cmd("DEL")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            if !arr.is_empty() {
-                let mut cmd = redis::cmd("SADD");
-                cmd.arg(key);
-                for item in arr {
-                    let s = match item {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    cmd.arg(s);
+                if !overwrite && matches!(res, redis::Value::Nil) {
+                    return Err(AppError::InvalidInput(format!(
+                        "Redis 键 {:?} 已存在，已阻止覆盖。如需替换请先确认覆盖。",
+                        key
+                    )));
                 }
-                let _: () = cmd
+            }
+            return Ok(());
+        }
+        "hash" | "list" | "set" | "zset" => {
+            // Validate collection non-emptiness and structure BEFORE touching Redis (#4)
+            let tmp_key = format!("__nebula_tmp_{}", uuid::Uuid::new_v4());
+
+            if !overwrite {
+                let exists: i64 = redis::cmd("EXISTS")
+                    .arg(key)
                     .query_async(&mut c)
                     .await
                     .map_err(|e| AppError::Db(e.to_string()))?;
+                if exists > 0 {
+                    return Err(AppError::InvalidInput(format!(
+                        "Redis 键 {:?} 已存在，已阻止覆盖。如需替换请先确认覆盖。",
+                        key
+                    )));
+                }
             }
-        }
-        "zset" => {
-            let arr = value
-                .as_array()
-                .ok_or_else(|| {
-                    AppError::InvalidInput(
-                        "ZSet value must be a JSON array of {member, score}".into(),
-                    )
-                })?;
-            let _: () = redis::cmd("DEL")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-            if !arr.is_empty() {
-                let mut cmd = redis::cmd("ZADD");
-                cmd.arg(key);
-                for item in arr {
-                    let score = item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
-                    let member = item
-                        .get("member")
-                        .map(|m| match m {
+
+            let stage_res: AppResult<()> = match key_type {
+                "hash" => {
+                    let obj = value.as_object().ok_or_else(|| {
+                        AppError::InvalidInput("Hash value must be a JSON object".into())
+                    })?;
+                    if obj.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "Redis 不支持创建空 Hash 集合，请至少提供 1 个字段。".into(),
+                        ));
+                    }
+                    for (f, v) in obj {
+                        let s = match v {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
-                        })
-                        .unwrap_or_default();
-                    cmd.arg(score).arg(member);
+                        };
+                        let _: redis::Value = redis::cmd("HSET")
+                            .arg(&tmp_key)
+                            .arg(f)
+                            .arg(s)
+                            .query_async(&mut c)
+                            .await
+                            .map_err(|e| AppError::Db(e.to_string()))?;
+                    }
+                    Ok(())
                 }
-                let _: () = cmd
+                "list" => {
+                    let arr = value.as_array().ok_or_else(|| {
+                        AppError::InvalidInput("List value must be a JSON array".into())
+                    })?;
+                    if arr.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "Redis 不支持创建空 List 集合，请至少提供 1 个元素。".into(),
+                        ));
+                    }
+                    let mut cmd = redis::cmd("RPUSH");
+                    cmd.arg(&tmp_key);
+                    for item in arr {
+                        let s = match item {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        cmd.arg(s);
+                    }
+                    let _: redis::Value = cmd
+                        .query_async(&mut c)
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    Ok(())
+                }
+                "set" => {
+                    let arr = value.as_array().ok_or_else(|| {
+                        AppError::InvalidInput("Set value must be a JSON array".into())
+                    })?;
+                    if arr.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "Redis 不支持创建空 Set 集合，请至少提供 1 个元素。".into(),
+                        ));
+                    }
+                    let mut cmd = redis::cmd("SADD");
+                    cmd.arg(&tmp_key);
+                    for item in arr {
+                        let s = match item {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        cmd.arg(s);
+                    }
+                    let _: redis::Value = cmd
+                        .query_async(&mut c)
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    Ok(())
+                }
+                "zset" => {
+                    let arr = value.as_array().ok_or_else(|| {
+                        AppError::InvalidInput(
+                            "ZSet value must be a JSON array of {member, score}".into(),
+                        )
+                    })?;
+                    if arr.is_empty() {
+                        return Err(AppError::InvalidInput(
+                            "Redis 不支持创建空 ZSet 集合，请至少提供 1 个成员。".into(),
+                        ));
+                    }
+                    let mut entries: Vec<(f64, String)> = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let score = item
+                            .get("score")
+                            .and_then(|s| s.as_f64())
+                            .filter(|s| s.is_finite())
+                            .ok_or_else(|| {
+                                AppError::InvalidInput(format!(
+                                    "ZSet 第 {} 项缺少有效的数字 score。",
+                                    idx + 1
+                                ))
+                            })?;
+                        let member = item
+                            .get("member")
+                            .map(|m| match m {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .ok_or_else(|| {
+                                AppError::InvalidInput(format!(
+                                    "ZSet 第 {} 项缺少 member 字段。",
+                                    idx + 1
+                                ))
+                            })?;
+                        entries.push((score, member));
+                    }
+                    let mut cmd = redis::cmd("ZADD");
+                    cmd.arg(&tmp_key);
+                    for (score, member) in entries {
+                        cmd.arg(score).arg(member);
+                    }
+                    let _: redis::Value = cmd
+                        .query_async(&mut c)
+                        .await
+                        .map_err(|e| AppError::Db(e.to_string()))?;
+                    Ok(())
+                }
+                _ => unreachable!(),
+            };
+
+            if let Err(e) = stage_res {
+                let _: Result<i64, _> = redis::cmd("DEL").arg(&tmp_key).query_async(&mut c).await;
+                return Err(e);
+            }
+
+            if !preserve_ttl {
+                if let Some(ttl) = ttl_secs {
+                    if ttl > 0 {
+                        if let Err(e) = redis::cmd("EXPIRE")
+                            .arg(&tmp_key)
+                            .arg(ttl)
+                            .query_async::<redis::Value>(&mut c)
+                            .await
+                        {
+                            let _: Result<i64, _> =
+                                redis::cmd("DEL").arg(&tmp_key).query_async(&mut c).await;
+                            return Err(AppError::Db(e.to_string()));
+                        }
+                    }
+                }
+            }
+
+            // Atomically commit staging key into target key via RENAMENX (no overwrite) or RENAME (confirmed overwrite)
+            if overwrite {
+                if let Err(e) = redis::cmd("RENAME")
+                    .arg(&tmp_key)
+                    .arg(key)
+                    .query_async::<redis::Value>(&mut c)
+                    .await
+                {
+                    let _: Result<i64, _> =
+                        redis::cmd("DEL").arg(&tmp_key).query_async(&mut c).await;
+                    return Err(AppError::Db(e.to_string()));
+                }
+            } else {
+                let renamed: i64 = redis::cmd("RENAMENX")
+                    .arg(&tmp_key)
+                    .arg(key)
                     .query_async(&mut c)
                     .await
                     .map_err(|e| AppError::Db(e.to_string()))?;
+                if renamed == 0 {
+                    let _: Result<i64, _> =
+                        redis::cmd("DEL").arg(&tmp_key).query_async(&mut c).await;
+                    return Err(AppError::InvalidInput(format!(
+                        "Redis 键 {:?} 已存在，已阻止覆盖。如需替换请先确认覆盖。",
+                        key
+                    )));
+                }
             }
+            return Ok(());
         }
         other => {
             return Err(AppError::InvalidInput(format!(
@@ -590,24 +831,6 @@ pub async fn redis_set_key(
             )))
         }
     }
-
-    if let Some(ttl) = ttl_secs {
-        if ttl > 0 {
-            let _: () = redis::cmd("EXPIRE")
-                .arg(key)
-                .arg(ttl)
-                .query_async(&mut c)
-                .await
-                .map_err(|e| AppError::Db(e.to_string()))?;
-        } else {
-            let _: () = redis::cmd("PERSIST")
-                .arg(key)
-                .query_async(&mut c)
-                .await
-                .unwrap_or(());
-        }
-    }
-    Ok(())
 }
 
 pub async fn redis_delete_key(
@@ -667,24 +890,72 @@ pub async fn redis_exec_command(
 
 // ==================== MongoDB ====================
 
+pub fn build_mongo_connection_uri(conn: &DbConnection) -> String {
+    if let Some(raw_uri) = conn
+        .connection_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        if let Some(rest) = raw_uri.strip_prefix("mongo://") {
+            return format!("mongodb://{}", rest);
+        }
+        return raw_uri.to_string();
+    }
+    let trimmed_host = conn.host.trim();
+    if trimmed_host.starts_with("mongodb://") || trimmed_host.starts_with("mongodb+srv://") {
+        return trimmed_host.to_string();
+    }
+    if let Some(rest) = trimmed_host.strip_prefix("mongo://") {
+        return format!("mongodb://{}", rest);
+    }
+    let port = if conn.port == 0 { 27017 } else { conn.port };
+    let host_part = if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
+        format!("[{}]", trimmed_host)
+    } else {
+        trimmed_host.to_string()
+    };
+    format!("mongodb://{}:{}", host_part, port)
+}
+
+pub fn rewrite_mongo_uri_for_tunnel(uri: &str, local_port: u16) -> AppResult<String> {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mongodb+srv://") {
+        return Err(AppError::Db(
+            "SSH tunnel cannot be combined with a mongodb+srv:// DNS seedlist URI; use a direct mongodb:// host:port address instead"
+                .into(),
+        ));
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("mongodb://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("mongo://") {
+        r
+    } else {
+        return Ok(format!("mongodb://127.0.0.1:{}", local_port));
+    };
+    let tail_idx = rest.find(['/', '?']).unwrap_or(rest.len());
+    let tail = &rest[tail_idx..];
+    Ok(format!("mongodb://127.0.0.1:{}{}", local_port, tail))
+}
+
 pub async fn connect_mongo_client(
     conn: &DbConnection,
     password: Option<&str>,
 ) -> AppResult<mongodb::Client> {
-    let port = if conn.port == 0 { 27017 } else { conn.port };
-    let uri = if conn.host.starts_with("mongodb://") || conn.host.starts_with("mongodb+srv://") {
-        conn.host.clone()
-    } else {
-        format!("mongodb://{}:{}", conn.host.trim(), port)
-    };
+    let uri = build_mongo_connection_uri(conn);
     let mut opts = ClientOptions::parse(&uri)
         .await
         .map_err(|e| AppError::Db(format!("Invalid MongoDB URI: {}", e)))?;
-    opts.connect_timeout = Some(Duration::from_secs(10));
-    opts.server_selection_timeout = Some(Duration::from_secs(10));
+    if opts.connect_timeout.is_none() {
+        opts.connect_timeout = Some(Duration::from_secs(10));
+    }
+    if opts.server_selection_timeout.is_none() {
+        opts.server_selection_timeout = Some(Duration::from_secs(10));
+    }
 
     if !conn.username.trim().is_empty() {
-        let mut cred = Credential::default();
+        let mut cred = opts.credential.take().unwrap_or_default();
         cred.username = Some(conn.username.trim().to_string());
         cred.password = password.filter(|p| !p.is_empty()).map(|s| s.to_string());
         if let Some(src) = conn.auth_source.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -693,9 +964,15 @@ pub async fn connect_mongo_client(
         opts.credential = Some(cred);
     }
     if conn.use_tls {
-        opts.tls = Some(mongodb::options::Tls::Enabled(
-            mongodb::options::TlsOptions::default(),
-        ));
+        if opts.tls.is_none() {
+            opts.tls = Some(mongodb::options::Tls::Enabled(
+                mongodb::options::TlsOptions::default(),
+            ));
+        }
+    } else if uri.to_ascii_lowercase().starts_with("mongodb+srv://")
+        && conn.ssl_mode == Some(DbSslMode::Disabled)
+    {
+        opts.tls = Some(mongodb::options::Tls::Disabled);
     }
 
     mongodb::Client::with_options(opts)
@@ -1280,5 +1557,70 @@ mod tests {
             tokenize_redis_command("HSET myhash field \"a \\\"quoted\\\" val\""),
             vec!["HSET", "myhash", "field", "a \"quoted\" val"]
         );
+    }
+
+    #[test]
+    fn preserves_mongodb_srv_uri_and_query_options() {
+        let conn = DbConnection {
+            id: "quick-mongo".into(),
+            name: "MongoDB".into(),
+            engine: crate::models::DbEngine::Mongodb,
+            host: "cluster.example.net".into(),
+            port: 27017,
+            username: "app".into(),
+            has_password: true,
+            database: "shop".into(),
+            file_path: None,
+            use_tls: true,
+            ssl_mode: Some(DbSslMode::Required),
+            redis_db: 0,
+            auth_source: None,
+            connection_uri: Some(
+                "mongodb+srv://cluster.example.net/shop?retryWrites=true&w=majority".into(),
+            ),
+            group_id: None,
+            ssh_tunnel_session_id: None,
+            environment: None,
+            notes: None,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        assert_eq!(
+            build_mongo_connection_uri(&conn),
+            "mongodb+srv://cluster.example.net/shop?retryWrites=true&w=majority"
+        );
+        assert!(
+            rewrite_mongo_uri_for_tunnel(
+                "mongodb+srv://cluster.example.net/shop?retryWrites=true",
+                15432
+            )
+            .is_err()
+        );
+        assert_eq!(
+            rewrite_mongo_uri_for_tunnel(
+                "mongodb://db.internal:27017/shop?retryWrites=true&directConnection=true",
+                15432
+            )
+            .unwrap(),
+            "mongodb://127.0.0.1:15432/shop?retryWrites=true&directConnection=true"
+        );
+    }
+
+    #[test]
+    fn redis_string_save_preserve_ttl_uses_xx_keepttl() {
+        assert_eq!(
+            build_redis_string_set_args("session:1", "updated", true),
+            vec!["session:1", "updated", "XX", "KEEPTTL"]
+        );
+        assert_eq!(
+            build_redis_string_set_args("session:1", "fresh", false),
+            vec!["session:1", "fresh"]
+        );
+        assert!(is_redis_keepttl_unsupported_error("ERR syntax error"));
+        assert!(is_redis_keepttl_unsupported_error("unknown option KEEPTTL"));
+        assert!(!is_redis_keepttl_unsupported_error("WRONGTYPE Operation against a key"));
+        assert!(format_redis_expired_key_error("session:1").contains("session:1"));
     }
 }

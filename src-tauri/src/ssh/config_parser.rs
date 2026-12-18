@@ -229,12 +229,21 @@ pub fn parse_proxy_jump_chain(
 }
 
 pub fn parse_user_host_port(input: &str) -> Option<(String, String, u16)> {
-    let trimmed = input.trim().trim_start_matches("ssh://");
+    let raw_trimmed = input.trim();
+    let trimmed = if raw_trimmed.len() >= 6 && raw_trimmed[..6].eq_ignore_ascii_case("ssh://") {
+        raw_trimmed[6..].trim()
+    } else {
+        raw_trimmed
+    };
     if trimmed.is_empty() {
         return None;
     }
     let (user, host_port) = if let Some((u, rest)) = trimmed.split_once('@') {
-        (u.trim().to_string(), rest.trim())
+        let u = u.trim();
+        if u.is_empty() {
+            return None;
+        }
+        (u.to_string(), rest.trim())
     } else {
         let default_u = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
@@ -244,23 +253,34 @@ pub fn parse_user_host_port(input: &str) -> Option<(String, String, u16)> {
     if host_port.is_empty() {
         return None;
     }
-    // Support [ipv6]:port or host:port or host
+    // Support [ipv6]:port, [ipv6], bare IPv6 (multiple ':'), host:port, or host (#12)
     let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
         if let Some((h, after)) = rest.split_once(']') {
-            let p = after
-                .strip_prefix(':')
-                .and_then(|ps| ps.parse::<u16>().ok())
-                .unwrap_or(22);
-            (h.to_string(), p)
+            let h = h.trim();
+            let after = after.trim();
+            if after.is_empty() {
+                (h.to_string(), 22)
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                let p = port_str.parse::<u16>().ok()?;
+                if p == 0 {
+                    return None;
+                }
+                (h.to_string(), p)
+            } else {
+                return None;
+            }
         } else {
             return None;
         }
+    } else if host_port.matches(':').count() > 1 {
+        // Bare IPv6 address without brackets: preserve whole host and use default port 22
+        (host_port.to_string(), 22)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        if let Ok(p) = p_str.parse::<u16>() {
-            (h.to_string(), p)
-        } else {
-            (host_port.to_string(), 22)
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
         }
+        (h.trim().to_string(), p)
     } else {
         (host_port.to_string(), 22)
     };
@@ -345,5 +365,27 @@ Host prod-api
             parse_user_host_port("root@example.com"),
             Some(("root".into(), "example.com".into(), 22))
         );
+    }
+
+    #[test]
+    fn parse_user_host_port_handles_ipv6_and_omitted_user() {
+        // R10 #12: Bracketed IPv6, bare IPv6, explicit port, and invalid port rejection
+        assert_eq!(
+            parse_user_host_port("alice@[2001:db8::1]"),
+            Some(("alice".into(), "2001:db8::1".into(), 22))
+        );
+        assert_eq!(
+            parse_user_host_port("alice@[2001:db8::1]:2222"),
+            Some(("alice".into(), "2001:db8::1".into(), 2222))
+        );
+        assert_eq!(
+            parse_user_host_port("alice@2001:db8::1"),
+            Some(("alice".into(), "2001:db8::1".into(), 22))
+        );
+        let (_, host, port) = parse_user_host_port("2001:db8::1").unwrap();
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 22);
+        assert_eq!(parse_user_host_port("alice@[2001:db8::1]:invalid"), None);
+        assert_eq!(parse_user_host_port("alice@example.com:0"), None);
     }
 }

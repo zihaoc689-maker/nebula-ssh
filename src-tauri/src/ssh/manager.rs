@@ -9,7 +9,7 @@ use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -60,6 +60,48 @@ pub struct ConnectionProfile {
     pub keepalive_interval_sec: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellTermination {
+    ManualDisconnect,
+    RemoteExitStatus(u32),
+    RemoteExitSignal(String),
+    UnexpectedDrop,
+}
+
+fn classify_shell_termination(
+    manual_disconnect: bool,
+    remote_exit_status: Option<u32>,
+    remote_exit_signal: Option<String>,
+) -> ShellTermination {
+    if manual_disconnect {
+        ShellTermination::ManualDisconnect
+    } else if let Some(code) = remote_exit_status {
+        ShellTermination::RemoteExitStatus(code)
+    } else if let Some(sig) = remote_exit_signal {
+        ShellTermination::RemoteExitSignal(sig)
+    } else {
+        ShellTermination::UnexpectedDrop
+    }
+}
+
+fn should_auto_reconnect(termination: &ShellTermination, max_attempts: u32) -> bool {
+    matches!(termination, ShellTermination::UnexpectedDrop) && max_attempts > 0
+}
+
+async fn disconnect_chain(chain: ConnectedChain) {
+    {
+        let guard = chain.target_handle.read().await;
+        let _ = guard
+            .disconnect(russh::Disconnect::ByApplication, "User disconnected", "en")
+            .await;
+    }
+    for jump in chain._jump_handles.into_iter().rev() {
+        let _ = jump
+            .disconnect(russh::Disconnect::ByApplication, "User disconnected", "en")
+            .await;
+    }
+}
+
 struct ActiveConnection {
     connection_id: String,
     profile: ConnectionProfile,
@@ -71,7 +113,32 @@ struct ActiveConnection {
     port_forwards: Arc<PortForwardManager>,
     remote_forwards: RemoteForwardMap,
     manual_disconnect: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
     last_size: Mutex<(u32, u32)>,
+}
+
+impl ActiveConnection {
+    fn is_cancelled(&self) -> bool {
+        self.manual_disconnect.load(Ordering::SeqCst) || *self.cancel_rx.borrow()
+    }
+
+    fn trigger_cancel(&self) {
+        self.manual_disconnect.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+    }
+
+    async fn wait_cancelled(&self) {
+        let mut rx = self.cancel_rx.clone();
+        if *rx.borrow() || self.manual_disconnect.load(Ordering::SeqCst) {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() || self.manual_disconnect.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
 }
 
 pub struct ConnectionManager {
@@ -124,7 +191,12 @@ impl ConnectionManager {
                 AuthMethod::Agent
             }
         });
-        let name = format!("{}@{}:{}", username, host, port);
+        let formatted_host = if host.contains(':') {
+            format!("[{}]", host)
+        } else {
+            host.clone()
+        };
+        let name = format!("{}@{}:{}", username, formatted_host, port);
         let profile = ConnectionProfile {
             session_id: None,
             name,
@@ -169,6 +241,7 @@ impl ConnectionManager {
         ));
         pf_manager.sync_rules(profile.port_forwards.clone()).await;
 
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let active = Arc::new(ActiveConnection {
             connection_id: connection_id.clone(),
             profile: profile.clone(),
@@ -180,12 +253,18 @@ impl ConnectionManager {
             port_forwards: pf_manager,
             remote_forwards,
             manual_disconnect: Arc::new(AtomicBool::new(false)),
+            cancel_tx,
+            cancel_rx,
             last_size: Mutex::new((cols.max(20), rows.max(5))),
         });
 
-        {
+        let superseded = {
             let mut map = self.connections.write().await;
-            map.insert(connection_id.clone(), active.clone());
+            map.insert(connection_id.clone(), active.clone())
+        };
+        if let Some(old) = superseded {
+            old.trigger_cancel();
+            self.cleanup_active_resources(&old).await;
         }
 
         let info = self.build_info(&active).await;
@@ -195,6 +274,32 @@ impl ConnectionManager {
         });
 
         Ok(info)
+    }
+
+    async fn is_active_valid(&self, active: &Arc<ActiveConnection>) -> bool {
+        if active.is_cancelled() {
+            return false;
+        }
+        let map = self.connections.read().await;
+        map.get(&active.connection_id)
+            .map(|curr| Arc::ptr_eq(curr, active))
+            .unwrap_or(false)
+    }
+
+    async fn cleanup_active_resources(&self, active: &ActiveConnection) {
+        if let Some(tx) = active.shell_tx.lock().await.take() {
+            let _ = tx.send(ShellCommand::Close);
+        }
+        {
+            let mut sftp_guard = active.sftp.lock().await;
+            *sftp_guard = None;
+        }
+        let chain = active.chain.lock().await.take();
+        let target_handle = chain.as_ref().map(|c| c.target_handle.clone());
+        active.port_forwards.stop_all(target_handle).await;
+        if let Some(c) = chain {
+            disconnect_chain(c).await;
+        }
     }
 
     async fn connection_lifecycle(
@@ -207,7 +312,8 @@ impl ConnectionManager {
         let mut attempt: u32 = 0;
 
         loop {
-            if active.manual_disconnect.load(Ordering::SeqCst) {
+            if !self.is_active_valid(&active).await {
+                self.cleanup_active_resources(&active).await;
                 self.set_state(&app, &active, ConnectionState::Disconnected, None, None, None)
                     .await;
                 break;
@@ -226,8 +332,25 @@ impl ConnectionManager {
                     Some(max_attempts),
                 )
                 .await;
-                tokio::time::sleep(interval).await;
-                if active.manual_disconnect.load(Ordering::SeqCst) {
+                tokio::select! {
+                    biased;
+                    _ = active.wait_cancelled() => {
+                        self.cleanup_active_resources(&active).await;
+                        self.set_state(
+                            &app,
+                            &active,
+                            ConnectionState::Disconnected,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if !self.is_active_valid(&active).await {
+                    self.cleanup_active_resources(&active).await;
                     self.set_state(
                         &app,
                         &active,
@@ -243,7 +366,8 @@ impl ConnectionManager {
 
             let app_auth = app.clone();
             let cid = active.connection_id.clone();
-            let connect_res = connect_with_proxy_jumps(
+            let active_auth = active.clone();
+            let connect_fut = connect_with_proxy_jumps(
                 &app,
                 &active.connection_id,
                 self.verifier.clone(),
@@ -252,22 +376,56 @@ impl ConnectionManager {
                 &active.profile.target,
                 active.profile.keepalive_interval_sec,
                 move || {
-                    let _ = app_auth.emit(
-                        "ssh-connection-state",
-                        ConnectionStateEvent {
-                            connection_id: cid.clone(),
-                            state: ConnectionState::Authenticating,
-                            message: None,
-                            attempt: None,
-                            max_attempts: None,
-                        },
-                    );
+                    if !active_auth.is_cancelled() {
+                        let _ = app_auth.emit(
+                            "ssh-connection-state",
+                            ConnectionStateEvent {
+                                connection_id: cid.clone(),
+                                state: ConnectionState::Authenticating,
+                                message: None,
+                                attempt: None,
+                                max_attempts: None,
+                            },
+                        );
+                    }
                 },
-            )
-            .await;
+            );
+
+            let connect_res = tokio::select! {
+                biased;
+                _ = active.wait_cancelled() => {
+                    self.cleanup_active_resources(&active).await;
+                    self.set_state(
+                        &app,
+                        &active,
+                        ConnectionState::Disconnected,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                    break;
+                }
+                res = connect_fut => res,
+            };
 
             match connect_res {
                 Ok(chain) => {
+                    // Guard against disconnect/replacement that raced with handshake completion.
+                    if !self.is_active_valid(&active).await {
+                        disconnect_chain(chain).await;
+                        self.set_state(
+                            &app,
+                            &active,
+                            ConnectionState::Disconnected,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
+
                     let handle = chain.target_handle.clone();
                     {
                         let mut c = active.chain.lock().await;
@@ -278,10 +436,59 @@ impl ConnectionManager {
                         *sftp_guard = None;
                     }
 
-                    // Open PTY + shell
+                    // Re-check after installing chain in case disconnect raced right before lock.
+                    if !self.is_active_valid(&active).await {
+                        self.cleanup_active_resources(&active).await;
+                        self.set_state(
+                            &app,
+                            &active,
+                            ConnectionState::Disconnected,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
+
+                    // Open PTY + shell (cancellable while awaiting remote channel setup)
                     let (cols, rows) = *active.last_size.lock().await;
-                    match self.open_shell_channel(&handle, cols, rows).await {
+                    let shell_res = tokio::select! {
+                        biased;
+                        _ = active.wait_cancelled() => {
+                            self.cleanup_active_resources(&active).await;
+                            self.set_state(
+                                &app,
+                                &active,
+                                ConnectionState::Disconnected,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                            break;
+                        }
+                        res = self.open_shell_channel(&handle, cols, rows) => res,
+                    };
+
+                    match shell_res {
                         Ok(mut channel) => {
+                            if !self.is_active_valid(&active).await {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                                self.cleanup_active_resources(&active).await;
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
+
                             let (tx, mut rx) = mpsc::unbounded_channel::<ShellCommand>();
                             let unified_style = self
                                 .store
@@ -290,11 +497,19 @@ impl ConnectionManager {
                                 .unwrap_or(false);
                             if unified_style {
                                 let tx_init = tx.clone();
+                                let active_init = active.clone();
                                 tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(380)).await;
-                                    let _ = tx_init.send(ShellCommand::Input(
-                                        UNIFIED_SHELL_INIT_SCRIPT.as_bytes().to_vec(),
-                                    ));
+                                    tokio::select! {
+                                        biased;
+                                        _ = active_init.wait_cancelled() => {}
+                                        _ = tokio::time::sleep(Duration::from_millis(380)) => {
+                                            if !active_init.is_cancelled() {
+                                                let _ = tx_init.send(ShellCommand::Input(
+                                                    UNIFIED_SHELL_INIT_SCRIPT.as_bytes().to_vec(),
+                                                ));
+                                            }
+                                        }
+                                    }
                                 });
                             }
                             {
@@ -316,8 +531,13 @@ impl ConnectionManager {
                             )
                             .await;
 
-                            // Start auto-start port forward rules
+                            // Start auto-start port forward rules, stopping immediately if cancelled mid-way
+                            let mut cancelled_during_pf = false;
                             for rule in &active.profile.port_forwards {
+                                if !self.is_active_valid(&active).await {
+                                    cancelled_during_pf = true;
+                                    break;
+                                }
                                 if rule.auto_start {
                                     let _ = active
                                         .port_forwards
@@ -325,10 +545,40 @@ impl ConnectionManager {
                                         .await;
                                 }
                             }
+                            if cancelled_during_pf || !self.is_active_valid(&active).await {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                                self.cleanup_active_resources(&active).await;
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
 
                             // Run interactive shell loop
+                            let mut remote_exit_status: Option<u32> = None;
+                            let mut remote_exit_signal: Option<String> = None;
+                            let mut saw_eof = false;
+                            let eof_grace = tokio::time::sleep(Duration::from_secs(86400));
+                            tokio::pin!(eof_grace);
+
                             loop {
                                 tokio::select! {
+                                    biased;
+                                    _ = active.wait_cancelled() => {
+                                        let _ = channel.eof().await;
+                                        let _ = channel.close().await;
+                                        break;
+                                    }
+                                    _ = &mut eof_grace, if saw_eof => {
+                                        break;
+                                    }
                                     cmd = rx.recv() => {
                                         match cmd {
                                             Some(ShellCommand::Input(bytes)) => {
@@ -354,9 +604,23 @@ impl ConnectionManager {
                                             Some(ChannelMsg::ExtendedData { data, .. }) => {
                                                 emit_terminal_bytes(&app, &active.connection_id, data.as_ref());
                                             }
-                                            Some(ChannelMsg::Eof)
-                                            | Some(ChannelMsg::Close)
-                                            | None => {
+                                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                                remote_exit_status = Some(exit_status);
+                                            }
+                                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                                remote_exit_signal = Some(format!("{:?}", signal_name));
+                                            }
+                                            Some(ChannelMsg::Eof) => {
+                                                // RFC 4254 servers (e.g. OpenSSH) often send EOF before exit-status + Close;
+                                                // give a short grace period so ExitStatus is captured before breaking.
+                                                if !saw_eof {
+                                                    saw_eof = true;
+                                                    eof_grace.as_mut().reset(
+                                                        tokio::time::Instant::now() + Duration::from_millis(250)
+                                                    );
+                                                }
+                                            }
+                                            Some(ChannelMsg::Close) | None => {
                                                 break;
                                             }
                                             _ => {}
@@ -365,51 +629,103 @@ impl ConnectionManager {
                                 }
                             }
 
-                            // Shell ended: clean up port forwards & channel handle
-                            active.port_forwards.stop_all(Some(handle.clone())).await;
-                            {
-                                let mut shell_guard = active.shell_tx.lock().await;
-                                *shell_guard = None;
-                            }
-                            {
-                                let mut sftp_guard = active.sftp.lock().await;
-                                *sftp_guard = None;
-                            }
+                            // Shell ended: clean up port forwards, SFTP, shell channel, and SSH transport
+                            self.cleanup_active_resources(&active).await;
 
-                            if active.manual_disconnect.load(Ordering::SeqCst) {
-                                self.set_state(
-                                    &app,
-                                    &active,
-                                    ConnectionState::Disconnected,
-                                    Some("Disconnected".into()),
-                                    None,
-                                    None,
-                                )
-                                .await;
-                                break;
-                            }
-
-                            // Unexpected drop — enter reconnect loop
-                            if max_attempts == 0 {
-                                self.set_state(
-                                    &app,
-                                    &active,
-                                    ConnectionState::Disconnected,
-                                    Some("Connection closed by remote host".into()),
-                                    None,
-                                    None,
-                                )
-                                .await;
-                                break;
-                            }
-                            emit_terminal_bytes(
-                                &app,
-                                &active.connection_id,
-                                b"\r\n\x1b[33m[Nebula SSH] Connection lost. Attempting to reconnect...\x1b[0m\r\n",
+                            let termination = classify_shell_termination(
+                                !self.is_active_valid(&active).await,
+                                remote_exit_status,
+                                remote_exit_signal,
                             );
-                            attempt = 1;
+
+                            match termination {
+                                ShellTermination::ManualDisconnect => {
+                                    self.set_state(
+                                        &app,
+                                        &active,
+                                        ConnectionState::Disconnected,
+                                        Some("Disconnected".into()),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                ShellTermination::RemoteExitStatus(code) => {
+                                    let msg = format!("Remote shell exited (status {})", code);
+                                    emit_terminal_bytes(
+                                        &app,
+                                        &active.connection_id,
+                                        format!("\r\n\x1b[90m[Nebula SSH] {}.\x1b[0m\r\n", msg)
+                                            .as_bytes(),
+                                    );
+                                    self.set_state(
+                                        &app,
+                                        &active,
+                                        ConnectionState::Disconnected,
+                                        Some(msg),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                ShellTermination::RemoteExitSignal(sig) => {
+                                    let msg =
+                                        format!("Remote shell terminated by signal ({})", sig);
+                                    emit_terminal_bytes(
+                                        &app,
+                                        &active.connection_id,
+                                        format!("\r\n\x1b[90m[Nebula SSH] {}.\x1b[0m\r\n", msg)
+                                            .as_bytes(),
+                                    );
+                                    self.set_state(
+                                        &app,
+                                        &active,
+                                        ConnectionState::Disconnected,
+                                        Some(msg),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                ShellTermination::UnexpectedDrop => {
+                                    if !should_auto_reconnect(&termination, max_attempts) {
+                                        self.set_state(
+                                            &app,
+                                            &active,
+                                            ConnectionState::Disconnected,
+                                            Some("Connection closed by remote host".into()),
+                                            None,
+                                            None,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    emit_terminal_bytes(
+                                        &app,
+                                        &active.connection_id,
+                                        b"\r\n\x1b[33m[Nebula SSH] Connection lost. Attempting to reconnect...\x1b[0m\r\n",
+                                    );
+                                    attempt = 1;
+                                }
+                            }
                         }
                         Err(e) => {
+                            self.cleanup_active_resources(&active).await;
+                            if !self.is_active_valid(&active).await {
+                                self.set_state(
+                                    &app,
+                                    &active,
+                                    ConnectionState::Disconnected,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
                             let err_msg = e.to_string();
                             if attempt < max_attempts {
                                 attempt += 1;
@@ -429,6 +745,18 @@ impl ConnectionManager {
                     }
                 }
                 Err(e) => {
+                    if !self.is_active_valid(&active).await {
+                        self.set_state(
+                            &app,
+                            &active,
+                            ConnectionState::Disconnected,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                        break;
+                    }
                     let err_msg = e.to_string();
                     // Do not auto-retry if host key was explicitly rejected or auth failed on initial try
                     let is_fatal = err_msg.contains("rejected") || err_msg.contains("Host key");
@@ -506,28 +834,14 @@ impl ConnectionManager {
     }
 
     pub async fn disconnect(&self, connection_id: &str) -> AppResult<()> {
+        self.verifier.cancel_for_connection(connection_id).await;
         let active = {
             let mut map = self.connections.write().await;
             map.remove(connection_id)
         };
         if let Some(active) = active {
-            active.manual_disconnect.store(true, Ordering::SeqCst);
-            if let Some(tx) = active.shell_tx.lock().await.take() {
-                let _ = tx.send(ShellCommand::Close);
-            }
-            let handle = active
-                .chain
-                .lock()
-                .await
-                .as_ref()
-                .map(|c| c.target_handle.clone());
-            active.port_forwards.stop_all(handle.clone()).await;
-            if let Some(h) = handle {
-                let guard = h.read().await;
-                let _ = guard
-                    .disconnect(russh::Disconnect::ByApplication, "User disconnected", "en")
-                    .await;
-            }
+            active.trigger_cancel();
+            self.cleanup_active_resources(&active).await;
         }
         Ok(())
     }
@@ -649,7 +963,7 @@ impl ConnectionManager {
     async fn set_state(
         &self,
         app: &AppHandle,
-        active: &ActiveConnection,
+        active: &Arc<ActiveConnection>,
         state: ConnectionState,
         message: Option<String>,
         attempt: Option<u32>,
@@ -658,6 +972,16 @@ impl ConnectionManager {
         {
             let mut s = active.state.lock().await;
             *s = state.clone();
+        }
+        // Avoid emitting stale state events if a newer connection has already replaced this id
+        let superseded = {
+            let map = self.connections.read().await;
+            map.get(&active.connection_id)
+                .map(|curr| !Arc::ptr_eq(curr, active))
+                .unwrap_or(false)
+        };
+        if superseded {
+            return;
         }
         let _ = app.emit(
             "ssh-connection-state",
@@ -990,9 +1314,15 @@ impl ConnectionManager {
                     session_name: session_id.to_string(),
                     host: String::new(),
                     ok: false,
+                    status: "failed".into(),
                     exit_code: None,
+                    exit_signal: None,
                     stdout: String::new(),
                     stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
                     duration_ms: start.elapsed().as_millis() as u64,
                     error: Some("Session not found".into()),
                 };
@@ -1003,26 +1333,39 @@ impl ConnectionManager {
                     session_name: session_id.to_string(),
                     host: String::new(),
                     ok: false,
+                    status: "failed".into(),
                     exit_code: None,
+                    exit_signal: None,
                     stdout: String::new(),
                     stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
                     duration_ms: start.elapsed().as_millis() as u64,
                     error: Some(e.to_string()),
                 };
             }
         };
 
-        let host_label = format!("{}@{}:{}", session.username, session.host, session.port);
+        let mut actual_host_label = format!("{}@{}:{}", session.username, session.host, session.port);
 
-        // Reuse an already-connected handle for this session if available
-        let existing_handle: Option<SharedSshHandle> = {
+        // Reuse an already-connected handle ONLY if its live target endpoint, auth, and proxy-jump chain
+        // still match the latest saved Session configuration (#1).
+        let existing_handle: Option<(SharedSshHandle, String)> = {
             let conns = self.connections.read().await;
             let mut found = None;
             for conn in conns.values() {
-                if conn.profile.session_id.as_deref() == Some(session_id) {
+                if profile_matches_session(&conn.profile, &session) {
                     let chain_guard = conn.chain.lock().await;
                     if let Some(ch) = chain_guard.as_ref() {
-                        found = Some(ch.target_handle.clone());
+                        let label = format!(
+                            "{}@{}:{}",
+                            conn.profile.target.auth.username,
+                            conn.profile.target.host,
+                            conn.profile.target.port
+                        );
+                        found = Some((ch.target_handle.clone(), label));
                         break;
                     }
                 }
@@ -1031,7 +1374,8 @@ impl ConnectionManager {
         };
 
         let mut temp_chain: Option<ConnectedChain> = None;
-        let handle = if let Some(h) = existing_handle {
+        let handle = if let Some((h, label)) = existing_handle {
+            actual_host_label = label;
             h
         } else {
             let profile = match self.profile_from_session(&session) {
@@ -1040,16 +1384,26 @@ impl ConnectionManager {
                     return BatchExecResult {
                         session_id: session.id,
                         session_name: session.name,
-                        host: host_label,
+                        host: actual_host_label,
                         ok: false,
+                        status: "failed".into(),
                         exit_code: None,
+                        exit_signal: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_dropped_bytes: 0,
+                        stderr_dropped_bytes: 0,
                         duration_ms: start.elapsed().as_millis() as u64,
                         error: Some(e.to_string()),
                     };
                 }
             };
+            actual_host_label = format!(
+                "{}@{}:{}",
+                profile.target.auth.username, profile.target.host, profile.target.port
+            );
             let remote_map: RemoteForwardMap = Arc::new(RwLock::new(HashMap::new()));
             let temp_conn_id = format!("batch-{}", session.id);
             let connect_res = tokio::time::timeout(
@@ -1077,11 +1431,17 @@ impl ConnectionManager {
                     return BatchExecResult {
                         session_id: session.id,
                         session_name: session.name,
-                        host: host_label,
+                        host: actual_host_label,
                         ok: false,
+                        status: "failed".into(),
                         exit_code: None,
+                        exit_signal: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_dropped_bytes: 0,
+                        stderr_dropped_bytes: 0,
                         duration_ms: start.elapsed().as_millis() as u64,
                         error: Some(e.to_string()),
                     };
@@ -1090,11 +1450,17 @@ impl ConnectionManager {
                     return BatchExecResult {
                         session_id: session.id,
                         session_name: session.name,
-                        host: host_label,
+                        host: actual_host_label,
                         ok: false,
+                        status: "failed".into(),
                         exit_code: None,
+                        exit_signal: None,
                         stdout: String::new(),
                         stderr: String::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_dropped_bytes: 0,
+                        stderr_dropped_bytes: 0,
                         duration_ms: start.elapsed().as_millis() as u64,
                         error: Some("SSH connection timed out".into()),
                     };
@@ -1106,32 +1472,37 @@ impl ConnectionManager {
         drop(temp_chain);
 
         match exec_res {
-            Ok((exit_code, stdout, stderr)) => {
-                let ok = exit_code.map(|c| c == 0).unwrap_or(true);
-                BatchExecResult {
-                    session_id: session.id,
-                    session_name: session.name,
-                    host: host_label,
-                    ok,
-                    exit_code,
-                    stdout,
-                    stderr,
-                    duration_ms: start.elapsed().as_millis() as u64,
-                    error: if ok {
-                        None
-                    } else {
-                        Some(format!("Exited with status {}", exit_code.unwrap_or(1)))
-                    },
-                }
-            }
+            Ok(outcome) => BatchExecResult {
+                session_id: session.id,
+                session_name: session.name,
+                host: actual_host_label,
+                ok: outcome.ok,
+                status: outcome.status,
+                exit_code: outcome.exit_code,
+                exit_signal: outcome.exit_signal,
+                stdout: outcome.stdout,
+                stderr: outcome.stderr,
+                stdout_truncated: outcome.stdout_truncated,
+                stderr_truncated: outcome.stderr_truncated,
+                stdout_dropped_bytes: outcome.stdout_dropped_bytes,
+                stderr_dropped_bytes: outcome.stderr_dropped_bytes,
+                duration_ms: start.elapsed().as_millis() as u64,
+                error: outcome.error,
+            },
             Err(e) => BatchExecResult {
                 session_id: session.id,
                 session_name: session.name,
-                host: host_label,
+                host: actual_host_label,
                 ok: false,
+                status: "failed".into(),
                 exit_code: None,
+                exit_signal: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
                 error: Some(e.to_string()),
             },
@@ -1236,11 +1607,181 @@ const UNIFIED_SHELL_INIT_SCRIPT: &str = concat!(
     "alias ls='ls --color=auto' grep='grep --color=auto' 2>/dev/null; clear\n"
 );
 
+const BATCH_STDOUT_MAX_BYTES: usize = 512 * 1024;
+const BATCH_STDERR_MAX_BYTES: usize = 256 * 1024;
+
+/// Verify that an active connection profile still matches the latest saved Session's
+/// target host, port, username, auth method, private key path, and entire proxy-jump chain (#1).
+pub(crate) fn profile_matches_session(profile: &ConnectionProfile, session: &Session) -> bool {
+    if profile.session_id.as_deref() != Some(session.id.as_str()) {
+        return false;
+    }
+    if profile.target.host != session.host
+        || profile.target.port != session.port
+        || profile.target.auth.username != session.username
+        || profile.target.auth.auth_method != session.auth_method
+        || profile.target.auth.private_key_path != session.private_key_path
+    {
+        return false;
+    }
+    if profile.jumps.len() != session.proxy_jumps.len() {
+        return false;
+    }
+    profile
+        .jumps
+        .iter()
+        .zip(session.proxy_jumps.iter())
+        .all(|(active_hop, saved_hop)| {
+            active_hop.host == saved_hop.host
+                && active_hop.port == saved_hop.port
+                && active_hop.auth.username == saved_hop.username
+                && active_hop.auth.auth_method == saved_hop.auth_method
+                && active_hop.auth.private_key_path == saved_hop.private_key_path
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExecChannelOutcome {
+    pub ok: bool,
+    pub status: String,
+    pub exit_code: Option<u32>,
+    pub exit_signal: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_dropped_bytes: u64,
+    pub stderr_dropped_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ExecChannelCollector {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    stdout_dropped_bytes: u64,
+    stderr_dropped_bytes: u64,
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+    exec_rejected: bool,
+}
+
+impl ExecChannelCollector {
+    pub(crate) fn push_stdout(&mut self, data: &[u8]) {
+        let remaining = BATCH_STDOUT_MAX_BYTES.saturating_sub(self.stdout.len());
+        let take = remaining.min(data.len());
+        if take > 0 {
+            self.stdout.extend_from_slice(&data[..take]);
+        }
+        let dropped = data.len() - take;
+        if dropped > 0 {
+            self.stdout_truncated = true;
+            self.stdout_dropped_bytes = self.stdout_dropped_bytes.saturating_add(dropped as u64);
+        }
+    }
+
+    pub(crate) fn push_stderr(&mut self, data: &[u8]) {
+        let remaining = BATCH_STDERR_MAX_BYTES.saturating_sub(self.stderr.len());
+        let take = remaining.min(data.len());
+        if take > 0 {
+            self.stderr.extend_from_slice(&data[..take]);
+        }
+        let dropped = data.len() - take;
+        if dropped > 0 {
+            self.stderr_truncated = true;
+            self.stderr_dropped_bytes = self.stderr_dropped_bytes.saturating_add(dropped as u64);
+        }
+    }
+
+    pub(crate) fn mark_exit_status(&mut self, code: u32) {
+        self.exit_code = Some(code);
+    }
+
+    pub(crate) fn mark_exit_signal(&mut self, signal_name: String) {
+        self.exit_signal = Some(signal_name);
+    }
+
+    pub(crate) fn mark_failure(&mut self) {
+        self.exec_rejected = true;
+    }
+
+    pub(crate) fn finalize(self) -> ExecChannelOutcome {
+        let stdout = String::from_utf8_lossy(&self.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&self.stderr).to_string();
+        if self.exec_rejected {
+            return ExecChannelOutcome {
+                ok: false,
+                status: "failed".into(),
+                exit_code: self.exit_code,
+                exit_signal: self.exit_signal,
+                stdout,
+                stderr,
+                stdout_truncated: self.stdout_truncated,
+                stderr_truncated: self.stderr_truncated,
+                stdout_dropped_bytes: self.stdout_dropped_bytes,
+                stderr_dropped_bytes: self.stderr_dropped_bytes,
+                error: Some("远端服务器拒绝执行该命令（SSH Channel Failure）".into()),
+            };
+        }
+        if let Some(sig) = self.exit_signal {
+            return ExecChannelOutcome {
+                ok: false,
+                status: "failed".into(),
+                exit_code: self.exit_code,
+                exit_signal: Some(sig.clone()),
+                stdout,
+                stderr,
+                stdout_truncated: self.stdout_truncated,
+                stderr_truncated: self.stderr_truncated,
+                stdout_dropped_bytes: self.stdout_dropped_bytes,
+                stderr_dropped_bytes: self.stderr_dropped_bytes,
+                error: Some(format!("远端进程被信号终止（signal: {}）", sig)),
+            };
+        }
+        if let Some(code) = self.exit_code {
+            let ok = code == 0;
+            return ExecChannelOutcome {
+                ok,
+                status: if ok { "ok".into() } else { "failed".into() },
+                exit_code: Some(code),
+                exit_signal: None,
+                stdout,
+                stderr,
+                stdout_truncated: self.stdout_truncated,
+                stderr_truncated: self.stderr_truncated,
+                stdout_dropped_bytes: self.stdout_dropped_bytes,
+                stderr_dropped_bytes: self.stderr_dropped_bytes,
+                error: if ok {
+                    None
+                } else {
+                    Some(format!("Exited with status {}", code))
+                },
+            };
+        }
+        // Channel closed without exit status, signal, or rejection -> explicitly UNKNOWN (#6)
+        ExecChannelOutcome {
+            ok: false,
+            status: "unknown".into(),
+            exit_code: None,
+            exit_signal: None,
+            stdout,
+            stderr,
+            stdout_truncated: self.stdout_truncated,
+            stderr_truncated: self.stderr_truncated,
+            stdout_dropped_bytes: self.stdout_dropped_bytes,
+            stderr_dropped_bytes: self.stderr_dropped_bytes,
+            error: Some("通道提前关闭，未收到远端退出码（结果未知）".into()),
+        }
+    }
+}
+
 async fn run_exec_on_handle(
     handle: SharedSshHandle,
     command: &str,
     timeout: Duration,
-) -> AppResult<(Option<u32>, String, String)> {
+) -> AppResult<ExecChannelOutcome> {
     let mut channel = {
         let guard = handle.read().await;
         guard
@@ -1254,25 +1795,26 @@ async fn run_exec_on_handle(
         .await
         .map_err(|e| AppError::Ssh(format!("Exec command failed: {}", e)))?;
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut exit_code: Option<u32> = None;
+    let mut collector = ExecChannelCollector::default();
 
     let collect = async {
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { data } => {
-                    if stdout.len() < 512 * 1024 {
-                        stdout.extend_from_slice(&data);
-                    }
+                    collector.push_stdout(&data);
                 }
                 ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
-                    if stderr.len() < 256 * 1024 {
-                        stderr.extend_from_slice(&data);
-                    }
+                    collector.push_stderr(&data);
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = Some(exit_status);
+                    collector.mark_exit_status(exit_status);
+                }
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    collector.mark_exit_signal(format!("{:?}", signal_name));
+                }
+                ChannelMsg::Failure => {
+                    collector.mark_failure();
+                    break;
                 }
                 ChannelMsg::Close => break,
                 _ => {}
@@ -1284,11 +1826,7 @@ async fn run_exec_on_handle(
         .await
         .map_err(|_| AppError::Ssh(format!("Command timed out after {}s", timeout.as_secs())))?;
 
-    Ok((
-        exit_code,
-        String::from_utf8_lossy(&stdout).to_string(),
-        String::from_utf8_lossy(&stderr).to_string(),
-    ))
+    Ok(collector.finalize())
 }
 
 fn emit_terminal_bytes(app: &AppHandle, connection_id: &str, bytes: &[u8]) {
@@ -1300,4 +1838,173 @@ fn emit_terminal_bytes(app: &AppHandle, connection_id: &str, bytes: &[u8]) {
             data_base64: encoded,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_shell_exit_and_signal_never_auto_reconnect() {
+        let exit_zero = classify_shell_termination(false, Some(0), None);
+        assert_eq!(exit_zero, ShellTermination::RemoteExitStatus(0));
+        assert!(!should_auto_reconnect(&exit_zero, 3));
+
+        let exit_nonzero = classify_shell_termination(false, Some(130), None);
+        assert_eq!(exit_nonzero, ShellTermination::RemoteExitStatus(130));
+        assert!(!should_auto_reconnect(&exit_nonzero, 3));
+
+        let exit_sig = classify_shell_termination(false, None, Some("TERM".into()));
+        assert_eq!(exit_sig, ShellTermination::RemoteExitSignal("TERM".into()));
+        assert!(!should_auto_reconnect(&exit_sig, 3));
+
+        let manual = classify_shell_termination(true, None, None);
+        assert_eq!(manual, ShellTermination::ManualDisconnect);
+        assert!(!should_auto_reconnect(&manual, 3));
+
+        let dropped = classify_shell_termination(false, None, None);
+        assert_eq!(dropped, ShellTermination::UnexpectedDrop);
+        assert!(should_auto_reconnect(&dropped, 3));
+        assert!(!should_auto_reconnect(&dropped, 0));
+    }
+
+    #[tokio::test]
+    async fn watch_cancel_signal_aborts_in_flight_connect_immediately() {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let manual_disconnect = Arc::new(AtomicBool::new(false));
+
+        let waiter = tokio::spawn(async move {
+            let hanging_connect = std::future::pending::<Result<(), ()>>();
+            tokio::select! {
+                biased;
+                _ = async {
+                    if !*cancel_rx.borrow() {
+                        let _ = cancel_rx.changed().await;
+                    }
+                } => "cancelled",
+                _ = hanging_connect => "connected",
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        manual_disconnect.store(true, Ordering::SeqCst);
+        let _ = cancel_tx.send(true);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("cancel must abort pending connect immediately")
+            .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert!(manual_disconnect.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn batch_exec_profile_matches_session_rejects_edited_host_port_user_or_jumps() {
+        let base_session = Session {
+            id: "sess-1".into(),
+            name: "Prod".into(),
+            group_id: None,
+            host: "new.example".into(),
+            port: 22,
+            username: "user".into(),
+            auth_method: crate::models::AuthMethod::Password,
+            has_password: true,
+            private_key_path: None,
+            has_passphrase: false,
+            proxy_jumps: vec![],
+            port_forwards: vec![],
+            reconnect_attempts: 3,
+            reconnect_interval_ms: 2000,
+            keepalive_interval_sec: 15,
+            environment: None,
+            notes: None,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let old_profile = ConnectionProfile {
+            session_id: Some("sess-1".into()),
+            name: "Prod".into(),
+            target: HopSpec {
+                host: "old.example".into(),
+                port: 22,
+                label: None,
+                auth: AuthCredentials {
+                    username: "user".into(),
+                    auth_method: crate::models::AuthMethod::Password,
+                    password: None,
+                    private_key_path: None,
+                    passphrase: None,
+                },
+            },
+            jumps: vec![],
+            port_forwards: vec![],
+            reconnect_attempts: 3,
+            reconnect_interval_ms: 2000,
+            keepalive_interval_sec: 15,
+        };
+        let mut new_profile = old_profile.clone();
+        new_profile.target.host = "new.example".into();
+
+        // #1: Old live connection for same session_id MUST NOT be reused after host edit
+        assert!(!profile_matches_session(&old_profile, &base_session));
+        assert!(profile_matches_session(&new_profile, &base_session));
+
+        // Changing proxy jump chain also invalidates reuse
+        let mut jump_session = base_session.clone();
+        jump_session.proxy_jumps.push(crate::models::ProxyJumpHop {
+            id: "hop-1".into(),
+            host: "bastion.example".into(),
+            port: 22,
+            username: "jump".into(),
+            auth_method: crate::models::AuthMethod::Agent,
+            has_password: false,
+            private_key_path: None,
+            has_passphrase: false,
+        });
+        assert!(!profile_matches_session(&new_profile, &jump_session));
+    }
+
+    #[test]
+    fn batch_exec_collector_handles_failure_signal_premature_close_and_truncation() {
+        // #6a: ChannelMsg::Failure -> failed (NOT ok)
+        let mut c_fail = ExecChannelCollector::default();
+        c_fail.mark_failure();
+        let out_fail = c_fail.finalize();
+        assert!(!out_fail.ok);
+        assert_eq!(out_fail.status, "failed");
+        assert!(out_fail.error.is_some());
+
+        // #6b: ChannelMsg::ExitSignal -> failed with signal name (NOT ok)
+        let mut c_sig = ExecChannelCollector::default();
+        c_sig.mark_exit_signal("KILL".into());
+        let out_sig = c_sig.finalize();
+        assert!(!out_sig.ok);
+        assert_eq!(out_sig.status, "failed");
+        assert_eq!(out_sig.exit_signal.as_deref(), Some("KILL"));
+
+        // #6c: Premature channel close without exit status -> unknown (NOT ok)
+        let c_close = ExecChannelCollector::default();
+        let out_close = c_close.finalize();
+        assert!(!out_close.ok);
+        assert_eq!(out_close.status, "unknown");
+        assert_eq!(out_close.exit_code, None);
+        assert!(out_close.error.as_deref().unwrap_or("").contains("未知"));
+
+        // #7: 20 x 32 KiB chunks = 655,360 bytes -> capped at 524,288 bytes with explicit truncation metadata
+        let mut c_trunc = ExecChannelCollector::default();
+        let chunk = vec![b'a'; 32 * 1024];
+        for _ in 0..20 {
+            c_trunc.push_stdout(&chunk);
+        }
+        c_trunc.mark_exit_status(0);
+        let out_trunc = c_trunc.finalize();
+        assert!(out_trunc.ok);
+        assert_eq!(out_trunc.status, "ok");
+        assert_eq!(out_trunc.stdout.len(), 524_288);
+        assert!(out_trunc.stdout_truncated);
+        assert_eq!(out_trunc.stdout_dropped_bytes, 655_360 - 524_288);
+        assert!(!out_trunc.stderr_truncated);
+        assert_eq!(out_trunc.stderr_dropped_bytes, 0);
+    }
 }

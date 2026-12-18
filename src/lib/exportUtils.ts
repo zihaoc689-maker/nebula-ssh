@@ -17,6 +17,94 @@ export function formatSqlLiteral(val: unknown, engine?: DbEngine): string {
   return `'${escaped}'`;
 }
 
+export function deduplicateColumnNames(columns: string[]): string[] {
+  const reserved = new Set<string>(columns);
+  const assigned = new Set<string>();
+  return columns.map((rawCol, idx) => {
+    const base = rawCol || `col_${idx + 1}`;
+    if (!assigned.has(base)) {
+      assigned.add(base);
+      return base;
+    }
+    let suffix = 2;
+    let candidate = `${base}_${suffix}`;
+    while (assigned.has(candidate) || reserved.has(candidate)) {
+      suffix++;
+      candidate = `${base}_${suffix}`;
+    }
+    assigned.add(candidate);
+    return candidate;
+  });
+}
+
+export function escapeCsvCell(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  const raw = typeof val === "object" ? JSON.stringify(val) : String(val);
+  // Always quote empty strings, leading/trailing whitespace, commas, quotes, CR, or LF
+  // so CSV export -> re-import preserves the exact distinction between NULL, "", " ", and CR/LF text.
+  if (raw === "" || /[",\r\n]/.test(raw) || raw.trim() !== raw) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+export function buildCsvText(columns: string[], rows: unknown[][]): string {
+  const lines = [
+    columns.map(escapeCsvCell).join(","),
+    ...rows.map((r) => r.map(escapeCsvCell).join(",")),
+  ];
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+export function buildJsonExportPayload(
+  columns: string[],
+  rows: unknown[][],
+  rawJson?: unknown
+): unknown {
+  if (rawJson !== undefined && rawJson !== null) return rawJson;
+  const uniqueCols = deduplicateColumnNames(columns);
+  return rows.map((row) => {
+    const obj: Record<string, unknown> = {};
+    uniqueCols.forEach((col, idx) => {
+      obj[col] = row[idx] ?? null;
+    });
+    return obj;
+  });
+}
+
+export interface DuplicateSqlExportColumn {
+  name: string;
+  indices: number[];
+}
+
+/**
+ * Detect duplicate target column names in a SQL INSERT export list (#9 / R11 #13).
+ * PostgreSQL preserves exact case on quoted identifiers ("code" vs "CODE"), while other engines match case-insensitively.
+ */
+export function findDuplicateSqlExportColumns(
+  columns: string[],
+  engine?: DbEngine
+): DuplicateSqlExportColumn[] {
+  const caseSensitive = engine === "postgres";
+  const groups = new Map<string, { name: string; indices: number[] }>();
+  columns.forEach((col, idx) => {
+    const key = caseSensitive ? col : col.toLowerCase();
+    const existing = groups.get(key);
+    if (existing) {
+      existing.indices.push(idx);
+    } else {
+      groups.set(key, { name: col, indices: [idx] });
+    }
+  });
+  const dups: DuplicateSqlExportColumn[] = [];
+  for (const grp of groups.values()) {
+    if (grp.indices.length > 1) {
+      dups.push(grp);
+    }
+  }
+  return dups;
+}
+
 export function buildSqlInserts(
   engine: DbEngine,
   namespace: string,
@@ -25,6 +113,13 @@ export function buildSqlInserts(
   rows: unknown[][]
 ): string {
   if (columns.length === 0 || rows.length === 0) return "-- No rows to export\n";
+  const duplicates = findDuplicateSqlExportColumns(columns, engine);
+  if (duplicates.length > 0) {
+    const names = duplicates.map((d) => `"${d.name}" (${d.indices.length} 次)`).join("、");
+    throw new Error(
+      `导出 SQL INSERT 存在重复目标列：${names}。请取消勾选重复列、修改导出列名或在查询中指定唯一别名后重试。`
+    );
+  }
   const qualifiedTable =
     namespace && engine !== "sqlite"
       ? `${quoteSqlIdentifier(engine, namespace)}.${quoteSqlIdentifier(engine, tableName)}`

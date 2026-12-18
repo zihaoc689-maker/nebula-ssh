@@ -1,6 +1,6 @@
 [package]
 name = "nebula-ssh"
-version = "0.6.5"
+version = "0.6.6"
 description = "Modern desktop SSH client built with Rust, Tauri 2, and React"
 authors = ["Nebula SSH"]
 edition = "2021"
@@ -21,7 +21,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 russh = { version = "0.66.1", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "2.0.5"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -31,11 +31,11 @@ pbkdf2 = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"
-ssh-key = { version = "0.6", features = ["ed25519", "rsa", "encryption", "rand_core"] }
+ssh-key = { version = "0.7", features = ["ed25519", "rsa", "encryption", "getrandom"] }
 dirs = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 futures-util = "0.3"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "postgres", "chrono", "json", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "mysql", "mysql-rsa", "postgres", "chrono", "json", "uuid"] }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 mongodb = { version = "3.1", default-features = false, features = ["rustls-tls", "compat-3-0-0"] }
 portable-pty = "0.8"

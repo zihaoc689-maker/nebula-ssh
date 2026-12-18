@@ -1,8 +1,13 @@
 import React, { Suspense, lazy, useEffect, useRef } from "react";
 import { AlertCircle, CheckCircle2, ExternalLink, Info, X } from "lucide-react";
+import {
+  resolveGlobalShortcutDisposition,
+  triggerRemoteEditorClose,
+} from "./lib/dbTabGuards";
 import { isModKey } from "./lib/shortcuts";
 import { api } from "./lib/tauri";
 import { ensureGlobalTerminalOutputListener } from "./lib/terminalBuffer";
+import { saveWorkspaceSnapshot } from "./lib/workspaceSnapshot";
 import { useAppStore } from "./store/useAppStore";
 import { TopBar } from "./components/layout/TopBar";
 import { Sidebar } from "./components/layout/Sidebar";
@@ -67,6 +72,7 @@ export const App: React.FC = () => {
   const setAppLocked = useAppStore((s) => s.setAppLocked);
   const autoLockMinutes = useAppStore((s) => s.settings.autoLockMinutes);
   const tabs = useAppStore((s) => s.tabs);
+  const workspaceHydrated = useAppStore((s) => s.workspaceHydrated);
   const lastActivityRef = useRef<number>(Date.now());
 
   // Idle auto-lock tracker (keeps SSH/DB sessions & tunnels alive behind the lock screen)
@@ -98,27 +104,10 @@ export const App: React.FC = () => {
     };
   }, [appLockHasPassword, autoLockMinutes, appLocked, setAppLocked]);
 
-  // Persist open saved tabs snapshot for startup workspace restoration
+  // Persist open saved tabs snapshot for startup workspace restoration (only after hydration completes)
   useEffect(() => {
-    const items: { kind: "ssh" | "database" | "local"; sessionId?: string; dbId?: string; shellId?: string | null }[] = [];
-    for (const t of tabs) {
-      if (t.kind === "database" && t.dbTab && !t.dbTab.dbId.startsWith("quick-")) {
-        items.push({ kind: "database", dbId: t.dbTab.dbId });
-      } else if (t.panes.length > 0) {
-        const first = t.panes[0]!;
-        if (first.isLocal) {
-          items.push({ kind: "local", shellId: first.localShellId ?? null });
-        } else if (first.sessionId) {
-          items.push({ kind: "ssh", sessionId: first.sessionId });
-        }
-      }
-    }
-    try {
-      localStorage.setItem("nebula-ssh:workspace-snapshot-v1", JSON.stringify(items.slice(0, 12)));
-    } catch {
-      // ignore storage errors
-    }
-  }, [tabs]);
+    saveWorkspaceSnapshot(tabs, workspaceHydrated);
+  }, [tabs, workspaceHydrated]);
 
   // Bootstrap persisted data & register Tauri backend event streams
   useEffect(() => {
@@ -143,6 +132,11 @@ export const App: React.FC = () => {
     void api
       .onUpdateDownloadProgress((ev) => store.setUpdateProgress(ev))
       .then((fn) => unlisteners.push(fn));
+    void api
+      .onAppExitRequested(() => {
+        void useAppStore.getState().requestAppExit();
+      })
+      .then((fn) => unlisteners.push(fn));
 
     return () => {
       unlisteners.forEach((fn) => fn());
@@ -155,7 +149,38 @@ export const App: React.FC = () => {
       if (!isModKey(e)) return;
       const key = e.key.toLowerCase();
       const state = useAppStore.getState();
-      if (state.appLocked) return;
+      const hasOtherModalOpen = Boolean(
+        state.newConnectionModalOpen ||
+          state.sessionModalOpen ||
+          state.dbModalOpen ||
+          state.snippetModalOpen ||
+          state.snippetParamModal ||
+          state.settingsModalOpen ||
+          state.keyManagerModalOpen ||
+          state.batchExecModalOpen ||
+          state.updateModalOpen ||
+          state.sshConfigImportOpen ||
+          state.chmodModal ||
+          state.hostKeyQueue.length > 0
+      );
+      const disposition = resolveGlobalShortcutDisposition(
+        {
+          appLocked: state.appLocked,
+          hasConfirmDialog: Boolean(state.confirmDialog),
+          hasRemoteEditor: Boolean(state.remoteEditor),
+          hasCommandPalette: state.commandPaletteOpen,
+          hasOtherModalOpen,
+        },
+        key
+      );
+
+      if (disposition === "close_remote_editor") {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerRemoteEditorClose();
+        return;
+      }
+      if (disposition === "ignore") return;
 
       if (key === "b") {
         e.preventDefault();

@@ -3,10 +3,60 @@ import { normalizeLanguage, setActiveLanguage, translate } from "../lib/i18n";
 import { syncAppIconToTheme } from "../lib/logoSvg";
 import { detectDangerousSshCommand } from "../lib/safety";
 import { api, isTauriRuntime } from "../lib/tauri";
+import {
+  collectAppExitBlockers,
+  flushAllRegisteredSqlDrafts,
+  probeRemoteEditorDirtyState,
+} from "../lib/appExitGuard";
+import { engineSupportsTransactions } from "../lib/dbEngines";
 import { classifyDbTlsError } from "../lib/dbTls";
+import {
+  createKeyedAsyncQueue,
+  evaluateDbTabLifecycleGuard,
+  getDbTabDirtyGuard,
+  unregisterDbTabDirtyGuard,
+} from "../lib/dbTabGuards";
+import {
+  isLivePanePresent,
+  removePaneFromTabsSafely,
+  shouldCloseWholeTabForPaneClose,
+  updateLivePaneAcrossTabs,
+} from "../lib/paneLifecycle";
+import {
+  isPassphraseRequiredError,
+  resolvePaneReconnectPlan,
+  type QuickSshReconnectMeta,
+} from "../lib/quickSshReconnect";
+import {
+  applyLatestDbConnectionToTab,
+  applySavedSessionMetadataToPane,
+  hasSavedSessionTargetChanged,
+  resolveCommandSendTargets,
+  toggleBroadcastKeepSelection,
+  type CommandSendFailure,
+  type CommandSendResult,
+  type CommandSendSkipped,
+} from "../lib/reconnectSync";
 import { resolveRightPanelRestore } from "../lib/rightPanelState";
-import { clearTerminalBuffer, getTerminalSize } from "../lib/terminalBuffer";
+import {
+  formatQuickSshTarget,
+  formatQuickSshTitle,
+  parseQuickSshTarget,
+} from "../lib/sshTargetParser";
+import { allocateDbDraftSlot } from "../lib/sqlTabsStorage";
+import {
+  clearTerminalBuffer,
+  getTerminalSize,
+  resetTerminalBufferOutput,
+} from "../lib/terminalBuffer";
 import { getCounterpartThemeId, getTerminalScheme, normalizeThemeId } from "../lib/themes";
+import {
+  loadWorkspaceSnapshot,
+  MAX_WORKSPACE_SNAPSHOT_TABS,
+  planWorkspaceRestoreTabs,
+  saveWorkspaceSnapshot,
+  type WorkspacePaneSnapshot,
+} from "../lib/workspaceSnapshot";
 import type {
   AppSettings,
   AuthMethod,
@@ -80,25 +130,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 const DB_HISTORY_STORAGE_KEY = "nebula-ssh:db-query-history";
-const WORKSPACE_SNAPSHOT_KEY = "nebula-ssh:workspace-snapshot-v1";
-
-interface WorkspaceTabSnapshot {
-  kind: "ssh" | "database" | "local";
-  sessionId?: string;
-  dbId?: string;
-  shellId?: string | null;
-}
-
-function loadWorkspaceSnapshot(): WorkspaceTabSnapshot[] {
-  try {
-    const raw = localStorage.getItem(WORKSPACE_SNAPSHOT_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as WorkspaceTabSnapshot[]) : [];
-  } catch {
-    return [];
-  }
-}
+const dbTabLifecycleQueue = createKeyedAsyncQueue();
 
 function clampDbZoom(v: number | undefined): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return 1.0;
@@ -125,8 +157,76 @@ function saveDbQueryHistory(items: DbQueryHistoryItem[]) {
 }
 
 const quickDbConfigs = new Map<string, { conn: DbConnection; password?: string }>();
+const quickSshMetas = new Map<string, QuickSshReconnectMeta>();
+const manuallyDisconnectedConnections = new Set<string>();
 let dbZoomPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDbQuerySeq = 0;
+
+function waitTwoFrames(): Promise<void> {
+  if (typeof requestAnimationFrame === "function") {
+    return new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+  }
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+function buildSplitPaneModel(
+  activePane: TerminalPaneModel,
+  sourceSession: Session | undefined,
+  paneId: string,
+  connectionId: string
+): TerminalPaneModel {
+  if (!sourceSession && activePane.isLocal) {
+    return {
+      id: paneId,
+      connectionId,
+      sessionId: null,
+      isLocal: true,
+      localShellId: activePane.localShellId ?? null,
+      localShellName: activePane.localShellName ?? activePane.title,
+      currentCwd: activePane.currentCwd ?? null,
+      title: activePane.title,
+      host: activePane.host || "localhost",
+      port: 0,
+      username: activePane.username || "local",
+      authMethod: "agent",
+      proxyJumps: [],
+      state: "connecting",
+      searchOpen: false,
+    };
+  }
+  if (sourceSession) {
+    return {
+      id: paneId,
+      connectionId,
+      sessionId: sourceSession.id,
+      title: sourceSession.name,
+      host: sourceSession.host,
+      port: sourceSession.port,
+      username: sourceSession.username,
+      authMethod: sourceSession.authMethod,
+      proxyJumps: sourceSession.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
+      state: "connecting",
+      searchOpen: false,
+      environment: sourceSession.environment ?? null,
+    };
+  }
+  return {
+    id: paneId,
+    connectionId,
+    sessionId: null,
+    title: activePane.title,
+    host: activePane.host,
+    port: activePane.port,
+    username: activePane.username,
+    authMethod: activePane.authMethod,
+    proxyJumps: [],
+    state: "connecting",
+    searchOpen: false,
+    environment: activePane.environment ?? null,
+  };
+}
 
 function uid(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -158,6 +258,7 @@ interface AppStoreState {
   // Workspace tabs & splits
   tabs: WorkspaceTab[];
   activeTabId: string | null;
+  workspaceHydrated: boolean;
 
   // Live runtime state
   portForwardsByConn: Record<string, PortForwardState[]>;
@@ -252,12 +353,13 @@ interface AppStoreState {
   deleteDbGroup: (groupId: string) => Promise<void>;
   toggleDbGroupCollapsed: (groupId: string) => Promise<void>;
   reorderDbTree: (groups: DbGroup[], connections: DbConnection[]) => Promise<void>;
-  openDbInTab: (conn: DbConnection) => Promise<void>;
+  openDbInTab: (conn: DbConnection, opts?: { preferredDraftSlot?: number }) => Promise<void>;
   openQuickDbConnect: (conn: DbConnection, password?: string) => Promise<void>;
   reconnectDbTab: (
     tabId: string,
-    opts?: { overrideSslMode?: DbSslMode | null; persistSslMode?: boolean }
+    opts?: { overrideSslMode?: DbSslMode | null; persistSslMode?: boolean; force?: boolean }
   ) => Promise<void>;
+  setDbTabTxActive: (tabId: string, active: boolean) => void;
   setSidebarMode: (mode: "ssh" | "database") => void;
   openDbModal: (conn?: DbConnection | null, defaultGroupId?: string | null) => void;
   closeDbModal: () => void;
@@ -302,8 +404,12 @@ interface AppStoreState {
       passphrase?: string;
     }
   ) => Promise<void>;
-  splitActiveTab: (direction: SplitDirection, session?: Session) => Promise<void>;
-  closeTab: (tabId: string) => Promise<void>;
+  splitActiveTab: (
+    direction: SplitDirection,
+    session?: Session,
+    authOverride?: { password?: string; passphrase?: string }
+  ) => Promise<void>;
+  closeTab: (tabId: string, force?: boolean) => Promise<void>;
   reorderTabs: (fromTabId: string, toTabId: string, position: "before" | "after") => void;
   mergeTabIntoSplit: (
     sourceTabId: string,
@@ -312,7 +418,8 @@ interface AppStoreState {
   ) => void;
   splitTabWithSelf: (
     tabId: string,
-    placement: "right" | "bottom" | "left"
+    placement: "right" | "bottom" | "left",
+    authOverride?: { password?: string; passphrase?: string }
   ) => Promise<void>;
   startPendingSplitFromTab: (
     tabId: string,
@@ -337,15 +444,27 @@ interface AppStoreState {
   togglePaneThemeMode: (tabId: string, paneId: string) => void;
   updatePaneCwd: (connectionId: string, cwd: string) => void;
   setTabSplitRatios: (tabId: string, ratios: { colRatio?: number; rowRatio?: number }) => void;
-  reconnectPane: (paneId: string) => Promise<void>;
+  reconnectPane: (
+    paneId: string,
+    authOverride?: { password?: string; passphrase?: string }
+  ) => Promise<void>;
   disconnectPane: (paneId: string) => Promise<void>;
-  sendCommandToActiveTarget: (command: string, appendNewline?: boolean) => Promise<void>;
+  sendCommandToActiveTarget: (
+    command: string,
+    appendNewline?: boolean,
+    opts?: {
+      broadcastOnly?: boolean;
+      targetPaneIds?: string[];
+      onResolved?: (res: CommandSendResult) => void;
+    }
+  ) => Promise<CommandSendResult>;
 
   // Broadcast
   toggleBroadcast: (tabId?: string) => void;
   togglePaneBroadcastMembership: (tabId: string, paneId: string) => void;
 
   // Runtime event handlers
+  requestAppExit: () => Promise<void>;
   handleConnectionStateEvent: (event: ConnectionStateEvent) => void;
   enqueueHostKeyPrompt: (event: HostKeyPromptEvent) => void;
   resolveHostKeyPrompt: (requestId: string, accept: boolean) => Promise<void>;
@@ -568,6 +687,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   tabs: [],
   activeTabId: null,
+  workspaceHydrated: false,
 
   portForwardsByConn: {},
   transfers: [],
@@ -632,6 +752,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   bootstrap: async () => {
     if (!isTauriRuntime()) {
       applyThemeToDom(DEFAULT_SETTINGS);
+      set({ workspaceHydrated: true });
       return;
     }
     try {
@@ -685,21 +806,177 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         appLocked: lockStatus.enabled && lockStatus.hasPassword,
       });
 
-      // Restore previous workspace tabs on startup if enabled
+      // Restore previous workspace tabs on startup BEFORE marking workspaceHydrated = true,
+      // grouping split panes inside their original tab so 12 tabs stay 12 tabs across restarts (#12).
       if (mergedSettings.restoreWorkspaceOnStartup && get().tabs.length === 0) {
         const snap = loadWorkspaceSnapshot();
-        for (const item of snap.slice(0, 6)) {
-          if (item.kind === "ssh" && item.sessionId) {
-            const sess = sg.sessions.find((x) => x.id === item.sessionId);
+        const sessionMap = new Map(sg.sessions.map((s) => [s.id, s]));
+        const dbMap = new Map(dbConnections.map((d) => [d.id, d]));
+        const restorePlan = planWorkspaceRestoreTabs(
+          snap,
+          new Set(sessionMap.keys()),
+          new Set(dbMap.keys())
+        );
+
+        const restoreGroupedTerminalTab = (
+          paneSnaps: WorkspacePaneSnapshot[],
+          splitDirection: SplitDirection
+        ) => {
+          const tabId = uid();
+          const builtPanes: TerminalPaneModel[] = [];
+          const launchOps: (() => void)[] = [];
+
+          for (const ps of paneSnaps) {
+            const paneId = uid();
+            const connectionId = uid();
+            if (ps.kind === "local") {
+              const shellId = ps.shellId ?? null;
+              const chosenMeta =
+                get().localShells.find((s) => s.id === shellId) ?? get().localShells[0] ?? null;
+              const title = chosenMeta ? chosenMeta.name : translate("local.terminal");
+              builtPanes.push({
+                id: paneId,
+                connectionId,
+                sessionId: null,
+                title,
+                host: "localhost",
+                port: 0,
+                username: "local",
+                authMethod: "agent",
+                proxyJumps: [],
+                state: "connecting",
+                searchOpen: false,
+                isLocal: true,
+                localShellId: shellId ?? chosenMeta?.id ?? null,
+                localShellName: title,
+              });
+              launchOps.push(() => {
+                void (async () => {
+                  const isAlive = () => isLivePanePresent(get().tabs, paneId, connectionId);
+                  try {
+                    await waitTwoFrames();
+                    if (!isAlive()) {
+                      clearTerminalBuffer(connectionId);
+                      return;
+                    }
+                    const measured = getTerminalSize(connectionId);
+                    const info = await api.openLocalTerminal(
+                      connectionId,
+                      shellId,
+                      null,
+                      measured?.cols ?? 100,
+                      measured?.rows ?? 32
+                    );
+                    if (!isAlive()) {
+                      clearTerminalBuffer(connectionId);
+                      void api.closeLocalTerminal(connectionId).catch(() => {});
+                      return;
+                    }
+                    set((s) => ({
+                      tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+                        title: info.name,
+                        localShellId: info.id,
+                        localShellName: info.name,
+                        state: "connected",
+                      }),
+                    }));
+                  } catch (err) {
+                    if (!isAlive()) {
+                      clearTerminalBuffer(connectionId);
+                      return;
+                    }
+                    set((s) => ({
+                      tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+                        state: "disconnected",
+                        statusMessage: String(err),
+                      }),
+                    }));
+                  }
+                })();
+              });
+            } else if (ps.kind === "ssh" && ps.sessionId) {
+              const sess = sessionMap.get(ps.sessionId);
+              if (!sess) continue;
+              builtPanes.push({
+                id: paneId,
+                connectionId,
+                sessionId: sess.id,
+                title: sess.name,
+                host: sess.host,
+                port: sess.port,
+                username: sess.username,
+                authMethod: sess.authMethod,
+                proxyJumps: sess.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
+                state: "connecting",
+                searchOpen: false,
+                environment: sess.environment ?? null,
+              });
+              launchOps.push(() => {
+                void (async () => {
+                  try {
+                    await api.connectSession(connectionId, sess.id, 100, 32);
+                    if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+                      quickSshMetas.delete(connectionId);
+                      manuallyDisconnectedConnections.delete(connectionId);
+                      clearTerminalBuffer(connectionId);
+                      void api.disconnectConnection(connectionId).catch(() => {});
+                    }
+                  } catch (err) {
+                    if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+                      quickSshMetas.delete(connectionId);
+                      manuallyDisconnectedConnections.delete(connectionId);
+                      clearTerminalBuffer(connectionId);
+                      void api.disconnectConnection(connectionId).catch(() => {});
+                      return;
+                    }
+                    get().handleConnectionStateEvent({
+                      connectionId,
+                      state: "disconnected",
+                      message: String(err),
+                    });
+                  }
+                })();
+              });
+            }
+          }
+
+          if (builtPanes.length === 0) return;
+          const firstPane = builtPanes[0]!;
+          const groupedTab: WorkspaceTab = {
+            id: tabId,
+            kind: "ssh",
+            title: firstPane.title,
+            panes: builtPanes,
+            splitDirection,
+            activePaneId: firstPane.id,
+            broadcastEnabled: false,
+            broadcastPaneIds: builtPanes.map((p) => p.id),
+            colRatio: 50,
+            rowRatio: 50,
+          };
+          set((s) => ({
+            tabs: [...s.tabs, groupedTab],
+            activeTabId: tabId,
+          }));
+          for (const launch of launchOps) launch();
+        };
+
+        for (const planItem of restorePlan.slice(0, MAX_WORKSPACE_SNAPSHOT_TABS)) {
+          if (planItem.kind === "database") {
+            const db = dbMap.get(planItem.dbId);
+            if (db) void get().openDbInTab(db, { preferredDraftSlot: planItem.draftSlot });
+          } else if (planItem.panes.length > 1) {
+            restoreGroupedTerminalTab(planItem.panes, planItem.splitDirection);
+          } else if (planItem.panes[0]?.kind === "ssh" && planItem.panes[0].sessionId) {
+            const sess = sessionMap.get(planItem.panes[0].sessionId);
             if (sess) void get().openSessionInTab(sess);
-          } else if (item.kind === "database" && item.dbId) {
-            const db = dbConnections.find((x) => x.id === item.dbId);
-            if (db) void get().openDbInTab(db);
-          } else if (item.kind === "local") {
-            void get().openLocalTerminalInTab(item.shellId ?? null);
+          } else if (planItem.panes[0]?.kind === "local") {
+            void get().openLocalTerminalInTab(planItem.panes[0].shellId ?? null);
           }
         }
       }
+
+      set({ workspaceHydrated: true });
 
       if (mergedSettings.autoCheckUpdates) {
         setTimeout(() => {
@@ -871,9 +1148,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  openDbInTab: async (conn) => {
+  openDbInTab: async (conn, opts) => {
     const tabId = uid();
     const runtimeId = uid();
+    const openDbTabs = get()
+      .tabs.filter((t) => !t.closing && t.kind === "database" && t.dbTab)
+      .map((t) => t.dbTab!);
+    const draftSlot = allocateDbDraftSlot(
+      openDbTabs,
+      {
+        dbId: conn.id,
+        engine: conn.engine,
+        host: conn.host,
+        port: conn.port,
+        username: conn.username,
+        database: conn.database,
+        filePath: conn.filePath ?? null,
+      },
+      opts?.preferredDraftSlot
+    );
     const dbTab: DatabaseTabModel = {
       runtimeId,
       dbId: conn.id,
@@ -881,8 +1174,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       engine: conn.engine,
       host: conn.host,
       port: conn.port,
+      username: conn.username,
       database: conn.database,
       filePath: conn.filePath ?? null,
+      draftSlot,
       sshTunnelSessionId: conn.sshTunnelSessionId ?? null,
       environment: conn.environment ?? null,
       state: "connecting",
@@ -908,9 +1203,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     try {
       const res = await api.connectDb(runtimeId, conn.id);
+      const stillOpen = get().tabs.some(
+        (t) => t.id === tabId && !t.closing && t.dbTab?.runtimeId === runtimeId
+      );
+      if (!stillOpen) {
+        void api.disconnectDb(runtimeId).catch(() => {});
+        return;
+      }
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === runtimeId
             ? {
                 ...t,
                 dbTab: {
@@ -930,11 +1232,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         get().pushToast("warning", translate("db.tlsDowngradedToast"));
       }
     } catch (err) {
+      const stillOpen = get().tabs.some(
+        (t) => t.id === tabId && !t.closing && t.dbTab?.runtimeId === runtimeId
+      );
+      if (!stillOpen) {
+        void api.disconnectDb(runtimeId).catch(() => {});
+        return;
+      }
       const msg = String(err);
       const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === runtimeId
             ? {
                 ...t,
                 dbTab: {
@@ -956,6 +1265,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const tabId = uid();
     const runtimeId = uid();
     quickDbConfigs.set(runtimeId, { conn, password });
+    const openDbTabs = get()
+      .tabs.filter((t) => !t.closing && t.kind === "database" && t.dbTab)
+      .map((t) => t.dbTab!);
+    const draftSlot = allocateDbDraftSlot(openDbTabs, {
+      dbId: conn.id,
+      engine: conn.engine,
+      host: conn.host,
+      port: conn.port,
+      username: conn.username,
+      database: conn.database,
+      filePath: conn.filePath ?? null,
+    });
 
     const dbTab: DatabaseTabModel = {
       runtimeId,
@@ -964,8 +1285,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       engine: conn.engine,
       host: conn.host,
       port: conn.port,
+      username: conn.username,
       database: conn.database,
       filePath: conn.filePath ?? null,
+      draftSlot,
       sshTunnelSessionId: conn.sshTunnelSessionId ?? null,
       environment: conn.environment ?? null,
       state: "connecting",
@@ -992,9 +1315,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     try {
       const secrets = password ? { password, clearPassword: false } : null;
       const res = await api.quickConnectDb(runtimeId, conn, secrets);
+      const stillOpen = get().tabs.some(
+        (t) => t.id === tabId && !t.closing && t.dbTab?.runtimeId === runtimeId
+      );
+      if (!stillOpen) {
+        quickDbConfigs.delete(runtimeId);
+        void api.disconnectDb(runtimeId).catch(() => {});
+        return;
+      }
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === runtimeId
             ? {
                 ...t,
                 dbTab: {
@@ -1014,11 +1345,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         get().pushToast("warning", translate("db.tlsDowngradedToast"));
       }
     } catch (err) {
+      const stillOpen = get().tabs.some(
+        (t) => t.id === tabId && !t.closing && t.dbTab?.runtimeId === runtimeId
+      );
+      if (!stillOpen) {
+        quickDbConfigs.delete(runtimeId);
+        void api.disconnectDb(runtimeId).catch(() => {});
+        return;
+      }
       const msg = String(err);
       const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === runtimeId
             ? {
                 ...t,
                 dbTab: {
@@ -1037,28 +1376,132 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   reconnectDbTab: async (tabId, opts) => {
-    const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab?.dbTab) return;
-    const { runtimeId, dbId } = tab.dbTab;
-    set((s) => ({
-      tabs: s.tabs.map((t) =>
-        t.id === tabId && t.dbTab
-          ? {
-              ...t,
-              dbTab: {
-                ...t.dbTab,
-                state: "connecting",
-                tlsInfo: null,
-                tlsErrorKind: null,
-                errorMessage: null,
-              },
+    // Serialize guard check + runtime swap per tab so concurrent reconnect + closeTab
+    // never race on stale runtimeId or miss newly typed grid edits (#9).
+    const swapPlan = await dbTabLifecycleQueue.run(tabId, async () => {
+      const initialTab = get().tabs.find((t) => t.id === tabId && !t.closing);
+      if (!initialTab?.dbTab) return null;
+
+      let hasTx = Boolean(initialTab.dbTab.txActive);
+      const checkedRuntimeId = initialTab.dbTab.runtimeId;
+      if (
+        !opts?.force &&
+        !hasTx &&
+        initialTab.dbTab.state === "connected" &&
+        engineSupportsTransactions(initialTab.dbTab.engine)
+      ) {
+        hasTx = await api.dbTxStatus(checkedRuntimeId).catch(() => false);
+      }
+
+      // Re-read live tab & live dirty guard AFTER awaiting dbTxStatus (#9)
+      const tab = get().tabs.find((t) => t.id === tabId && !t.closing);
+      if (!tab?.dbTab) return null;
+      if (hasTx && tab.dbTab.runtimeId === checkedRuntimeId) {
+        get().setDbTabTxActive(tabId, true);
+      } else if (tab.dbTab.runtimeId !== checkedRuntimeId) {
+        hasTx = Boolean(tab.dbTab.txActive);
+      }
+
+      const dirtyGuard = getDbTabDirtyGuard(tabId);
+      const pending = dirtyGuard?.getPendingSummary();
+      const hasPendingGridEdits = Boolean(pending && pending.count > 0);
+      const decision = evaluateDbTabLifecycleGuard({
+        hasPendingGridEdits,
+        txActive: hasTx,
+        force: opts?.force,
+      });
+
+      if (decision === "confirm_grid_edits" && pending && dirtyGuard) {
+        get().openConfirmDialog({
+          title: "存在未保存的表格修改",
+          message: `连接 “${tab.title}” 的表 “${pending.tableName}” 有 ${pending.count} 处未提交改动（修改 ${pending.editedCount} 格、新增 ${pending.insertedCount} 行、待删 ${pending.deletedCount} 行）${hasTx ? "，且当前存在未提交的手动事务" : ""}。重连前请选择处理方式：`,
+          detail: pending.statements.length > 0 ? pending.statements.slice(0, 6).join("\n") : undefined,
+          cancelLabel: "取消重连",
+          secondaryLabel: hasTx ? "放弃修改并回滚重连" : "放弃修改并重连",
+          secondaryTone: "danger",
+          confirmLabel: "保存并重连",
+          tone: "info",
+          onSecondary: async () => {
+            dirtyGuard.discardPending();
+            await get().reconnectDbTab(tabId, { ...opts, force: true });
+          },
+          onConfirm: async () => {
+            const ok = await dirtyGuard.commitPending();
+            if (!ok) return;
+            if (hasTx) {
+              await get().reconnectDbTab(tabId, { ...opts, force: false });
+              return false;
             }
-          : t
-      ),
-    }));
-    await api.disconnectDb(runtimeId).catch(() => {});
+            await get().reconnectDbTab(tabId, { ...opts, force: true });
+          },
+        });
+        return null;
+      }
+
+      if (decision === "confirm_tx_rollback") {
+        get().openConfirmDialog({
+          title: "存在未提交的手动事务",
+          message: `连接 “${tab.title}” 当前存在未提交的手动事务，重新连接将自动回滚所有未提交修改，是否继续？`,
+          cancelLabel: "取消",
+          confirmLabel: "回滚并重连",
+          tone: "warning",
+          onConfirm: async () => {
+            await get().reconnectDbTab(tabId, { ...opts, force: true });
+          },
+        });
+        return null;
+      }
+
+      const prevRuntimeId = tab.dbTab.runtimeId;
+      const dbId = tab.dbTab.dbId;
+      const nextRuntimeId = uid();
+      const prevQuickCfg = quickDbConfigs.get(prevRuntimeId);
+      if (prevQuickCfg) {
+        quickDbConfigs.delete(prevRuntimeId);
+        quickDbConfigs.set(nextRuntimeId, prevQuickCfg);
+      }
+      const latestSavedConn = prevQuickCfg
+        ? undefined
+        : get().dbConnections.find((c) => c.id === dbId);
+      const otherOpenDbTabs = get()
+        .tabs.filter((t) => t.id !== tabId && !t.closing && t.kind === "database" && t.dbTab)
+        .map((t) => t.dbTab!);
+      const refreshed = applyLatestDbConnectionToTab(
+        tab.dbTab,
+        latestSavedConn,
+        nextRuntimeId,
+        otherOpenDbTabs
+      );
+
+      set((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === tabId && t.dbTab
+            ? {
+                ...t,
+                title: refreshed.title,
+                dbTab: refreshed.dbTab,
+              }
+            : t
+        ),
+      }));
+      return { prevRuntimeId, nextRuntimeId, dbId };
+    });
+
+    if (!swapPlan) return;
+    const { prevRuntimeId, nextRuntimeId, dbId } = swapPlan;
+    await api.disconnectDb(prevRuntimeId).catch(() => {});
+
+    const isStillCurrent = () =>
+      get().tabs.some(
+        (t) => t.id === tabId && !t.closing && t.dbTab?.runtimeId === nextRuntimeId
+      );
+    if (!isStillCurrent()) {
+      quickDbConfigs.delete(nextRuntimeId);
+      return;
+    }
+
     try {
-      const quickCfg = quickDbConfigs.get(runtimeId);
+      const quickCfg = quickDbConfigs.get(nextRuntimeId);
       const overrideMode = opts?.overrideSslMode ?? null;
       const persistMode = Boolean(opts?.persistSslMode && overrideMode);
 
@@ -1077,19 +1520,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
 
+      if (!isStillCurrent()) {
+        quickDbConfigs.delete(nextRuntimeId);
+        return;
+      }
+
       // If not persisting, pass sslModeOverride transiently so saved config is never mutated
       const transientOverride = persistMode ? null : overrideMode;
       const res = quickCfg
         ? await api.quickConnectDb(
-            runtimeId,
+            nextRuntimeId,
             quickCfg.conn,
             quickCfg.password ? { password: quickCfg.password, clearPassword: false } : null,
             transientOverride
           )
-        : await api.connectDb(runtimeId, dbId, transientOverride);
+        : await api.connectDb(nextRuntimeId, dbId, transientOverride);
+
+      if (!isStillCurrent()) {
+        quickDbConfigs.delete(nextRuntimeId);
+        void api.disconnectDb(nextRuntimeId).catch(() => {});
+        return;
+      }
+
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === nextRuntimeId
             ? {
                 ...t,
                 dbTab: {
@@ -1099,6 +1554,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   namespaces: res.namespaces,
                   tlsInfo: res.tlsInfo ?? null,
                   tlsErrorKind: null,
+                  txActive: false,
                   errorMessage: null,
                 },
               }
@@ -1111,11 +1567,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         get().pushToast("warning", translate("db.tlsDowngradedToast"));
       }
     } catch (err) {
+      if (!isStillCurrent()) {
+        quickDbConfigs.delete(nextRuntimeId);
+        void api.disconnectDb(nextRuntimeId).catch(() => {});
+        return;
+      }
       const msg = String(err);
       const tlsErrorKind = classifyDbTlsError(msg);
       set((s) => ({
         tabs: s.tabs.map((t) =>
-          t.id === tabId && t.dbTab
+          t.id === tabId && t.dbTab && t.dbTab.runtimeId === nextRuntimeId
             ? {
                 ...t,
                 dbTab: {
@@ -1132,6 +1593,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       get().pushToast("error", translate("db.connectFailed", { err: msg }));
     }
   },
+
+  setDbTabTxActive: (tabId, active) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId && t.dbTab ? { ...t, dbTab: { ...t.dbTab, txActive: active } } : t
+      ),
+    })),
 
   setSidebarMode: (mode) => set({ sidebarMode: mode }),
   openDbModal: (conn = null, defaultGroupId = null) =>
@@ -1184,11 +1652,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeTabId: tabId,
     }));
 
+    const isPaneAlive = () => isLivePanePresent(get().tabs, paneId, connectionId);
+
     try {
       // Wait for TerminalPane to mount & compute exact xterm cols/rows before spawning ConPTY
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
+      await waitTwoFrames();
+      // Abort BEFORE spawning PTY if the user already closed this tab/pane while waiting
+      if (!isPaneAlive()) {
+        clearTerminalBuffer(connectionId);
+        return;
+      }
       const measured = getTerminalSize(connectionId);
       const info = await api.openLocalTerminal(
         connectionId,
@@ -1197,22 +1670,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         measured?.cols ?? 100,
         measured?.rows ?? 32
       );
+      // Clean up backend PTY ONLY if the pane was closed/removed from all tabs while in-flight
+      if (!isPaneAlive()) {
+        clearTerminalBuffer(connectionId);
+        void api.closeLocalTerminal(connectionId).catch(() => {});
+        return;
+      }
       set((s) => ({
-        tabs: s.tabs.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                title: info.name,
-                panes: t.panes.map((p) =>
-                  p.id === paneId
-                    ? { ...p, title: info.name, localShellId: info.id, localShellName: info.name }
-                    : p
-                ),
-              }
-            : t
-        ),
+        tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+          title: info.name,
+          localShellId: info.id,
+          localShellName: info.name,
+        }),
       }));
     } catch (err) {
+      if (!isPaneAlive()) {
+        clearTerminalBuffer(connectionId);
+        void api.closeLocalTerminal(connectionId).catch(() => {});
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -1477,7 +1953,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     try {
       await api.connectSession(connectionId, session.id, 100, 32);
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+      }
     } catch (err) {
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -1491,17 +1980,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const trimmed = target.trim();
     if (!trimmed) return;
 
-    const atIdx = trimmed.indexOf("@");
-    const username = atIdx >= 0 ? trimmed.slice(0, atIdx) : "root";
-    const hostPort = atIdx >= 0 ? trimmed.slice(atIdx + 1) : trimmed;
-    const colonIdx = hostPort.lastIndexOf(":");
-    const host = colonIdx > 0 ? hostPort.slice(0, colonIdx) : hostPort;
-    const port = colonIdx > 0 ? Number(hostPort.slice(colonIdx + 1)) || 22 : 22;
+    const parsed = parseQuickSshTarget(trimmed);
+    if (!parsed) {
+      get().pushToast(
+        "error",
+        translate("toast.quickConnectFailed", {
+          err: "无效的 SSH 目标格式，示例：user@host:22 或 user@[2001:db8::1]:2222",
+        })
+      );
+      return;
+    }
+    const { host, port } = parsed;
+    const username = parsed.username ?? "";
 
     const tabId = uid();
     const paneId = uid();
     const connectionId = uid();
-    const title = `${username}@${host}:${port}`;
+    const title = formatQuickSshTitle(parsed.username, host, port);
+    const resolvedAuthMethod: AuthMethod =
+      opts?.authMethod ?? (opts?.password ? "password" : "agent");
+    // Preserve non-sensitive quick-connect metadata for the pane's lifetime (never password/passphrase)
+    quickSshMetas.set(connectionId, {
+      target: trimmed,
+      authMethod: resolvedAuthMethod,
+      privateKeyPath: opts?.privateKeyPath?.trim() || undefined,
+    });
     const pane: TerminalPaneModel = {
       id: paneId,
       connectionId,
@@ -1510,7 +2013,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       host,
       port,
       username,
-      authMethod: opts?.authMethod ?? (opts?.password ? "password" : "agent"),
+      authMethod: resolvedAuthMethod,
       proxyJumps: [],
       state: "connecting",
       searchOpen: false,
@@ -1532,7 +2035,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
 
     try {
-      await api.connectQuick({
+      const info = await api.connectQuick({
         connectionId,
         target: trimmed,
         authMethod: opts?.authMethod,
@@ -1542,7 +2045,40 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         cols: 100,
         rows: 32,
       });
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+        return;
+      }
+      // Sync pane & tab metadata with backend's authoritative parsed username/host/port (#12)
+      const authoritativeTitle = formatQuickSshTitle(info.username, info.host, info.port);
+      quickSshMetas.set(connectionId, {
+        target: formatQuickSshTarget(info.username, info.host, info.port),
+        authMethod: resolvedAuthMethod,
+        privateKeyPath: opts?.privateKeyPath?.trim() || undefined,
+      });
+      set((s) => ({
+        tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+          title: authoritativeTitle,
+          host: info.host,
+          port: info.port,
+          username: info.username,
+        }).map((t) =>
+          t.id === tabId && t.panes.length === 1 && t.panes[0]?.id === paneId
+            ? { ...t, title: authoritativeTitle }
+            : t
+        ),
+      }));
     } catch (err) {
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -1552,7 +2088,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  splitActiveTab: async (direction, targetSession) => {
+  splitActiveTab: async (direction, targetSession, authOverride) => {
     const tab = get().getActiveTab();
     if (!tab || tab.kind === "database" || tab.panes.length === 0) {
       if (targetSession) {
@@ -1573,36 +2109,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       (activePane.sessionId
         ? get().sessions.find((s) => s.id === activePane.sessionId)
         : undefined);
+    const isLocalSplit = !targetSession && Boolean(activePane.isLocal);
+
+    // Password-based quick SSH split must prompt for re-authentication BEFORE creating an orphan pane (#13)
+    if (!isLocalSplit && !sourceSession) {
+      const plan = resolvePaneReconnectPlan(activePane, quickSshMetas.get(activePane.connectionId));
+      if (plan.kind === "quick_needs_password" && authOverride?.password === undefined) {
+        get().openConfirmDialog({
+          title: "快速连接分屏认证",
+          message: `快速连接 “${plan.target}” 未保存凭据，新建分屏需要再次输入 SSH 密码（仅用于本次连接，不会落盘保存）。`,
+          prompt: {
+            label: "SSH 密码",
+            type: "password",
+            placeholder: "请输入密码...",
+            required: true,
+          },
+          confirmLabel: "连接并分屏",
+          cancelLabel: translate("common.cancel"),
+          tone: "info",
+          onConfirm: (password) => {
+            void get().splitActiveTab(direction, targetSession, { password: password ?? "" });
+          },
+        });
+        return;
+      }
+    }
 
     const paneId = uid();
     const connectionId = uid();
-    const newPane: TerminalPaneModel = sourceSession
-      ? {
-          id: paneId,
-          connectionId,
-          sessionId: sourceSession.id,
-          title: sourceSession.name,
-          host: sourceSession.host,
-          port: sourceSession.port,
-          username: sourceSession.username,
-          authMethod: sourceSession.authMethod,
-          proxyJumps: sourceSession.proxyJumps.map((j) => `${j.username}@${j.host}:${j.port}`),
-          state: "connecting",
-          searchOpen: false,
-        }
-      : {
-          id: paneId,
-          connectionId,
-          sessionId: null,
-          title: activePane.title,
-          host: activePane.host,
-          port: activePane.port,
-          username: activePane.username,
-          authMethod: activePane.authMethod,
-          proxyJumps: [],
-          state: "connecting",
-          searchOpen: false,
-        };
+    const newPane = buildSplitPaneModel(activePane, sourceSession, paneId, connectionId);
 
     set((s) => ({
       tabs: s.tabs.map((t) =>
@@ -1618,19 +2153,93 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ),
     }));
 
+    const isPaneAlive = () => isLivePanePresent(get().tabs, paneId, connectionId);
+
     try {
-      if (sourceSession) {
-        await api.connectSession(connectionId, sourceSession.id, 80, 24);
-      } else {
-        await api.connectQuick({
+      if (isLocalSplit) {
+        await waitTwoFrames();
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          return;
+        }
+        const measured = getTerminalSize(connectionId) ?? getTerminalSize(activePane.connectionId);
+        const info = await api.openLocalTerminal(
           connectionId,
-          target: `${activePane.username}@${activePane.host}:${activePane.port}`,
-          authMethod: activePane.authMethod,
+          activePane.localShellId ?? null,
+          activePane.currentCwd ?? null,
+          measured?.cols ?? 80,
+          measured?.rows ?? 24
+        );
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          void api.closeLocalTerminal(connectionId).catch(() => {});
+          return;
+        }
+        set((s) => ({
+          tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+            title: info.name,
+            localShellId: info.id,
+            localShellName: info.name,
+          }),
+        }));
+      } else if (sourceSession) {
+        await api.connectSession(connectionId, sourceSession.id, 80, 24);
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          void api.disconnectConnection(connectionId).catch(() => {});
+        }
+      } else {
+        const parentQuickMeta = quickSshMetas.get(activePane.connectionId);
+        const target =
+          parentQuickMeta?.target ??
+          formatQuickSshTarget(activePane.username || null, activePane.host, activePane.port);
+        const authMethod = parentQuickMeta?.authMethod ?? activePane.authMethod;
+        const privateKeyPath = parentQuickMeta?.privateKeyPath;
+        quickSshMetas.set(connectionId, { target, authMethod, privateKeyPath });
+        const info = await api.connectQuick({
+          connectionId,
+          target,
+          authMethod,
+          password: authOverride?.password,
+          privateKeyPath,
+          passphrase: authOverride?.passphrase,
           cols: 80,
           rows: 24,
         });
+        if (!isPaneAlive()) {
+          quickSshMetas.delete(connectionId);
+          manuallyDisconnectedConnections.delete(connectionId);
+          clearTerminalBuffer(connectionId);
+          void api.disconnectConnection(connectionId).catch(() => {});
+          return;
+        }
+        const authoritativeTitle = formatQuickSshTitle(info.username, info.host, info.port);
+        quickSshMetas.set(connectionId, {
+          target: formatQuickSshTarget(info.username, info.host, info.port),
+          authMethod,
+          privateKeyPath,
+        });
+        set((s) => ({
+          tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+            title: authoritativeTitle,
+            host: info.host,
+            port: info.port,
+            username: info.username,
+          }),
+        }));
       }
     } catch (err) {
+      if (!isPaneAlive()) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        if (isLocalSplit) {
+          void api.closeLocalTerminal(connectionId).catch(() => {});
+        } else {
+          void api.disconnectConnection(connectionId).catch(() => {});
+        }
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -1639,29 +2248,137 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  closeTab: async (tabId) => {
-    const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab || tab.closing) return;
+  closeTab: async (tabId, force = false) => {
+    const initialTab = get().tabs.find((t) => t.id === tabId);
+    if (!initialTab || initialTab.closing) return;
+
+    // Serialize DB tab guard checks and closing transition with reconnectDbTab on the same tab (#9)
+    const tabToClose =
+      initialTab.kind === "database"
+        ? await dbTabLifecycleQueue.run(tabId, async () => {
+            const cur = get().tabs.find((t) => t.id === tabId);
+            if (!cur || cur.closing) return null;
+            if (!force && cur.dbTab) {
+              let hasTx = Boolean(cur.dbTab.txActive);
+              const checkedRuntimeId = cur.dbTab.runtimeId;
+              if (
+                !hasTx &&
+                cur.dbTab.state === "connected" &&
+                engineSupportsTransactions(cur.dbTab.engine)
+              ) {
+                hasTx = await api.dbTxStatus(checkedRuntimeId).catch(() => false);
+              }
+              // Re-read LIVE tab, runtimeId, and newly typed dirty edits AFTER awaiting dbTxStatus (#9)
+              const live = get().tabs.find((t) => t.id === tabId);
+              if (!live || live.closing || !live.dbTab) return null;
+              if (hasTx && live.dbTab.runtimeId === checkedRuntimeId) {
+                get().setDbTabTxActive(tabId, true);
+              } else if (live.dbTab.runtimeId !== checkedRuntimeId) {
+                hasTx = Boolean(live.dbTab.txActive);
+              }
+
+              const dirtyGuard = getDbTabDirtyGuard(tabId);
+              const pending = dirtyGuard?.getPendingSummary();
+              const hasPendingGridEdits = Boolean(pending && pending.count > 0);
+              const decision = evaluateDbTabLifecycleGuard({
+                hasPendingGridEdits,
+                txActive: hasTx,
+                force,
+              });
+
+              if (decision === "confirm_grid_edits" && pending && dirtyGuard) {
+                get().openConfirmDialog({
+                  title: "存在未保存的表格修改",
+                  message: `数据库标签 “${live.title}” 的表 “${pending.tableName}” 有 ${pending.count} 处未提交改动（修改 ${pending.editedCount} 格、新增 ${pending.insertedCount} 行、待删 ${pending.deletedCount} 行）${hasTx ? "，且当前存在未提交的手动事务" : ""}。关闭前请选择处理方式：`,
+                  detail:
+                    pending.statements.length > 0 ? pending.statements.slice(0, 6).join("\n") : undefined,
+                  cancelLabel: "留在当前页",
+                  secondaryLabel: hasTx ? "放弃修改并回滚关闭" : "放弃修改并关闭",
+                  secondaryTone: "danger",
+                  confirmLabel: "保存并关闭",
+                  tone: "info",
+                  onSecondary: async () => {
+                    dirtyGuard.discardPending();
+                    await get().closeTab(tabId, true);
+                  },
+                  onConfirm: async () => {
+                    const ok = await dirtyGuard.commitPending();
+                    if (!ok) return;
+                    if (hasTx) {
+                      await get().closeTab(tabId, false);
+                      return false;
+                    }
+                    await get().closeTab(tabId, true);
+                  },
+                });
+                return null;
+              }
+
+              if (decision === "confirm_tx_rollback") {
+                get().openConfirmDialog({
+                  title: "存在未提交的手动事务",
+                  message: `数据库标签 “${live.title}” 当前存在未提交的手动事务，关闭标签将自动回滚所有未提交修改。建议先返回提交或回滚，或确认直接回滚并关闭。`,
+                  cancelLabel: "取消",
+                  confirmLabel: "回滚并关闭",
+                  tone: "warning",
+                  onConfirm: async () => {
+                    await get().closeTab(tabId, true);
+                  },
+                });
+                return null;
+              }
+            }
+
+            const finalLive = get().tabs.find((t) => t.id === tabId);
+            if (!finalLive || finalLive.closing) return null;
+            unregisterDbTabDirtyGuard(tabId);
+            set((s) => ({
+              tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, closing: true } : t)),
+            }));
+            return finalLive;
+          })
+        : (() => {
+            unregisterDbTabDirtyGuard(tabId);
+            const exitMsImmediate = getAnimExitMs(get().settings);
+            if (exitMsImmediate > 0) {
+              set((s) => ({
+                tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, closing: true } : t)),
+              }));
+            }
+            return initialTab;
+          })();
+
+    if (!tabToClose) return;
+    const tab = tabToClose;
     const exitMs = getAnimExitMs(get().settings);
+
+    // Cancel/disconnect backend resources immediately (never delay cancellation behind exit animation)
+    const cleanupPromise =
+      tab.kind === "database" && tab.dbTab
+        ? (() => {
+            quickDbConfigs.delete(tab.dbTab.runtimeId);
+            return api.disconnectDb(tab.dbTab.runtimeId).catch(() => {});
+          })()
+        : Promise.all(
+            tab.panes.map((p) => {
+              quickSshMetas.delete(p.connectionId);
+              manuallyDisconnectedConnections.delete(p.connectionId);
+              clearTerminalBuffer(p.connectionId);
+              return p.isLocal
+                ? api.closeLocalTerminal(p.connectionId).catch(() => {})
+                : api.disconnectConnection(p.connectionId).catch(() => {});
+            })
+          );
+
     if (exitMs > 0) {
-      set((s) => ({
-        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, closing: true } : t)),
-      }));
-      await new Promise((r) => setTimeout(r, exitMs + 25));
-    }
-    if (tab.kind === "database" && tab.dbTab) {
-      quickDbConfigs.delete(tab.dbTab.runtimeId);
-      await api.disconnectDb(tab.dbTab.runtimeId).catch(() => {});
+      await Promise.all([
+        cleanupPromise,
+        new Promise((r) => setTimeout(r, exitMs + 25)),
+      ]);
     } else {
-      await Promise.all(
-        tab.panes.map((p) => {
-          clearTerminalBuffer(p.connectionId);
-          return p.isLocal
-            ? api.closeLocalTerminal(p.connectionId).catch(() => {})
-            : api.disconnectConnection(p.connectionId).catch(() => {});
-        })
-      );
+      await cleanupPromise;
     }
+
     set((s) => {
       const remaining = s.tabs.filter((t) => t.id !== tabId);
       const nextActive =
@@ -1738,7 +2455,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }));
   },
 
-  splitTabWithSelf: async (tabId, placement) => {
+  splitTabWithSelf: async (tabId, placement, authOverride) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab || tab.kind === "database" || tab.panes.length === 0) return;
     if (tab.panes.length >= 4) {
@@ -1750,60 +2467,36 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const sourceSession = activePane.sessionId
       ? get().sessions.find((s) => s.id === activePane.sessionId)
       : undefined;
+    const isLocalSplit = Boolean(activePane.isLocal);
+
+    // Password-based quick SSH drag-split must prompt for re-authentication BEFORE creating an orphan pane (#13)
+    if (!isLocalSplit && !sourceSession) {
+      const plan = resolvePaneReconnectPlan(activePane, quickSshMetas.get(activePane.connectionId));
+      if (plan.kind === "quick_needs_password" && authOverride?.password === undefined) {
+        get().openConfirmDialog({
+          title: "快速连接分屏认证",
+          message: `快速连接 “${plan.target}” 未保存凭据，新建分屏需要再次输入 SSH 密码（仅用于本次连接，不会落盘保存）。`,
+          prompt: {
+            label: "SSH 密码",
+            type: "password",
+            placeholder: "请输入密码...",
+            required: true,
+          },
+          confirmLabel: "连接并分屏",
+          cancelLabel: translate("common.cancel"),
+          tone: "info",
+          onConfirm: (password) => {
+            void get().splitTabWithSelf(tabId, placement, { password: password ?? "" });
+          },
+        });
+        return;
+      }
+    }
 
     const direction: SplitDirection = placement === "bottom" ? "horizontal" : "vertical";
     const paneId = uid();
     const connectionId = uid();
-
-    const newPane: TerminalPaneModel = activePane.isLocal
-      ? {
-          id: paneId,
-          connectionId,
-          sessionId: null,
-          isLocal: true,
-          localShellId: activePane.localShellId ?? null,
-          localShellName: activePane.localShellName ?? null,
-          currentCwd: activePane.currentCwd ?? null,
-          title: activePane.title,
-          host: activePane.host,
-          port: 0,
-          username: activePane.username,
-          authMethod: "agent",
-          proxyJumps: [],
-          state: "connecting",
-          searchOpen: false,
-        }
-      : sourceSession
-        ? {
-            id: paneId,
-            connectionId,
-            sessionId: sourceSession.id,
-            title: sourceSession.name,
-            host: sourceSession.host,
-            port: sourceSession.port,
-            username: sourceSession.username,
-            authMethod: sourceSession.authMethod,
-            proxyJumps: sourceSession.proxyJumps.map(
-              (j) => `${j.username}@${j.host}:${j.port}`
-            ),
-            state: "connecting",
-            searchOpen: false,
-            environment: sourceSession.environment ?? null,
-          }
-        : {
-            id: paneId,
-            connectionId,
-            sessionId: null,
-            title: activePane.title,
-            host: activePane.host,
-            port: activePane.port,
-            username: activePane.username,
-            authMethod: activePane.authMethod,
-            proxyJumps: [],
-            state: "connecting",
-            searchOpen: false,
-            environment: activePane.environment ?? null,
-          };
+    const newPane = buildSplitPaneModel(activePane, sourceSession, paneId, connectionId);
 
     const nextPanes =
       placement === "left" ? [newPane, ...tab.panes] : [...tab.panes, newPane];
@@ -1826,27 +2519,93 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeTabId: tab.id,
     }));
 
+    const isPaneAlive = () => isLivePanePresent(get().tabs, paneId, connectionId);
+
     try {
-      if (activePane.isLocal) {
-        await api.openLocalTerminal(
+      if (isLocalSplit) {
+        await waitTwoFrames();
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          return;
+        }
+        const measured = getTerminalSize(connectionId) ?? getTerminalSize(activePane.connectionId);
+        const info = await api.openLocalTerminal(
           connectionId,
           activePane.localShellId ?? null,
           activePane.currentCwd ?? null,
-          80,
-          24
+          measured?.cols ?? 80,
+          measured?.rows ?? 24
         );
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          void api.closeLocalTerminal(connectionId).catch(() => {});
+          return;
+        }
+        set((s) => ({
+          tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+            title: info.name,
+            localShellId: info.id,
+            localShellName: info.name,
+          }),
+        }));
       } else if (sourceSession) {
         await api.connectSession(connectionId, sourceSession.id, 80, 24);
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(connectionId);
+          void api.disconnectConnection(connectionId).catch(() => {});
+        }
       } else {
-        await api.connectQuick({
+        const parentQuickMeta = quickSshMetas.get(activePane.connectionId);
+        const target =
+          parentQuickMeta?.target ??
+          formatQuickSshTarget(activePane.username || null, activePane.host, activePane.port);
+        const authMethod = parentQuickMeta?.authMethod ?? activePane.authMethod;
+        const privateKeyPath = parentQuickMeta?.privateKeyPath;
+        quickSshMetas.set(connectionId, { target, authMethod, privateKeyPath });
+        const info = await api.connectQuick({
           connectionId,
-          target: `${activePane.username}@${activePane.host}:${activePane.port}`,
-          authMethod: activePane.authMethod,
+          target,
+          authMethod,
+          password: authOverride?.password,
+          privateKeyPath,
+          passphrase: authOverride?.passphrase,
           cols: 80,
           rows: 24,
         });
+        if (!isPaneAlive()) {
+          quickSshMetas.delete(connectionId);
+          manuallyDisconnectedConnections.delete(connectionId);
+          clearTerminalBuffer(connectionId);
+          void api.disconnectConnection(connectionId).catch(() => {});
+          return;
+        }
+        const authoritativeTitle = formatQuickSshTitle(info.username, info.host, info.port);
+        quickSshMetas.set(connectionId, {
+          target: formatQuickSshTarget(info.username, info.host, info.port),
+          authMethod,
+          privateKeyPath,
+        });
+        set((s) => ({
+          tabs: updateLivePaneAcrossTabs(s.tabs, paneId, connectionId, {
+            title: authoritativeTitle,
+            host: info.host,
+            port: info.port,
+            username: info.username,
+          }),
+        }));
       }
     } catch (err) {
+      if (!isPaneAlive()) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        if (isLocalSplit) {
+          void api.closeLocalTerminal(connectionId).catch(() => {});
+        } else {
+          void api.disconnectConnection(connectionId).catch(() => {});
+        }
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -1990,7 +2749,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     try {
       await api.connectSession(connectionId, session.id, 80, 24);
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+      }
     } catch (err) {
+      if (!isLivePanePresent(get().tabs, paneId, connectionId)) {
+        quickSshMetas.delete(connectionId);
+        manuallyDisconnectedConnections.delete(connectionId);
+        clearTerminalBuffer(connectionId);
+        void api.disconnectConnection(connectionId).catch(() => {});
+        return;
+      }
       get().handleConnectionStateEvent({
         connectionId,
         state: "disconnected",
@@ -2113,13 +2885,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   closePane: async (tabId, paneId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab) return;
-    if (tab.panes.length <= 1) {
+    if (!tab || tab.closing) return;
+    const pane = tab.panes.find((p) => p.id === paneId);
+    if (!pane || pane.closing) return;
+    // Check live (non-closing) panes so concurrently closing the last two panes closes the whole tab cleanly (#10)
+    if (shouldCloseWholeTabForPaneClose(tab, paneId)) {
       await get().closeTab(tabId);
       return;
     }
-    const pane = tab.panes.find((p) => p.id === paneId);
-    if (!pane || pane.closing) return;
     const exitMs = getAnimExitMs(get().settings);
     if (exitMs > 0) {
       set((s) => ({
@@ -2132,27 +2905,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             : t
         ),
       }));
-      await new Promise((r) => setTimeout(r, exitMs + 25));
     }
+    quickSshMetas.delete(pane.connectionId);
+    manuallyDisconnectedConnections.delete(pane.connectionId);
     clearTerminalBuffer(pane.connectionId);
-    if (pane.isLocal) {
-      await api.closeLocalTerminal(pane.connectionId).catch(() => {});
+    const cleanupPromise = pane.isLocal
+      ? api.closeLocalTerminal(pane.connectionId).catch(() => {})
+      : api.disconnectConnection(pane.connectionId).catch(() => {});
+    if (exitMs > 0) {
+      await Promise.all([cleanupPromise, new Promise((r) => setTimeout(r, exitMs + 25))]);
     } else {
-      await api.disconnectConnection(pane.connectionId).catch(() => {});
+      await cleanupPromise;
     }
-    set((s) => ({
-      tabs: s.tabs.map((t) => {
-        if (t.id !== tabId) return t;
-        const nextPanes = t.panes.filter((p) => p.id !== paneId);
-        return {
-          ...t,
-          panes: nextPanes,
-          activePaneId:
-            t.activePaneId === paneId ? nextPanes[nextPanes.length - 1]!.id : t.activePaneId,
-          broadcastPaneIds: t.broadcastPaneIds.filter((id) => id !== paneId),
-        };
-      }),
-    }));
+    set((s) => removePaneFromTabsSafely(s.tabs, s.activeTabId, tabId, paneId));
   },
 
   setActiveTab: (tabId) => set({ activeTabId: tabId }),
@@ -2244,36 +3009,242 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ),
     })),
 
-  reconnectPane: async (paneId) => {
+  reconnectPane: async (paneId, authOverride) => {
     const tab = get().tabs.find((t) => t.panes.some((p) => p.id === paneId));
     const pane = tab?.panes.find((p) => p.id === paneId);
     if (!pane) return;
-    if (pane.isLocal) {
+
+    const measured = getTerminalSize(pane.connectionId);
+    const cols = measured?.cols ?? 100;
+    const rows = measured?.rows ?? 32;
+    const plan = resolvePaneReconnectPlan(pane, quickSshMetas.get(pane.connectionId));
+    const wasManualDisconnect = manuallyDisconnectedConnections.has(pane.connectionId);
+    const isPaneAlive = () => isLivePanePresent(get().tabs, pane.id, pane.connectionId);
+
+    if (plan.kind === "local") {
+      manuallyDisconnectedConnections.delete(pane.connectionId);
+      get().handleConnectionStateEvent({
+        connectionId: pane.connectionId,
+        state: "connecting",
+        message: null,
+      });
       try {
-        const measured = getTerminalSize(pane.connectionId);
         await api.openLocalTerminal(
           pane.connectionId,
           pane.localShellId ?? null,
-          null,
-          measured?.cols ?? 100,
-          measured?.rows ?? 32
+          pane.currentCwd ?? null,
+          cols,
+          rows
         );
+        // Release late-arriving local PTY if tab/pane was closed while reconnecting (#11)
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(pane.connectionId);
+          void api.closeLocalTerminal(pane.connectionId).catch(() => {});
+        }
       } catch (err) {
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(pane.connectionId);
+          void api.closeLocalTerminal(pane.connectionId).catch(() => {});
+          return;
+        }
+        get().handleConnectionStateEvent({
+          connectionId: pane.connectionId,
+          state: "disconnected",
+          message: String(err),
+        });
         get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
       }
       return;
     }
-    try {
-      await api.reconnectConnection(pane.connectionId);
-    } catch (err) {
-      // If connection was already dropped from registry, reconnect fresh via session
-      if (pane.sessionId) {
-        await api.connectSession(pane.connectionId, pane.sessionId, 100, 32).catch((e) => {
-          get().pushToast("error", translate("toast.reconnectFailed", { err: String(e) }));
+
+    if (plan.kind === "saved_session") {
+      manuallyDisconnectedConnections.delete(pane.connectionId);
+      const latestSession = get().sessions.find((s) => s.id === plan.sessionId);
+      const targetChanged = latestSession
+        ? hasSavedSessionTargetChanged(pane, latestSession)
+        : false;
+      // Sync visible pane metadata (host/port/username/auth/jumps/environment/title) from latest saved session (#2)
+      if (latestSession) {
+        const updatedPane = applySavedSessionMetadataToPane(pane, latestSession);
+        set((s) => ({
+          tabs: s.tabs.map((t) => {
+            if (!t.panes.some((p) => p.id === pane.id && p.connectionId === pane.connectionId)) {
+              return t;
+            }
+            const nextPanes = t.panes.map((p) =>
+              p.id === pane.id && p.connectionId === pane.connectionId ? updatedPane : p
+            );
+            const nextTitle = nextPanes.length === 1 ? updatedPane.title : t.title;
+            return { ...t, title: nextTitle, panes: nextPanes };
+          }),
+        }));
+      }
+      // If endpoint/auth config changed, force fresh connectSession instead of reusing stale backend handle (#2)
+      if (!wasManualDisconnect && !targetChanged) {
+        try {
+          await api.reconnectConnection(pane.connectionId);
+          if (!isPaneAlive()) {
+            clearTerminalBuffer(pane.connectionId);
+            void api.disconnectConnection(pane.connectionId).catch(() => {});
+          }
+          return;
+        } catch {
+          if (!isPaneAlive()) {
+            clearTerminalBuffer(pane.connectionId);
+            void api.disconnectConnection(pane.connectionId).catch(() => {});
+            return;
+          }
+          // Backend connection handle no longer present; reconnect cleanly via saved session
+        }
+      }
+      if (!isPaneAlive()) return;
+      get().handleConnectionStateEvent({
+        connectionId: pane.connectionId,
+        state: "connecting",
+        message: null,
+      });
+      try {
+        await api.connectSession(pane.connectionId, plan.sessionId, cols, rows);
+        // Release late-arriving SSH session if tab/pane was closed while reconnecting (#11)
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(pane.connectionId);
+          void api.disconnectConnection(pane.connectionId).catch(() => {});
+        }
+      } catch (err) {
+        if (!isPaneAlive()) {
+          clearTerminalBuffer(pane.connectionId);
+          void api.disconnectConnection(pane.connectionId).catch(() => {});
+          return;
+        }
+        get().handleConnectionStateEvent({
+          connectionId: pane.connectionId,
+          state: "disconnected",
+          message: String(err),
         });
-      } else {
         get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
       }
+      return;
+    }
+
+    // Unsaved quick SSH connection: try backend in-place reconnect on unexpected network drop first.
+    if (!wasManualDisconnect && !authOverride) {
+      try {
+        await api.reconnectConnection(pane.connectionId);
+        if (!isPaneAlive()) {
+          quickSshMetas.delete(pane.connectionId);
+          manuallyDisconnectedConnections.delete(pane.connectionId);
+          clearTerminalBuffer(pane.connectionId);
+          void api.disconnectConnection(pane.connectionId).catch(() => {});
+        }
+        return;
+      } catch {
+        if (!isPaneAlive()) {
+          quickSshMetas.delete(pane.connectionId);
+          manuallyDisconnectedConnections.delete(pane.connectionId);
+          clearTerminalBuffer(pane.connectionId);
+          void api.disconnectConnection(pane.connectionId).catch(() => {});
+          return;
+        }
+        // Fall back to preserved non-sensitive quick-connect params below
+      }
+    }
+
+    if (plan.kind === "quick_needs_password" && authOverride?.password === undefined) {
+      get().openConfirmDialog({
+        title: "重新认证快速连接",
+        message: `快速连接 “${plan.target}” 未保存凭据，重新连接需要再次输入 SSH 密码（仅用于本次认证，不会落盘保存）。`,
+        prompt: {
+          label: "SSH 密码",
+          type: "password",
+          placeholder: "请输入密码...",
+          required: true,
+        },
+        confirmLabel: translate("common.reconnect"),
+        cancelLabel: translate("common.cancel"),
+        tone: "info",
+        onConfirm: (password) => {
+          void get().reconnectPane(pane.id, { password: password ?? "" });
+        },
+      });
+      return;
+    }
+
+    manuallyDisconnectedConnections.delete(pane.connectionId);
+    get().handleConnectionStateEvent({
+      connectionId: pane.connectionId,
+      state: "connecting",
+      message: null,
+    });
+
+    try {
+      const info = await api.connectQuick({
+        connectionId: pane.connectionId,
+        target: plan.target,
+        authMethod: plan.authMethod,
+        password: authOverride?.password,
+        privateKeyPath: plan.privateKeyPath,
+        passphrase: authOverride?.passphrase,
+        cols,
+        rows,
+      });
+      if (!isLivePanePresent(get().tabs, pane.id, pane.connectionId)) {
+        quickSshMetas.delete(pane.connectionId);
+        manuallyDisconnectedConnections.delete(pane.connectionId);
+        clearTerminalBuffer(pane.connectionId);
+        void api.disconnectConnection(pane.connectionId).catch(() => {});
+        return;
+      }
+      const authoritativeTitle = formatQuickSshTitle(info.username, info.host, info.port);
+      quickSshMetas.set(pane.connectionId, {
+        target: formatQuickSshTarget(info.username, info.host, info.port),
+        authMethod: plan.authMethod,
+        privateKeyPath: plan.privateKeyPath,
+      });
+      set((s) => ({
+        tabs: updateLivePaneAcrossTabs(s.tabs, pane.id, pane.connectionId, {
+          title: authoritativeTitle,
+          host: info.host,
+          port: info.port,
+          username: info.username,
+        }),
+      }));
+    } catch (err) {
+      if (!isLivePanePresent(get().tabs, pane.id, pane.connectionId)) {
+        quickSshMetas.delete(pane.connectionId);
+        manuallyDisconnectedConnections.delete(pane.connectionId);
+        clearTerminalBuffer(pane.connectionId);
+        void api.disconnectConnection(pane.connectionId).catch(() => {});
+        return;
+      }
+      get().handleConnectionStateEvent({
+        connectionId: pane.connectionId,
+        state: "disconnected",
+        message: String(err),
+      });
+      if (
+        plan.authMethod === "publicKey" &&
+        !authOverride?.passphrase &&
+        isPassphraseRequiredError(err)
+      ) {
+        get().openConfirmDialog({
+          title: "输入私钥口令以重新连接",
+          message: `私钥认证快速连接 “${plan.target}” 需要输入私钥口令（Passphrase）。`,
+          prompt: {
+            label: "私钥口令",
+            type: "password",
+            placeholder: "请输入私钥口令...",
+            required: true,
+          },
+          confirmLabel: translate("common.reconnect"),
+          cancelLabel: translate("common.cancel"),
+          tone: "info",
+          onConfirm: (passphrase) => {
+            void get().reconnectPane(pane.id, { passphrase: passphrase ?? "" });
+          },
+        });
+        return;
+      }
+      get().pushToast("error", translate("toast.reconnectFailed", { err: String(err) }));
     }
   },
 
@@ -2281,7 +3252,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const tab = get().tabs.find((t) => t.panes.some((p) => p.id === paneId));
     const pane = tab?.panes.find((p) => p.id === paneId);
     if (!pane) return;
-    clearTerminalBuffer(pane.connectionId);
+    // Reset buffered replay chunks while keeping mounted xterm subscribers and measured size intact (#1).
+    resetTerminalBufferOutput(pane.connectionId);
+    manuallyDisconnectedConnections.add(pane.connectionId);
     if (pane.isLocal) {
       await api.closeLocalTerminal(pane.connectionId).catch(() => {});
     } else {
@@ -2294,30 +3267,91 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     });
   },
 
-  sendCommandToActiveTarget: async (command, appendNewline = true) => {
+  sendCommandToActiveTarget: async (command, appendNewline = true, opts) => {
     const tab = get().getActiveTab();
     if (!tab) {
       get().pushToast("warning", translate("toast.noActiveTerminal"));
-      return;
+      return {
+        sentCount: 0,
+        succeededPaneIds: [],
+        failedPanes: [],
+        skippedPanes: [],
+        skippedDisconnectedCount: 0,
+        abortedNoTargets: true,
+      };
     }
     const payload = appendNewline ? `${command}\r` : command;
-    const targets = tab.broadcastEnabled
-      ? tab.panes.filter((p) => tab.broadcastPaneIds.includes(p.id))
-      : tab.panes.filter((p) => p.id === tab.activePaneId);
+    const targets = resolveCommandSendTargets(tab, {
+      broadcastOnly: opts?.broadcastOnly,
+      explicitPaneIds: opts?.targetPaneIds,
+    });
+    if (targets.length === 0) {
+      get().pushToast("warning", "未选择任何接收分屏，命令未发送。");
+      return {
+        sentCount: 0,
+        succeededPaneIds: [],
+        failedPanes: [],
+        skippedPanes: [],
+        skippedDisconnectedCount: 0,
+        abortedNoTargets: true,
+      };
+    }
 
-    const doSend = async () => {
+    const doSend = async (): Promise<CommandSendResult> => {
+      const succeededPaneIds: string[] = [];
+      const failedPanes: CommandSendFailure[] = [];
+      const skippedPanes: CommandSendSkipped[] = [];
+
       for (const pane of targets) {
-        if (pane.state === "connected") {
+        if (pane.state !== "connected") {
+          skippedPanes.push({ paneId: pane.id, title: pane.title });
+          continue;
+        }
+        try {
           if (pane.isLocal) {
-            await api.sendLocalInput(pane.connectionId, payload).catch(() => {});
+            await api.sendLocalInput(pane.connectionId, payload);
           } else {
-            await api.sendTerminalInput(pane.connectionId, payload).catch(() => {});
+            await api.sendTerminalInput(pane.connectionId, payload);
           }
+          succeededPaneIds.push(pane.id);
           if (appendNewline) {
             void get().recordCommandHistory(pane.sessionId, pane.title, command);
           }
+        } catch (err) {
+          failedPanes.push({
+            paneId: pane.id,
+            title: pane.title,
+            error: String(err),
+          });
         }
       }
+
+      const skippedNames = skippedPanes.map((s) => s.title).join("、");
+      if (failedPanes.length > 0) {
+        const summary = failedPanes.map((f) => `${f.title}: ${f.error}`).join("；");
+        const skipSuffix = skippedPanes.length > 0 ? `；另跳过离线分屏：${skippedNames}` : "";
+        get().pushToast(
+          "error",
+          succeededPaneIds.length > 0
+            ? `部分分屏发送失败（成功 ${succeededPaneIds.length}，失败 ${failedPanes.length}）：${summary}${skipSuffix}`
+            : `命令发送失败（${failedPanes.length} 个分屏）：${summary}${skipSuffix}`
+        );
+      } else if (succeededPaneIds.length === 0 && skippedPanes.length > 0) {
+        get().pushToast("warning", `选中的目标分屏均未连接（${skippedNames}），命令未发送。`);
+      } else if (skippedPanes.length > 0) {
+        get().pushToast(
+          "warning",
+          `已向 ${succeededPaneIds.length} 个在线分屏发送命令，已跳过离线分屏：${skippedNames}`
+        );
+      }
+
+      return {
+        sentCount: succeededPaneIds.length,
+        succeededPaneIds,
+        failedPanes,
+        skippedPanes,
+        skippedDisconnectedCount: skippedPanes.length,
+      };
     };
 
     const danger = detectDangerousSshCommand(command);
@@ -2331,25 +3365,29 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         detail: command,
         confirmLabel: translate("danger.confirmRun"),
         tone: "danger",
-        onConfirm: doSend,
+        onConfirm: async () => {
+          const finalRes = await doSend();
+          opts?.onResolved?.(finalRes);
+        },
       });
-      return;
+      return {
+        sentCount: 0,
+        succeededPaneIds: [],
+        failedPanes: [],
+        skippedPanes: [],
+        skippedDisconnectedCount: 0,
+        pendingConfirmation: true,
+      };
     }
 
-    await doSend();
+    return await doSend();
   },
 
   toggleBroadcast: (tabId) => {
     const targetTabId = tabId ?? get().activeTabId;
     if (!targetTabId) return;
     set((s) => ({
-      tabs: s.tabs.map((t) => {
-        if (t.id !== targetTabId) return t;
-        const nextEnabled = !t.broadcastEnabled;
-        const nextPaneIds =
-          t.broadcastPaneIds.length > 0 ? t.broadcastPaneIds : t.panes.map((p) => p.id);
-        return { ...t, broadcastEnabled: nextEnabled, broadcastPaneIds: nextPaneIds };
-      }),
+      tabs: s.tabs.map((t) => (t.id === targetTabId ? toggleBroadcastKeepSelection(t) : t)),
     }));
   },
 
@@ -2975,6 +4013,73 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setUpdateProgress: (ev) => set({ updateProgress: ev }),
+
+  requestAppExit: async () => {
+    // Always flush open SQL drafts and workspace snapshot before evaluating exit blockers (#5)
+    flushAllRegisteredSqlDrafts();
+    saveWorkspaceSnapshot(get().tabs, get().workspaceHydrated);
+
+    // Re-verify live backend tx status on all connected transactional DB tabs before exit (#5)
+    const liveTabs = get().tabs;
+    await Promise.all(
+      liveTabs.map(async (t) => {
+        if (
+          !t.closing &&
+          t.kind === "database" &&
+          t.dbTab &&
+          !t.dbTab.txActive &&
+          t.dbTab.state === "connected" &&
+          engineSupportsTransactions(t.dbTab.engine)
+        ) {
+          const active = await api.dbTxStatus(t.dbTab.runtimeId).catch(() => false);
+          if (active) {
+            get().setDbTabTxActive(t.id, true);
+          }
+        }
+      })
+    );
+
+    const blockers = collectAppExitBlockers({
+      tabs: get().tabs,
+      getDbGuard: getDbTabDirtyGuard,
+      remoteEditorState: probeRemoteEditorDirtyState(),
+    });
+
+    if (blockers.remoteEditorSaving) {
+      get().pushToast("warning", "远程文件正在保存中，请等待保存完成后再退出应用。");
+      return;
+    }
+
+    const performCleanExit = async () => {
+      flushAllRegisteredSqlDrafts();
+      saveWorkspaceSnapshot(get().tabs, get().workspaceHydrated);
+      // Best-effort rollback of any active manual transactions before process exit
+      await Promise.all(
+        blockers.activeTxTabs.map((t) => api.dbTxRollback(t.runtimeId).catch(() => {}))
+      );
+      if (isTauriRuntime()) {
+        await api.confirmAppExit().catch(() => {});
+      }
+    };
+
+    if (!blockers.hasBlockers) {
+      await performCleanExit();
+      return;
+    }
+
+    get().openConfirmDialog({
+      title: "退出前存在未保存的更改",
+      message:
+        "当前存在未保存的表格修改、未提交的手动事务或未保存的远程编辑器文件。继续退出将放弃这些未保存修改并回滚活动事务，取消可保持所有连接与编辑内容不变。",
+      detail: blockers.summaryLines.join("\n"),
+      cancelLabel: "取消并留在应用",
+      confirmLabel: "放弃修改并退出",
+      tone: "warning",
+      onConfirm: async () => {
+        await performCleanExit();
+      },
+    });
+  },
 
   getActiveTab: () => {
     const { tabs, activeTabId } = get();

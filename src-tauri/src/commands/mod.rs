@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -12,12 +13,15 @@ use crate::error::{AppError, AppResult};
 use crate::local_pty::LocalPtyManager;
 use crate::models::{
     AppLockStatus, AppSettings, BatchExecResult, ConnectionInfo, DbColumnInfo, DbConnectResponse,
-    DbConnection, DbErDiagram, DbGroup, DbKeyMatchPair, DbLocateRowResult, DbNamespace,
+    DbConnection, DbDumpResult, DbErDiagram, DbGroup, DbKeyMatchPair, DbLocateRowResult,
+    DbNamespace,
     DbObjectItem, DbQueryResult, DbRoutineItem, DbSearchHit, DbSecretInput, DbSslMode,
-    DbTableMetadata, DbTestResult, EncryptedBackupSummary, HistoryEntry, KnownHostEntry,
+    DbTableMetadata, DbTestResult, DirDownloadConflictReport, EncryptedBackupSummary, HistoryEntry,
+    KnownHostEntry,
     LocalShellInfo,
     MongoIndexInfo, ParsedSshConfigHost, PortForwardRule, PortForwardState, QuickConnectRequest,
-    RedisKeyDetail, ServerMetrics, Session, SessionExportBundle, SessionGroup, SessionSecretInput,
+    RedisKeyDetail, RedisPrefixPreview, RemoteTextFile, ServerMetrics, Session, SessionExportBundle, SessionGroup,
+    SessionSecretInput,
     SftpEntry, Snippet, SshKeyEntry, TestConnectionResult, TransferTask, UpdateCheckResult,
 };
 use crate::ssh::config_parser::{hosts_to_sessions, parse_ssh_config_file};
@@ -25,8 +29,9 @@ use crate::ssh::host_key::HostKeyVerifier;
 use crate::ssh::keys as ssh_keys;
 use crate::ssh::manager::ConnectionManager;
 use crate::ssh::sftp::{
-    chmod_remote, delete_remote_recursive, download_dir_recursive, list_local_dir, list_remote_dir,
-    read_remote_text, upload_dir_recursive, write_remote_text, TransferManager,
+    chmod_remote, delete_remote_recursive, download_dir_recursive_with_strategy,
+    inspect_dir_download_conflicts, list_local_dir, list_remote_dir, read_remote_text,
+    upload_dir_recursive, write_remote_text, DirConflictStrategy, TransferManager,
 };
 use crate::storage::backup;
 use crate::storage::history_db::HistoryDb;
@@ -41,6 +46,7 @@ pub struct AppState {
     pub local_ptys: Arc<LocalPtyManager>,
     pub transfers: Arc<TransferManager>,
     pub databases: Arc<DbManager>,
+    pub exit_confirmed: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -608,7 +614,7 @@ pub async fn sftp_read_text(
     state: State<'_, AppState>,
     connection_id: String,
     path: String,
-) -> AppResult<String> {
+) -> AppResult<RemoteTextFile> {
     let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
     read_remote_text(&sftp, &path).await
 }
@@ -956,8 +962,15 @@ pub async fn db_preview_object(
 }
 
 #[tauri::command]
-pub async fn db_cancel_query(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
-    state.databases.cancel_query(&runtime_id).await
+pub async fn db_cancel_query(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    query_id: Option<String>,
+) -> AppResult<()> {
+    state
+        .databases
+        .cancel_query(&runtime_id, query_id.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -980,6 +993,11 @@ pub async fn db_tx_commit(state: State<'_, AppState>, runtime_id: String) -> App
 #[tauri::command]
 pub async fn db_tx_rollback(state: State<'_, AppState>, runtime_id: String) -> AppResult<()> {
     state.databases.tx_rollback(&runtime_id).await
+}
+
+#[tauri::command]
+pub async fn db_tx_status(state: State<'_, AppState>, runtime_id: String) -> AppResult<bool> {
+    state.databases.has_active_tx(&runtime_id).await
 }
 
 #[tauri::command]
@@ -1041,11 +1059,16 @@ pub async fn db_dump_sql(
     tables: Vec<String>,
     include_schema: bool,
     include_data: bool,
-) -> AppResult<String> {
+) -> AppResult<DbDumpResult> {
     state
         .databases
         .dump_sql(&runtime_id, &namespace, &tables, include_schema, include_data)
         .await
+}
+
+#[tauri::command]
+pub fn db_split_sqlite_statements(sql: String) -> AppResult<Vec<String>> {
+    crate::db::advanced::sqlite_split_statements_native(&sql)
 }
 
 #[tauri::command]
@@ -1062,15 +1085,29 @@ pub async fn db_redis_key_memory(
 }
 
 #[tauri::command]
+pub async fn db_redis_preview_delete_prefix(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    namespace: String,
+    literal_prefix: String,
+) -> AppResult<RedisPrefixPreview> {
+    state
+        .databases
+        .redis_preview_delete_prefix(&runtime_id, &namespace, &literal_prefix)
+        .await
+}
+
+#[tauri::command]
 pub async fn db_redis_delete_pattern(
     state: State<'_, AppState>,
     runtime_id: String,
     namespace: String,
     pattern: String,
+    literal_prefix: Option<String>,
 ) -> AppResult<u64> {
     state
         .databases
-        .redis_delete_pattern(&runtime_id, &namespace, &pattern)
+        .redis_delete_pattern(&runtime_id, &namespace, &pattern, literal_prefix.as_deref())
         .await
 }
 
@@ -1149,10 +1186,11 @@ pub async fn db_execute_query(
     runtime_id: String,
     namespace: Option<String>,
     query: String,
+    query_id: Option<String>,
 ) -> AppResult<DbQueryResult> {
     state
         .databases
-        .execute_query(&runtime_id, namespace.as_deref(), &query)
+        .execute_query(&runtime_id, namespace.as_deref(), &query, query_id.as_deref())
         .await
 }
 
@@ -1162,10 +1200,18 @@ pub async fn db_redis_get_key(
     runtime_id: String,
     namespace: String,
     key: String,
+    offset: Option<u64>,
+    limit: Option<u64>,
 ) -> AppResult<RedisKeyDetail> {
     state
         .databases
-        .redis_get_key(&runtime_id, &namespace, &key)
+        .redis_get_key(
+            &runtime_id,
+            &namespace,
+            &key,
+            offset.unwrap_or(0),
+            limit.unwrap_or(500),
+        )
         .await
 }
 
@@ -1178,10 +1224,21 @@ pub async fn db_redis_set_key(
     key_type: String,
     value: serde_json::Value,
     ttl_secs: Option<i64>,
+    preserve_ttl: Option<bool>,
+    overwrite: Option<bool>,
 ) -> AppResult<()> {
     state
         .databases
-        .redis_set_key_value(&runtime_id, &namespace, &key, &key_type, value, ttl_secs)
+        .redis_set_key_value(
+            &runtime_id,
+            &namespace,
+            &key,
+            &key_type,
+            value,
+            ttl_secs,
+            preserve_ttl.unwrap_or(false),
+            overwrite.unwrap_or(false),
+        )
         .await
 }
 
@@ -1267,10 +1324,18 @@ pub async fn db_execute_batch(
     runtime_id: String,
     namespace: Option<String>,
     statements: Vec<String>,
+    max_affected_per_statement: Option<u64>,
+    min_affected_per_statement: Option<u64>,
 ) -> AppResult<DbQueryResult> {
     state
         .databases
-        .execute_batch(&runtime_id, namespace.as_deref(), statements)
+        .execute_batch(
+            &runtime_id,
+            namespace.as_deref(),
+            statements,
+            max_affected_per_statement,
+            min_affected_per_statement,
+        )
         .await
 }
 
@@ -1463,14 +1528,33 @@ pub async fn sftp_upload_dir(
 }
 
 #[tauri::command]
+pub async fn sftp_inspect_dir_download_conflicts(
+    state: State<'_, AppState>,
+    connection_id: String,
+    remote_dir: String,
+    local_dir: String,
+) -> AppResult<DirDownloadConflictReport> {
+    let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
+    inspect_dir_download_conflicts(&sftp, &remote_dir, std::path::Path::new(&local_dir)).await
+}
+
+#[tauri::command]
 pub async fn sftp_download_dir(
     state: State<'_, AppState>,
     connection_id: String,
     remote_dir: String,
     local_dir: String,
+    conflict_strategy: Option<String>,
 ) -> AppResult<u64> {
     let sftp = state.connections.get_or_open_sftp(&connection_id).await?;
-    download_dir_recursive(&sftp, &remote_dir, std::path::Path::new(&local_dir)).await
+    let strategy = DirConflictStrategy::from_opt_str(conflict_strategy.as_deref());
+    download_dir_recursive_with_strategy(
+        &sftp,
+        &remote_dir,
+        std::path::Path::new(&local_dir),
+        strategy,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1499,6 +1583,14 @@ pub fn export_encrypted_backup_to_file(
     }
     fs::write(&target, encrypted)?;
     Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn preview_encrypted_backup(
+    content: String,
+    password: String,
+) -> AppResult<EncryptedBackupSummary> {
+    backup::preview_encrypted_backup(&content, &password)
 }
 
 #[tauri::command]
@@ -1648,4 +1740,10 @@ pub fn clear_app_lock_password(
         has_password: false,
         auto_lock_minutes: 0,
     })
+}
+
+#[tauri::command]
+pub fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
+    state.exit_confirmed.store(true, Ordering::SeqCst);
+    app.exit(0);
 }

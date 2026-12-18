@@ -7,11 +7,12 @@ pub mod ssh;
 pub mod storage;
 pub mod updater;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::commands::AppState;
 use crate::db::DbManager;
@@ -61,6 +62,7 @@ pub fn run() {
                 local_ptys,
                 transfers,
                 databases,
+                exit_confirmed: AtomicBool::new(false),
             });
 
             // Build system tray icon so user can minimize to tray without dropping active tunnels
@@ -82,7 +84,17 @@ pub fn run() {
                                 }
                             }
                             "quit" => {
-                                app_handle.exit(0);
+                                // Route tray quit through the main window's unified unsaved-changes guard (#5)
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.show();
+                                    let _ = win.unminimize();
+                                    let _ = win.set_focus();
+                                    if win.emit("app-exit-requested", ()).is_err() {
+                                        app_handle.exit(0);
+                                    }
+                                } else {
+                                    app_handle.exit(0);
+                                }
                             }
                             _ => {}
                         })
@@ -112,12 +124,22 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(state) = window.try_state::<AppState>() {
+                    if state.exit_confirmed.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if let Ok(settings) = state.store.load_settings() {
                         if settings.minimize_to_tray {
                             api.prevent_close();
                             let _ = window.hide();
+                            return;
                         }
                     }
+                    // Route real main-window close through frontend unified unsaved-changes confirmation (#5)
+                    api.prevent_close();
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    let _ = window.emit("app-exit-requested", ());
                 }
             }
         })
@@ -196,15 +218,18 @@ pub fn run() {
             commands::db_tx_begin,
             commands::db_tx_commit,
             commands::db_tx_rollback,
+            commands::db_tx_status,
             commands::db_get_table_metadata,
             commands::db_get_er_diagram,
             commands::db_list_routines,
             commands::db_get_routine_definition,
             commands::db_dump_sql,
+            commands::db_split_sqlite_statements,
             commands::db_redis_get_key,
             commands::db_redis_set_key,
             commands::db_redis_delete_key,
             commands::db_redis_key_memory,
+            commands::db_redis_preview_delete_prefix,
             commands::db_redis_delete_pattern,
             commands::db_redis_edit_collection,
             commands::db_mongo_insert_doc,
@@ -231,9 +256,11 @@ pub fn run() {
             commands::delete_ssh_key,
             commands::deploy_public_key,
             commands::sftp_upload_dir,
+            commands::sftp_inspect_dir_download_conflicts,
             commands::sftp_download_dir,
             commands::sftp_delete_remote_recursive,
             commands::export_encrypted_backup_to_file,
+            commands::preview_encrypted_backup,
             commands::import_encrypted_backup,
             commands::save_text_file,
             commands::ssh_batch_exec,
@@ -243,6 +270,7 @@ pub fn run() {
             commands::set_app_lock_password,
             commands::verify_app_lock_password,
             commands::clear_app_lock_password,
+            commands::confirm_app_exit,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nebula SSH");

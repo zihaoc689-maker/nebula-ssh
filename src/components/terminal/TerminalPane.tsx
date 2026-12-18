@@ -28,6 +28,7 @@ import {
 import { useI18n } from "../../hooks/useI18n";
 import { highlightLogOutputChunk, shellQuotePath } from "../../lib/logHighlighter";
 import { getEnvMeta } from "../../lib/safety";
+import { formatSshHostForTarget } from "../../lib/sshTargetParser";
 import { api } from "../../lib/tauri";
 import { recordTerminalSize, subscribeTerminalOutput } from "../../lib/terminalBuffer";
 import {
@@ -525,9 +526,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const handleSaveQuickSession = () => {
     const now = new Date().toISOString();
+    const formattedHost = formatSshHostForTarget(pane.host);
+    const defaultName = pane.username.trim()
+      ? `${pane.username.trim()}@${formattedHost}`
+      : formattedHost;
     openSessionModal({
       id: "",
-      name: `${pane.username}@${pane.host}`,
+      name: defaultName,
       host: pane.host,
       port: pane.port,
       username: pane.username,

@@ -26,6 +26,7 @@ interface SqlCodeEditorProps {
   value: string;
   onChange: (next: string) => void;
   onExecute: (selectedSql?: string) => void;
+  executing?: boolean;
   onSelectionChange?: (selectedSql: string) => void;
   placeholder?: string;
   fontSizePx: number;
@@ -113,6 +114,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   value,
   onChange,
   onExecute,
+  executing = false,
   onSelectionChange,
   placeholder,
   fontSizePx,
@@ -493,6 +495,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
+      if (executing) return;
       setPopupOpen(false);
       setForceOpen(false);
       const ta = e.currentTarget;
@@ -505,7 +508,7 @@ export const SqlCodeEditor: React.FC<SqlCodeEditorProps> = ({
         onExecute(value.slice(start, end).trim() || undefined);
       } else {
         // Smart cursor statement execution: run the statement enclosing the cursor
-        const stmt = extractStatementAtCursor(value, start);
+        const stmt = extractStatementAtCursor(value, start, engine);
         onExecute(stmt || undefined);
       }
       return;

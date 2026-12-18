@@ -57,6 +57,7 @@ const SettingsModalInner: React.FC<{
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setKeyManagerModalOpen = useAppStore((s) => s.setKeyManagerModalOpen);
+  const openConfirmDialog = useAppStore((s) => s.openConfirmDialog);
   const bootstrap = useAppStore((s) => s.bootstrap);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -1182,20 +1183,44 @@ const SettingsModalInner: React.FC<{
                       setBackupBusy(true);
                       try {
                         const raw = await f.text();
-                        const summary = await api.importEncryptedBackup(raw, backupPassword);
-                        await bootstrap();
-                        pushToast(
-                          "success",
-                          t("settings.backupImportSuccess", {
-                            sessions: summary.sessions,
-                            dbs: summary.dbConnections,
-                            snippets: summary.snippets,
-                          })
-                        );
-                        onClose();
+                        const preview = await api.previewEncryptedBackup(raw, backupPassword);
+                        setBackupBusy(false);
+                        openConfirmDialog({
+                          title: "确认从加密备份恢复配置？",
+                          message: `此操作将覆盖当前全部 SSH 会话、分组、数据库连接、快捷命令与应用设置（备份内含：${preview.sessions} 个会话、${preview.groups} 个会话分组、${preview.dbConnections} 个数据库连接、${preview.dbGroups} 个数据库分组、${preview.snippets} 条快捷命令）。恢复前系统会自动创建一份可回退的快照。`,
+                          confirmLabel: "确认覆盖恢复",
+                          tone: "warning",
+                          onConfirm: async () => {
+                            setBackupBusy(true);
+                            try {
+                              const summary = await api.importEncryptedBackup(raw, backupPassword);
+                              await bootstrap();
+                              pushToast(
+                                "success",
+                                t("settings.backupImportSuccess", {
+                                  sessions: summary.sessions,
+                                  dbs: summary.dbConnections,
+                                  snippets: summary.snippets,
+                                }),
+                                summary.snapshotPath
+                                  ? {
+                                      detail: `恢复前自动快照：${summary.snapshotPath}`,
+                                      actionLabel: t("sidebar.openFileLocation"),
+                                      durationMs: 9000,
+                                      onClick: () => void api.revealInFolder(summary.snapshotPath!),
+                                    }
+                                  : undefined
+                              );
+                              onClose();
+                            } catch (err) {
+                              pushToast("error", String(err));
+                            } finally {
+                              setBackupBusy(false);
+                            }
+                          },
+                        });
                       } catch (err) {
                         pushToast("error", String(err));
-                      } finally {
                         setBackupBusy(false);
                       }
                     }}

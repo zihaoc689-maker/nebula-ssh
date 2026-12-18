@@ -85,3 +85,76 @@ test("getTlsRecoveryPolicy blocks plaintext downgrade on certificate errors and 
   assert.equal(handshakeSaved.allowPermanentDisable, false);
   assert.equal(handshakeSaved.allowTemporaryRelaxedTls, false);
 });
+
+test("parseDbConnectionUri and buildQuickDbConnection preserve explicit port 80 and 443 across engines", () => {
+  const pg80 = parseDbConnectionUri("postgres://pg:secret@db.internal:80/prod");
+  assert.equal(pg80?.engine, "postgres");
+  assert.equal(pg80?.host, "db.internal");
+  assert.equal(pg80?.port, 80);
+
+  const mysql80 = parseDbConnectionUri("mysql://root:pass@127.0.0.1:80/app");
+  assert.equal(mysql80?.port, 80);
+
+  const esHttp80 = parseDbConnectionUri("http://es.internal:80");
+  assert.equal(esHttp80?.engine, "elasticsearch");
+  assert.equal(esHttp80?.port, 80);
+
+  const esHttps443 = parseDbConnectionUri("https://es.internal:443");
+  assert.equal(esHttps443?.engine, "elasticsearch");
+  assert.equal(esHttps443?.port, 443);
+  assert.equal(esHttps443?.useTls, true);
+
+  const ipv6Port80 = parseDbConnectionUri("postgres://pg@[::1]:80/app");
+  assert.equal(ipv6Port80?.host, "::1");
+  assert.equal(ipv6Port80?.port, 80);
+
+  // Omitted ports still fall back to engine defaults
+  assert.equal(parseDbConnectionUri("postgres://pg@db.internal/prod")?.port, 5432);
+  assert.equal(parseDbConnectionUri("mysql://root@db.internal/app")?.port, 3306);
+  assert.equal(parseDbConnectionUri("es://es.internal")?.port, 9200);
+
+  // Shorthand quick connect also preserves explicit :80
+  const quickPg80 = buildQuickDbConnection("pg@db.internal:80/prod", "postgres");
+  assert.equal(quickPg80.connection.port, 80);
+});
+
+test("parseDbConnectionUri and buildQuickDbConnection preserve MongoDB SRV scheme, options, and sanitize credentials", () => {
+  const rawSrv = "mongodb+srv://cluster.example.net/shop?retryWrites=true&w=majority";
+  const parsed = parseDbConnectionUri(rawSrv);
+  assert.equal(parsed?.engine, "mongodb");
+  assert.equal(parsed?.host, "cluster.example.net");
+  assert.equal(parsed?.database, "shop");
+  assert.equal(parsed?.useTls, true);
+  assert.equal(parsed?.sslMode, "required");
+  assert.equal(parsed?.connectionUri, rawSrv);
+
+  const quick = buildQuickDbConnection(rawSrv, "mongodb", { sslMode: "disabled" });
+  assert.equal(quick.connection.engine, "mongodb");
+  assert.equal(quick.connection.host, "cluster.example.net");
+  assert.equal(quick.connection.database, "shop");
+  assert.equal(quick.connection.useTls, true);
+  assert.equal(quick.connection.sslMode, "required");
+  assert.equal(quick.connection.connectionUri, rawSrv);
+
+  // Credentials in URI are extracted to username/password and stripped from stored connectionUri
+  const withAuth = buildQuickDbConnection(
+    "mongodb+srv://alice:s3cr3t@cluster.example.net/shop?retryWrites=true&authSource=admin",
+    "mongodb"
+  );
+  assert.equal(withAuth.connection.username, "alice");
+  assert.equal(withAuth.password, "s3cr3t");
+  assert.equal(withAuth.connection.authSource, "admin");
+  assert.equal(
+    withAuth.connection.connectionUri,
+    "mongodb+srv://cluster.example.net/shop?retryWrites=true&authSource=admin"
+  );
+  assert.ok(!withAuth.connection.connectionUri?.includes("s3cr3t"));
+
+  // Explicit tls=false in mongodb+srv URI is respected
+  const srvNoTls = buildQuickDbConnection(
+    "mongodb+srv://cluster.example.net/shop?tls=false&retryWrites=true",
+    "mongodb"
+  );
+  assert.equal(srvNoTls.connection.useTls, false);
+  assert.equal(srvNoTls.connection.sslMode, "disabled");
+});

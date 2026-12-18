@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use sqlx::{Executor, MySqlPool, PgPool, Row};
+use sqlx::{MySqlPool, PgPool, Row};
 use tokio::sync::Mutex;
 
 use crate::db::advanced::{mysql_table_metadata, pg_table_metadata, sqlite_table_metadata};
@@ -651,7 +651,10 @@ pub async fn mysql_locate_row(
         let count_sql = format!("SELECT COUNT(*) FROM {}", q_tbl);
         async move {
             let mut res = mysql_execute_query(pool, Some(namespace), &sql).await?;
-            if let Ok(row) = pool.fetch_one(count_sql.as_str()).await {
+            if let Ok(row) = sqlx::raw_sql(sqlx::AssertSqlSafe(count_sql))
+                .fetch_one(pool)
+                .await
+            {
                 res.total_rows = row
                     .try_get::<i64, _>(0)
                     .ok()
@@ -701,7 +704,7 @@ pub async fn mysql_locate_row(
         where_parts.join(" AND "),
         ord_sql
     );
-    let mut q = sqlx::query(&find_sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(find_sql));
     for b in &where_binds {
         q = q.bind(b);
     }
@@ -734,7 +737,7 @@ pub async fn mysql_locate_row(
     let (pred_sql, pred_binds) =
         build_preceding_predicate(SqlDialect::Mysql, &terms, &sort_vals, &col_types);
     let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, pred_sql);
-    let mut cq = sqlx::query(&count_sql);
+    let mut cq = sqlx::query(sqlx::AssertSqlSafe(count_sql));
     for (v, _) in &pred_binds {
         cq = cq.bind(value_to_bind_string(v));
     }
@@ -819,7 +822,7 @@ pub async fn pg_locate_row(
         let count_sql = format!("SELECT COUNT(*) FROM {}", q_tbl);
         async move {
             let mut res = pg_execute_query(pool, Some(namespace), &sql).await?;
-            if let Ok(row) = sqlx::query(&count_sql).fetch_one(pool).await {
+            if let Ok(row) = sqlx::query(sqlx::AssertSqlSafe(count_sql)).fetch_one(pool).await {
                 res.total_rows = row.try_get::<i64, _>(0).ok().map(|v| v.max(0) as u64);
             }
             Ok::<DbQueryResult, AppError>(res)
@@ -868,7 +871,7 @@ pub async fn pg_locate_row(
         where_parts.join(" AND "),
         ord_sql
     );
-    let mut q = sqlx::query(&find_sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(find_sql));
     for b in &where_binds {
         q = q.bind(b);
     }
@@ -899,7 +902,7 @@ pub async fn pg_locate_row(
     let (pred_sql, pred_binds) =
         build_preceding_predicate(SqlDialect::Postgres, &terms, &sort_vals, &col_types);
     let count_sql = format!("SELECT COUNT(*) FROM {} WHERE {}", q_tbl, pred_sql);
-    let mut cq = sqlx::query(&count_sql);
+    let mut cq = sqlx::query(sqlx::AssertSqlSafe(count_sql));
     for (v, _) in &pred_binds {
         cq = cq.bind(value_to_bind_string(v));
     }

@@ -128,6 +128,21 @@ pub fn export_encrypted_backup(store: &JsonStore, password: &str) -> AppResult<S
     encrypt_payload_json(&json, password)
 }
 
+pub fn preview_encrypted_backup(raw: &str, password: &str) -> AppResult<EncryptedBackupSummary> {
+    let decrypted = decrypt_payload_json(raw, password)?;
+    let payload: BackupPayload = serde_json::from_str(&decrypted)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid backup payload: {}", e)))?;
+
+    Ok(EncryptedBackupSummary {
+        sessions: payload.sessions.len(),
+        groups: payload.groups.len(),
+        db_connections: payload.db_connections.len(),
+        db_groups: payload.db_groups.len(),
+        snippets: payload.snippets.len(),
+        snapshot_path: None,
+    })
+}
+
 pub fn import_encrypted_backup(
     store: &JsonStore,
     raw: &str,
@@ -137,11 +152,14 @@ pub fn import_encrypted_backup(
     let payload: BackupPayload = serde_json::from_str(&decrypted)
         .map_err(|e| AppError::InvalidInput(format!("Invalid backup payload: {}", e)))?;
 
-    store.save_sessions_and_groups(&payload.groups, &payload.sessions)?;
-    store.save_db_groups(&payload.db_groups)?;
-    store.save_db_connections(&payload.db_connections)?;
-    store.save_snippets(&payload.snippets)?;
-    store.save_settings(&payload.settings)?;
+    let snapshot_dir = store.restore_all_configs_atomically(
+        &payload.groups,
+        &payload.sessions,
+        &payload.db_groups,
+        &payload.db_connections,
+        &payload.snippets,
+        &payload.settings,
+    )?;
 
     Ok(EncryptedBackupSummary {
         sessions: payload.sessions.len(),
@@ -149,6 +167,7 @@ pub fn import_encrypted_backup(
         db_connections: payload.db_connections.len(),
         db_groups: payload.db_groups.len(),
         snippets: payload.snippets.len(),
+        snapshot_path: Some(snapshot_dir.to_string_lossy().to_string()),
     })
 }
 
@@ -168,5 +187,145 @@ mod tests {
 
         let err = decrypt_payload_json(&encrypted, "wrong-pass");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn atomic_backup_restore_rolls_back_all_configs_when_third_file_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "nebula_backup_rollback_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = JsonStore::new(dir.clone()).unwrap();
+
+        let orig_group = SessionGroup {
+            id: "g-orig".into(),
+            name: "Original Group".into(),
+            parent_id: None,
+            sort_order: 0,
+            collapsed: false,
+        };
+        let orig_db_group = DbGroup {
+            id: "dbg-orig".into(),
+            name: "Orig DB Group".into(),
+            parent_id: None,
+            sort_order: 0,
+            collapsed: false,
+        };
+        let mut orig_settings = AppSettings::default();
+        orig_settings.theme = "nord-dark".into();
+        store.save_sessions_and_groups(&[orig_group.clone()], &[]).unwrap();
+        store.save_db_groups(&[orig_db_group.clone()]).unwrap();
+        store.save_db_connections(&[]).unwrap();
+        store.save_snippets(&[]).unwrap();
+        store.save_settings(&orig_settings).unwrap();
+
+        let new_group = SessionGroup {
+            id: "g-new".into(),
+            name: "Replaced Group".into(),
+            parent_id: None,
+            sort_order: 0,
+            collapsed: false,
+        };
+        let mut new_settings = AppSettings::default();
+        new_settings.theme = "github-light".into();
+
+        // Fail on the 3rd file (idx == 2, databases.json) after sessions.json and db_groups.json were replaced
+        let res = store.restore_all_configs_atomically_with(
+            &[new_group],
+            &[],
+            &[],
+            &[],
+            &[],
+            &new_settings,
+            |tmp, dest, idx| {
+                if idx == 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "simulated disk full on 3rd file",
+                    ));
+                }
+                std::fs::rename(tmp, dest)
+            },
+        );
+        assert!(res.is_err());
+
+        // Verify EVERY original config file was cleanly rolled back
+        let (loaded_groups, _) = store.load_sessions_and_groups().unwrap();
+        assert_eq!(loaded_groups.len(), 1);
+        assert_eq!(loaded_groups[0].id, "g-orig");
+        let loaded_db_groups = store.load_db_groups().unwrap();
+        assert_eq!(loaded_db_groups.len(), 1);
+        assert_eq!(loaded_db_groups[0].id, "dbg-orig");
+        let loaded_settings = store.load_settings().unwrap();
+        assert_eq!(loaded_settings.theme, "nord-dark");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_backup_restore_reports_rollback_failure_and_preserves_snapshot_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "nebula_backup_rb_fail_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = JsonStore::new(dir.clone()).unwrap();
+
+        let orig_group = SessionGroup {
+            id: "g-orig".into(),
+            name: "Original Group".into(),
+            parent_id: None,
+            sort_order: 0,
+            collapsed: false,
+        };
+        store.save_sessions_and_groups(&[orig_group], &[]).unwrap();
+        store.save_db_groups(&[]).unwrap();
+        store.save_db_connections(&[]).unwrap();
+        store.save_snippets(&[]).unwrap();
+        store.save_settings(&AppSettings::default()).unwrap();
+
+        let err = store
+            .restore_all_configs_atomically_with_hooks(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &AppSettings::default(),
+                |tmp, dest, idx| {
+                    if idx == 2 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "simulated write failure on databases.json",
+                        ));
+                    }
+                    std::fs::rename(tmp, dest)
+                },
+                |_snapshot_file, target, _had_orig| {
+                    if target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n == "db_groups.json")
+                        .unwrap_or(false)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated rollback copy denied",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("restore must fail");
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("original configuration restored"),
+            "must NOT falsely claim original config restored when rollback failed: {}",
+            msg
+        );
+        assert!(msg.contains("db_groups.json"), "must name failed rollback file: {}", msg);
+        assert!(msg.contains("pre-restore-"), "must report exact snapshot path: {}", msg);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

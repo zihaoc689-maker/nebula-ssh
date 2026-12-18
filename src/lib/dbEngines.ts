@@ -5,6 +5,7 @@ export interface DbEngineMeta {
   name: string;
   shortName: string;
   category: "sql" | "nosql";
+  supportsTransactions: boolean;
   defaultPort: number;
   defaultUser: string;
   defaultDb: string;
@@ -18,6 +19,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "MySQL",
     shortName: "MySQL",
     category: "sql",
+    supportsTransactions: true,
     defaultPort: 3306,
     defaultUser: "root",
     defaultDb: "",
@@ -29,6 +31,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "MariaDB",
     shortName: "Maria",
     category: "sql",
+    supportsTransactions: true,
     defaultPort: 3306,
     defaultUser: "root",
     defaultDb: "",
@@ -40,6 +43,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "PostgreSQL",
     shortName: "PG",
     category: "sql",
+    supportsTransactions: true,
     defaultPort: 5432,
     defaultUser: "postgres",
     defaultDb: "postgres",
@@ -51,6 +55,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "SQLite",
     shortName: "SQLite",
     category: "sql",
+    supportsTransactions: true,
     defaultPort: 0,
     defaultUser: "",
     defaultDb: "main",
@@ -62,6 +67,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "ClickHouse",
     shortName: "CH",
     category: "sql",
+    supportsTransactions: false,
     defaultPort: 8123,
     defaultUser: "default",
     defaultDb: "default",
@@ -73,6 +79,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "Redis",
     shortName: "Redis",
     category: "nosql",
+    supportsTransactions: false,
     defaultPort: 6379,
     defaultUser: "",
     defaultDb: "",
@@ -84,6 +91,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "MongoDB",
     shortName: "Mongo",
     category: "nosql",
+    supportsTransactions: false,
     defaultPort: 27017,
     defaultUser: "",
     defaultDb: "admin",
@@ -95,6 +103,7 @@ export const DB_ENGINES: DbEngineMeta[] = [
     name: "Elasticsearch",
     shortName: "ES",
     category: "nosql",
+    supportsTransactions: false,
     defaultPort: 9200,
     defaultUser: "elastic",
     defaultDb: "",
@@ -111,6 +120,10 @@ export function isSqlEngine(engine: DbEngine): boolean {
   return getDbEngineMeta(engine).category === "sql";
 }
 
+export function engineSupportsTransactions(engine: DbEngine): boolean {
+  return getDbEngineMeta(engine).supportsTransactions;
+}
+
 export interface ParsedDbUri {
   engine?: DbEngine;
   host?: string;
@@ -118,10 +131,73 @@ export interface ParsedDbUri {
   username?: string;
   password?: string;
   database?: string;
+  authSource?: string;
+  connectionUri?: string;
   useTls?: boolean;
   sslMode?: DbSslMode;
   redisDb?: number;
   filePath?: string;
+}
+
+function extractRawUriAuthority(rawUri: string): {
+  scheme: string;
+  authority: string;
+  hostPort: string;
+  primaryHostPort: string;
+  explicitPort?: number;
+  pathAndQuery: string;
+  isMultiHost: boolean;
+} | null {
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(rawUri);
+  if (!m) return null;
+  const scheme = m[1]!.toLowerCase();
+  const rest = m[2]!;
+  let authEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === "/" || ch === "?" || ch === "#") {
+      authEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authEnd);
+  const pathAndQuery = rest.slice(authEnd);
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  const isMultiHost = hostPort.includes(",");
+  const primaryHostPort = (isMultiHost ? hostPort.split(",")[0]! : hostPort).trim();
+
+  let explicitPort: number | undefined;
+  if (primaryHostPort.startsWith("[")) {
+    const closeIdx = primaryHostPort.indexOf("]");
+    if (closeIdx >= 0) {
+      const afterBracket = primaryHostPort.slice(closeIdx + 1);
+      const pm = /^:(\d+)$/.exec(afterBracket);
+      if (pm) {
+        const n = Number(pm[1]);
+        if (Number.isInteger(n) && n >= 1 && n <= 65535) explicitPort = n;
+      }
+    }
+  } else {
+    const lastColon = primaryHostPort.lastIndexOf(":");
+    if (lastColon > 0 && primaryHostPort.indexOf(":") === lastColon) {
+      const portText = primaryHostPort.slice(lastColon + 1);
+      if (/^\d+$/.test(portText)) {
+        const n = Number(portText);
+        if (Number.isInteger(n) && n >= 1 && n <= 65535) explicitPort = n;
+      }
+    }
+  }
+
+  return {
+    scheme,
+    authority,
+    hostPort,
+    primaryHostPort,
+    explicitPort,
+    pathAndQuery,
+    isMultiHost,
+  };
 }
 
 function parseSslModeQuery(params: URLSearchParams): { sslMode?: DbSslMode; useTls?: boolean } {
@@ -210,22 +286,46 @@ export function parseDbConnectionUri(raw: string): ParsedDbUri | null {
   if (!engine) return null;
 
   try {
-    const normalized = input.replace(/^[a-zA-Z0-9+.-]+:\/\//, "http://");
+    const rawAuth = extractRawUriAuthority(input);
+    if (!rawAuth) return null;
+    const atIdx = rawAuth.authority.lastIndexOf("@");
+    const userInfoPart = atIdx >= 0 ? `${rawAuth.authority.slice(0, atIdx)}@` : "";
+    const normalized = `http://${userInfoPart}${rawAuth.primaryHostPort}${rawAuth.pathAndQuery}`;
     const u = new URL(normalized);
     const pathClean = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
     const parsedSsl = parseSslModeQuery(u.searchParams);
     const resolvedUseTls = parsedSsl.useTls !== undefined ? parsedSsl.useTls : useTls;
     const resolvedSslMode: DbSslMode | undefined =
       parsedSsl.sslMode ?? (useTls ? "required" : undefined);
+    const resolvedPort =
+      rawAuth.explicitPort !== undefined
+        ? rawAuth.explicitPort
+        : u.port
+          ? Number(u.port)
+          : engine
+            ? getDbEngineMeta(engine).defaultPort
+            : undefined;
+    const hostClean = u.hostname ? u.hostname.replace(/^\[|\]$/g, "") : undefined;
     const res: ParsedDbUri = {
       engine,
-      host: u.hostname || undefined,
-      port: u.port ? Number(u.port) : engine ? getDbEngineMeta(engine).defaultPort : undefined,
+      host: hostClean,
+      port: resolvedPort,
       username: u.username ? decodeURIComponent(u.username) : undefined,
       password: u.password ? decodeURIComponent(u.password) : undefined,
       useTls: parsedSsl.useTls !== undefined || useTls ? resolvedUseTls : undefined,
       sslMode: resolvedSslMode,
     };
+    if (engine === "mongodb") {
+      const authSource = u.searchParams.get("authSource")?.trim();
+      if (authSource) res.authSource = authSource;
+      const isSrv = rawAuth.scheme === "mongodb+srv";
+      const hasQuery = Boolean(u.search);
+      if (isSrv || hasQuery || rawAuth.isMultiHost) {
+        const canonicalScheme = isSrv ? "mongodb+srv" : "mongodb";
+        // Strip embedded credentials so plaintext passwords never travel inside connectionUri
+        res.connectionUri = `${canonicalScheme}://${rawAuth.hostPort}${rawAuth.pathAndQuery}`;
+      }
+    }
     if (engine === "redis" && pathClean) {
       const idx = Number(pathClean);
       if (Number.isFinite(idx)) res.redisDb = idx;
@@ -257,6 +357,8 @@ export function buildQuickDbConnection(
   let useTls = sslMode !== "disabled";
   let redisDb = 0;
   let filePath: string | null = null;
+  let authSource: string | null = null;
+  let connectionUri: string | null = null;
 
   if (engine === "sqlite") {
     filePath = uriParsed?.filePath ?? input.replace(/^sqlite:\/\//i, "").trim();
@@ -272,6 +374,8 @@ export function buildQuickDbConnection(
     if (uriParsed.username !== undefined) username = uriParsed.username;
     if (uriParsed.password !== undefined) password = uriParsed.password;
     if (uriParsed.database !== undefined) database = uriParsed.database;
+    if (uriParsed.authSource !== undefined) authSource = uriParsed.authSource;
+    if (uriParsed.connectionUri !== undefined) connectionUri = uriParsed.connectionUri;
     if (uriParsed.sslMode !== undefined) {
       sslMode = uriParsed.sslMode;
       useTls = sslMode !== "disabled";
@@ -290,6 +394,10 @@ export function buildQuickDbConnection(
       if (parsedShorthand.username !== undefined) username = parsedShorthand.username;
       if (parsedShorthand.password !== undefined) password = parsedShorthand.password;
       if (parsedShorthand.database !== undefined) database = parsedShorthand.database;
+      if (parsedShorthand.authSource !== undefined) authSource = parsedShorthand.authSource;
+      if (parsedShorthand.connectionUri !== undefined) {
+        connectionUri = parsedShorthand.connectionUri;
+      }
       if (parsedShorthand.sslMode !== undefined) {
         sslMode = parsedShorthand.sslMode;
         useTls = sslMode !== "disabled";
@@ -304,10 +412,13 @@ export function buildQuickDbConnection(
   }
 
   const shortFile = filePath ? filePath.split(/[\\/]/).pop() || filePath : "";
+  const isMongoSrv = Boolean(connectionUri?.startsWith("mongodb+srv://"));
   const displayName =
     engine === "sqlite"
       ? `SQLite (${shortFile || "memory"})`
-      : `${meta.name} (${host}:${port}${database ? `/${database}` : ""})`;
+      : isMongoSrv
+        ? `${meta.name} (${host}${database ? `/${database}` : ""})`
+        : `${meta.name} (${host}:${port}${database ? `/${database}` : ""})`;
 
   const nowIso = new Date().toISOString();
   const connection: DbConnection = {
@@ -323,6 +434,8 @@ export function buildQuickDbConnection(
     hasPassword: Boolean(password),
     filePath,
     redisDb,
+    authSource,
+    connectionUri,
     sortOrder: 0,
     createdAt: nowIso,
     updatedAt: nowIso,

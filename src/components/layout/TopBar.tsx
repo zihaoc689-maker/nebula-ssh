@@ -244,7 +244,11 @@ export const TopBar: React.FC = () => {
 
   const handleClose = () => {
     if (!isTauriRuntime()) return;
-    void getCurrentWindow().close().catch(() => {});
+    if (useAppStore.getState().settings.minimizeToTray) {
+      void getCurrentWindow().close().catch(() => {});
+      return;
+    }
+    void useAppStore.getState().requestAppExit();
   };
 
   return (

@@ -97,8 +97,9 @@ const DatabaseModalInner: React.FC<{
   const [useTls, setUseTls] = useState(initialSslMode !== "disabled");
   const [redisDb, setRedisDb] = useState(String(editing?.redisDb ?? 0));
   const [authSource, setAuthSource] = useState(editing?.authSource ?? "");
+  const [connectionUri, setConnectionUri] = useState(editing?.connectionUri ?? "");
   const [notes, setNotes] = useState(editing?.notes ?? "");
-  const [uriInput, setUriInput] = useState("");
+  const [uriInput, setUriInput] = useState(editing?.connectionUri ?? "");
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -112,6 +113,7 @@ const DatabaseModalInner: React.FC<{
     const prevMeta = getDbEngineMeta(engine);
     const nextMeta = getDbEngineMeta(next);
     setEngine(next);
+    if (next !== "mongodb") setConnectionUri("");
     setTestResult(null);
     if (!editing || Number(port) === prevMeta.defaultPort) {
       setPort(String(nextMeta.defaultPort));
@@ -143,6 +145,8 @@ const DatabaseModalInner: React.FC<{
       setClearPassword(false);
     }
     if (parsed.database !== undefined) setDatabase(parsed.database);
+    if (parsed.authSource !== undefined) setAuthSource(parsed.authSource);
+    setConnectionUri(parsed.connectionUri ?? "");
     if (parsed.filePath !== undefined) setFilePath(parsed.filePath);
     if (parsed.sslMode !== undefined) {
       setSslMode(parsed.sslMode);
@@ -182,6 +186,7 @@ const DatabaseModalInner: React.FC<{
       sslMode: resolvedSslMode,
       redisDb: Math.max(0, Number(redisDb) || 0),
       authSource: engine === "mongodb" ? authSource.trim() || null : null,
+      connectionUri: engine === "mongodb" ? connectionUri.trim() || null : null,
       groupId: groupId || null,
       sshTunnelSessionId: engine === "sqlite" ? null : sshTunnelSessionId || null,
       environment: environment || null,
@@ -392,7 +397,10 @@ const DatabaseModalInner: React.FC<{
                   required
                   type="text"
                   value={host}
-                  onChange={(e) => setHost(e.target.value)}
+                  onChange={(e) => {
+                    setHost(e.target.value);
+                    if (connectionUri) setConnectionUri("");
+                  }}
                   placeholder="127.0.0.1"
                   className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
                 />
@@ -402,7 +410,10 @@ const DatabaseModalInner: React.FC<{
                 <input
                   type="number"
                   value={port}
-                  onChange={(e) => setPort(e.target.value)}
+                  onChange={(e) => {
+                    setPort(e.target.value);
+                    if (connectionUri) setConnectionUri("");
+                  }}
                   className="w-full rounded-sm border border-border bg-app px-2.5 py-1.5 font-mono text-text-primary"
                 />
               </label>

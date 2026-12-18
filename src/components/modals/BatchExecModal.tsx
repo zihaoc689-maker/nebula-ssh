@@ -14,10 +14,15 @@ import {
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import {
+  formatBatchExecReportMarkdown,
+  formatTruncationNotice,
+  resolveBatchResultStatus,
+  type BatchExecRunSnapshot,
+} from "../../lib/batchExecReport";
 import { detectDangerousSshCommand, getEnvMeta } from "../../lib/safety";
 import { api } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
-import type { BatchExecResult } from "../../types";
 import { AnimatedModal } from "./AnimatedModal";
 
 interface BatchExecModalProps {
@@ -38,8 +43,9 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
   const [command, setCommand] = useState("uptime && df -h /");
   const [timeoutSecs, setTimeoutSecs] = useState(30);
   const [running, setRunning] = useState(false);
-  const [results, setResults] = useState<BatchExecResult[]>([]);
+  const [runSnapshot, setRunSnapshot] = useState<BatchExecRunSnapshot | null>(null);
   const [resultFilter, setResultFilter] = useState<"all" | "ok" | "fail">("all");
+  const results = runSnapshot?.results ?? [];
 
   const sshSnippets = useMemo(
     () => snippets.filter((sn) => !sn.sessionId?.startsWith("db:")),
@@ -75,12 +81,30 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
   };
 
   const executeNow = async () => {
+    const executedCommand = command.trim();
+    const targetSessionIds = [...selectedIds];
+    const targetLabels = targetSessionIds.map((id) => {
+      const s = sessions.find((x) => x.id === id);
+      return s ? `${s.name} (${s.username}@${s.host}:${s.port})` : id;
+    });
+    const runTimeoutSecs = timeoutSecs;
+    const startedAt = new Date().toISOString();
+
     setRunning(true);
-    setResults([]);
+    setRunSnapshot(null);
     try {
-      const res = await api.sshBatchExec(selectedIds, command.trim(), timeoutSecs);
-      setResults(res);
-      const okCount = res.filter((r) => r.ok).length;
+      const res = await api.sshBatchExec(targetSessionIds, executedCommand, runTimeoutSecs);
+      const finishedAt = new Date().toISOString();
+      setRunSnapshot({
+        command: executedCommand,
+        targetSessionIds,
+        targetLabels,
+        timeoutSecs: runTimeoutSecs,
+        startedAt,
+        finishedAt,
+        results: res,
+      });
+      const okCount = res.filter((r) => resolveBatchResultStatus(r) === "ok").length;
       const failCount = res.length - okCount;
       pushToast(
         failCount > 0 ? "warning" : "success",
@@ -111,43 +135,27 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
   };
 
   const filteredResults = useMemo(() => {
-    if (resultFilter === "ok") return results.filter((r) => r.ok);
-    if (resultFilter === "fail") return results.filter((r) => !r.ok);
+    if (resultFilter === "ok") {
+      return results.filter((r) => resolveBatchResultStatus(r) === "ok");
+    }
+    if (resultFilter === "fail") {
+      return results.filter((r) => resolveBatchResultStatus(r) !== "ok");
+    }
     return results;
   }, [results, resultFilter]);
 
-  const okCount = results.filter((r) => r.ok).length;
+  const okCount = results.filter((r) => resolveBatchResultStatus(r) === "ok").length;
   const failCount = results.length - okCount;
+  const commandEditedSinceRun =
+    runSnapshot !== null && command.trim() !== runSnapshot.command;
 
   const handleExportReport = async () => {
-    if (results.length === 0) return;
-    const lines: string[] = [
-      `# Nebula SSH Batch Inspection Report`,
-      ``,
-      `- **Time**: ${new Date().toLocaleString()}`,
-      `- **Command**: \`${command.trim()}\``,
-      `- **Summary**: Total ${results.length} | Succeeded ${okCount} | Failed ${failCount}`,
-      ``,
-    ];
-    for (const r of results) {
-      lines.push(`## ${r.sessionName} (${r.host})`);
-      lines.push(
-        `- Status: **${r.ok ? "OK" : "FAILED"}** | Exit Code: \`${r.exitCode ?? "-"}\` | Duration: ${r.durationMs} ms`
-      );
-      if (r.error) lines.push(`- Error: ${r.error}`);
-      if (r.stdout.trim()) {
-        lines.push("", "```text", r.stdout.trimEnd(), "```");
-      }
-      if (r.stderr.trim()) {
-        lines.push("", "**stderr:**", "```text", r.stderr.trimEnd(), "```");
-      }
-      lines.push("");
-    }
-    const content = lines.join("\n");
+    if (!runSnapshot || runSnapshot.results.length === 0) return;
+    const content = formatBatchExecReportMarkdown(runSnapshot);
     try {
       const savePath = await api.pickSavePath(
         t("batch.exportReport"),
-        `batch-report-${new Date().toISOString().slice(0, 10)}.md`
+        `batch-report-${runSnapshot.startedAt.slice(0, 10)}.md`
       );
       if (savePath) {
         await api.saveTextFile(savePath, content);
@@ -357,9 +365,9 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
             </div>
 
             {/* Results Filter & Export Bar */}
-            {results.length > 0 && (
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-sidebar px-3 py-1.5">
-                <div className="flex items-center gap-1.5">
+            {results.length > 0 && runSnapshot && (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-sidebar px-3 py-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
                       ["all", `${t("common.all")} (${results.length})`],
@@ -380,6 +388,14 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                       {label}
                     </button>
                   ))}
+                  {commandEditedSinceRun && (
+                    <span
+                      title={`上次执行命令：${runSnapshot.command}`}
+                      className="rounded-sm bg-warning/15 px-1.5 py-0.5 text-[10.5px] text-warning"
+                    >
+                      命令已修改（结果与报告对应上次执行）
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -405,17 +421,26 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                   <span>{t("batch.emptyHint")}</span>
                 </div>
               ) : (
-                filteredResults.map((r) => (
+                filteredResults.map((r) => {
+                  const status = resolveBatchResultStatus(r);
+                  const truncNote = formatTruncationNotice(r);
+                  return (
                   <div
                     key={r.sessionId}
                     className={`overflow-hidden rounded-md border ${
-                      r.ok ? "border-border bg-app/70" : "border-error/40 bg-error/5"
+                      status === "ok"
+                        ? "border-border bg-app/70"
+                        : status === "unknown"
+                          ? "border-warning/50 bg-warning/5"
+                          : "border-error/40 bg-error/5"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-sidebar/80 px-3 py-1.5">
                       <div className="flex min-w-0 items-center gap-2">
-                        {r.ok ? (
+                        {status === "ok" ? (
                           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
+                        ) : status === "unknown" ? (
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" />
                         ) : (
                           <XCircle className="h-3.5 w-3.5 shrink-0 text-error" />
                         )}
@@ -427,6 +452,16 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px]">
+                        {status === "unknown" && (
+                          <span className="rounded-sm bg-warning/20 px-1.5 py-0.5 text-warning">
+                            结果未知
+                          </span>
+                        )}
+                        {r.exitSignal && (
+                          <span className="rounded-sm bg-error/15 px-1.5 py-0.5 text-error">
+                            signal {r.exitSignal}
+                          </span>
+                        )}
                         {r.exitCode !== undefined && r.exitCode !== null && (
                           <span
                             className={`rounded-sm px-1.5 py-0.5 ${
@@ -436,6 +471,14 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                             }`}
                           >
                             exit {r.exitCode}
+                          </span>
+                        )}
+                        {truncNote && (
+                          <span
+                            title={truncNote}
+                            className="rounded-sm bg-warning/20 px-1.5 py-0.5 text-warning"
+                          >
+                            已截断
                           </span>
                         )}
                         <span className="text-text-muted">{r.durationMs} ms</span>
@@ -456,9 +499,19 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                     </div>
                     <div className="select-text space-y-1.5 p-2.5 font-mono text-[11.5px]">
                       {r.error && (
-                        <div className="flex items-center gap-1.5 text-error">
+                        <div
+                          className={`flex items-center gap-1.5 ${
+                            status === "unknown" ? "text-warning" : "text-error"
+                          }`}
+                        >
                           <AlertTriangle className="h-3 w-3 shrink-0" />
                           <span>{r.error}</span>
+                        </div>
+                      )}
+                      {truncNote && (
+                        <div className="flex items-center gap-1.5 rounded-sm bg-warning/10 px-2 py-1 text-[11px] text-warning">
+                          <AlertTriangle className="h-3 w-3 shrink-0" />
+                          <span>{truncNote}</span>
                         </div>
                       )}
                       {r.stdout && (
@@ -476,7 +529,8 @@ export const BatchExecModal: React.FC<BatchExecModalProps> = ({ open, onClose })
                       )}
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

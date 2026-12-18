@@ -399,6 +399,7 @@ export interface DbConnection {
   sslMode?: DbSslMode | null;
   redisDb: number;
   authSource?: string | null;
+  connectionUri?: string | null;
   groupId?: string | null;
   sshTunnelSessionId?: string | null;
   environment?: EnvTag | null;
@@ -517,6 +518,18 @@ export interface DbRoutineItem {
   definition?: string | null;
 }
 
+export interface DbDumpTableStat {
+  table: string;
+  rowsExported: number;
+  schemaExported: boolean;
+}
+
+export interface DbDumpResult {
+  sql: string;
+  tableStats: DbDumpTableStat[];
+  totalRows: number;
+}
+
 export interface MongoIndexInfo {
   name: string;
   keysJson: string;
@@ -529,6 +542,17 @@ export interface RedisKeyDetail {
   ttlSecs: number;
   value: unknown;
   sizeHint?: number | null;
+  totalItems?: number | null;
+  offset?: number;
+  limit?: number;
+  truncated?: boolean;
+}
+
+export interface RedisPrefixPreview {
+  prefix: string;
+  count: number;
+  sampleKeys: string[];
+  capped: boolean;
 }
 
 export interface DatabaseTabModel {
@@ -538,8 +562,10 @@ export interface DatabaseTabModel {
   engine: DbEngine;
   host: string;
   port: number;
+  username?: string;
   database: string;
   filePath?: string | null;
+  draftSlot?: number;
   sshTunnelSessionId?: string | null;
   environment?: EnvTag | null;
   state: "connecting" | "connected" | "error" | "disconnected";
@@ -547,6 +573,7 @@ export interface DatabaseTabModel {
   errorMessage?: string | null;
   tlsInfo?: DbTlsInfo | null;
   tlsErrorKind?: DbTlsErrorKind | null;
+  txActive?: boolean;
   namespaces: DbNamespace[];
 }
 
@@ -617,6 +644,20 @@ export interface EncryptedBackupSummary {
   dbConnections: number;
   dbGroups: number;
   snippets: number;
+  snapshotPath?: string | null;
+}
+
+export interface DirDownloadConflict {
+  remotePath: string;
+  localPath: string;
+  kind: "case_collision" | "type_mismatch" | "existing" | string;
+  isDir: boolean;
+}
+
+export interface DirDownloadConflictReport {
+  conflicts: DirDownloadConflict[];
+  totalFiles: number;
+  totalDirs: number;
 }
 
 export interface BatchExecResult {
@@ -624,9 +665,16 @@ export interface BatchExecResult {
   sessionName: string;
   host: string;
   ok: boolean;
+  /** "ok" | "failed" | "unknown" (#6) */
+  status?: "ok" | "failed" | "unknown" | string;
   exitCode?: number | null;
+  exitSignal?: string | null;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  stdoutDroppedBytes?: number;
+  stderrDroppedBytes?: number;
   durationMs: number;
   error?: string | null;
 }
@@ -700,11 +748,27 @@ export interface PendingDbQuery {
   seq: number;
 }
 
+export interface RemoteTextFile {
+  content: string;
+  truncated: boolean;
+  invalidUtf8: boolean;
+  readOnly: boolean;
+  sizeBytes: number;
+  maxBytes: number;
+  reason?: string | null;
+}
+
 export interface RemoteEditorState {
   connectionId: string;
   remotePath: string;
   fileName: string;
   content: string;
+  readOnly?: boolean;
+  truncated?: boolean;
+  invalidUtf8?: boolean;
+  sizeBytes?: number;
+  maxBytes?: number;
+  readOnlyReason?: string | null;
 }
 
 export interface ChmodModalState {
@@ -714,12 +778,24 @@ export interface ChmodModalState {
   currentMode: number;
 }
 
+export interface ConfirmDialogPrompt {
+  label: string;
+  placeholder?: string;
+  type?: "text" | "password";
+  defaultValue?: string;
+  required?: boolean;
+}
+
 export interface ConfirmDialogState {
   title: string;
   message: string;
   detail?: string;
+  prompt?: ConfirmDialogPrompt;
   confirmLabel?: string;
   cancelLabel?: string;
+  secondaryLabel?: string;
+  secondaryTone?: "danger" | "warning" | "neutral";
   tone?: "danger" | "warning" | "info";
-  onConfirm: () => void | Promise<void>;
+  onConfirm: (promptValue?: string) => void | boolean | Promise<void | boolean>;
+  onSecondary?: () => void | boolean | Promise<void | boolean>;
 }

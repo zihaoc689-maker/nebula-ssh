@@ -22,6 +22,28 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../hooks/useI18n";
+import {
+  analyzeTransferBatchConflicts,
+  generateUniqueTransferName,
+  isCaseInsensitiveLocalPath,
+  normalizeTransferTargetKey,
+  resolveTransferBatchWithStrategy,
+} from "../../lib/sftpConflict";
+import {
+  canOperateOnRemoteEntry,
+  canStartLocalDownload,
+  createAsyncListenerBinding,
+  shouldAcceptLocalListing,
+  shouldAcceptRemoteListing,
+  shouldRunDeferredRefresh,
+  shouldRunLocalDeferredRefresh,
+} from "../../lib/sftpGuard";
+import {
+  joinLocalPath,
+  joinRemotePath,
+  parentLocalPath,
+  parentRemotePath,
+} from "../../lib/sftpPaths";
 import { formatBytes, formatOctal } from "../../lib/shortcuts";
 import { api, isTauriRuntime } from "../../lib/tauri";
 import { useAppStore } from "../../store/useAppStore";
@@ -48,31 +70,6 @@ function saveSftpBookmarks(paths: string[]) {
   }
 }
 
-function joinLocalPath(base: string, name: string): string {
-  const sep = base.includes("\\") ? "\\" : "/";
-  return base.endsWith(sep) ? `${base}${name}` : `${base}${sep}${name}`;
-}
-
-function parentLocalPath(path: string): string {
-  const normalized = path.replace(/[\\/]+$/, "");
-  const sepIdx = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
-  if (sepIdx <= 0) return path;
-  const parent = normalized.slice(0, sepIdx);
-  return parent.endsWith(":") ? `${parent}\\` : parent;
-}
-
-function joinRemotePath(base: string, name: string): string {
-  if (base === "/") return `/${name}`;
-  return `${base.replace(/\/+$/, "")}/${name}`;
-}
-
-function parentRemotePath(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return trimmed.slice(0, idx);
-}
-
 export const SftpPanel: React.FC = () => {
   const { t } = useI18n();
   const activePane = useAppStore((s) => {
@@ -81,6 +78,8 @@ export const SftpPanel: React.FC = () => {
     return tab.panes.find((p) => p.id === tab.activePaneId) ?? tab.panes[0] ?? null;
   });
   const transfers = useAppStore((s) => s.transfers);
+  const transfersRef = useRef(transfers);
+  transfersRef.current = transfers;
   const sftpFollowTerminal = useAppStore((s) => s.sftpFollowTerminal);
   const setSftpFollowTerminal = useAppStore((s) => s.setSftpFollowTerminal);
   const setRemoteEditor = useAppStore((s) => s.setRemoteEditor);
@@ -96,15 +95,36 @@ export const SftpPanel: React.FC = () => {
   const [localPath, setLocalPath] = useState("");
   const [localPathInput, setLocalPathInput] = useState("");
   const [localEntries, setLocalEntries] = useState<SftpEntry[]>([]);
+  const [loadingLocal, setLoadingLocal] = useState(true);
+  const [localLoadError, setLocalLoadError] = useState<string | null>(null);
+  const localPathRef = useRef<string>("");
+  localPathRef.current = localPath;
+  const loadingLocalRef = useRef<boolean>(true);
+  loadingLocalRef.current = loadingLocal;
+  const localLoadErrorRef = useRef<string | null>(null);
+  localLoadErrorRef.current = localLoadError;
+  const pendingLocalNavPathRef = useRef<string | null>(null);
+  const localReqSeqRef = useRef(0);
+  const completedTransferIdsRef = useRef<Set<string>>(new Set());
   const [remotePath, setRemotePath] = useState(".");
   const [remotePathInput, setRemotePathInput] = useState("");
   const [remoteEntries, setRemoteEntries] = useState<SftpEntry[]>([]);
+  const [remoteLoadedConnId, setRemoteLoadedConnId] = useState<string | null>(null);
+  const remoteEntriesRef = useRef<SftpEntry[]>([]);
+  remoteEntriesRef.current = remoteEntries;
+  const remotePathRef = useRef<string>(".");
+  remotePathRef.current = remotePath;
+  const pendingRemoteNavRef = useRef<{ connId: string; path: string } | null>(null);
+  const remoteLoadedConnIdRef = useRef<string | null>(null);
+  remoteLoadedConnIdRef.current = remoteLoadedConnId;
   const remoteHomeByConnRef = useRef<Record<string, string>>({});
   const lastLoadedRef = useRef<{ connId: string | null; path: string | null }>({
     connId: null,
     path: null,
   });
   const reqSeqRef = useRef(0);
+  const remoteRefreshTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const localRefreshTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -118,73 +138,299 @@ export const SftpPanel: React.FC = () => {
   const isSshPane = Boolean(activePane && !activePane.isLocal);
   const connId = isSshPane ? activePane!.connectionId : null;
   const isConnected = isSshPane && activePane!.state === "connected";
+  const activeConnIdRef = useRef<string | null>(connId);
+  activeConnIdRef.current = connId;
+  const isConnectedRef = useRef<boolean>(isConnected);
+  isConnectedRef.current = isConnected;
+
+  const clearRemoteRefreshTimers = useCallback(() => {
+    for (const timer of remoteRefreshTimersRef.current) {
+      clearTimeout(timer);
+    }
+    remoteRefreshTimersRef.current.clear();
+  }, []);
+
+  const clearLocalRefreshTimers = useCallback(() => {
+    for (const timer of localRefreshTimersRef.current) {
+      clearTimeout(timer);
+    }
+    localRefreshTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearRemoteRefreshTimers();
+      clearLocalRefreshTimers();
+    };
+  }, [clearRemoteRefreshTimers, clearLocalRefreshTimers]);
 
   const loadLocal = useCallback(
-    async (targetPath?: string) => {
+    async (targetPath?: string, expectedActiveLocalPath?: string) => {
+      const isBackgroundRefresh = expectedActiveLocalPath !== undefined;
+      if (
+        isBackgroundRefresh &&
+        !shouldRunLocalDeferredRefresh(
+          expectedActiveLocalPath,
+          localPathRef.current,
+          pendingLocalNavPathRef.current
+        )
+      ) {
+        return;
+      }
+      if (!isBackgroundRefresh) {
+        // Explicit user navigation cancels any stale download refresh timers and blocks background refreshes (#11/#12)
+        clearLocalRefreshTimers();
+        pendingLocalNavPathRef.current = targetPath ?? "";
+        loadingLocalRef.current = true;
+        setLoadingLocal(true);
+        localLoadErrorRef.current = null;
+        setLocalLoadError(null);
+      }
+      const seq = ++localReqSeqRef.current;
       try {
         const res = await api.sftpListLocal(targetPath);
+        if (!shouldAcceptLocalListing(seq, localReqSeqRef.current)) return;
+        if (
+          isBackgroundRefresh &&
+          !shouldRunLocalDeferredRefresh(
+            expectedActiveLocalPath,
+            localPathRef.current,
+            pendingLocalNavPathRef.current
+          )
+        ) {
+          return;
+        }
+        localPathRef.current = res.path;
+        localLoadErrorRef.current = null;
+        setLocalLoadError(null);
         setLocalPath(res.path);
         setLocalPathInput(res.path);
         setLocalEntries(res.entries);
       } catch (err) {
-        pushToast("error", t("sftp.opFailed", { err: String(err) }));
+        if (!shouldAcceptLocalListing(seq, localReqSeqRef.current)) return;
+        const errMsg = String(err);
+        if (!isBackgroundRefresh) {
+          localLoadErrorRef.current = errMsg;
+          setLocalLoadError(errMsg);
+        }
+        pushToast("error", t("sftp.opFailed", { err: errMsg }));
+      } finally {
+        if (!isBackgroundRefresh && localReqSeqRef.current === seq) {
+          pendingLocalNavPathRef.current = null;
+          loadingLocalRef.current = false;
+          setLoadingLocal(false);
+        }
       }
     },
-    [pushToast, t]
+    [pushToast, t, clearLocalRefreshTimers]
+  );
+
+  const scheduleLocalRefresh = useCallback(
+    (originLocalPath: string, delayMs: number) => {
+      const handle = setTimeout(() => {
+        localRefreshTimersRef.current.delete(handle);
+        if (
+          !shouldRunLocalDeferredRefresh(
+            originLocalPath,
+            localPathRef.current,
+            pendingLocalNavPathRef.current
+          )
+        ) {
+          return;
+        }
+        void loadLocal(originLocalPath, originLocalPath);
+      }, delayMs);
+      localRefreshTimersRef.current.add(handle);
+    },
+    [loadLocal]
   );
 
   const loadRemote = useCallback(
-    async (targetPath: string, silentError = false, overrideConnId?: string) => {
-      const activeConnId = overrideConnId ?? connId;
-      if (!activeConnId || !isConnected) return;
+    async (
+      targetPath: string,
+      silentError = false,
+      overrideConnId?: string,
+      expectedActiveRemotePath?: string
+    ) => {
+      const requestConnId = overrideConnId ?? activeConnIdRef.current;
+      // Reject stale callbacks targeting a host that is no longer active BEFORE touching reqSeqRef
+      if (
+        !requestConnId ||
+        !isConnectedRef.current ||
+        requestConnId !== activeConnIdRef.current
+      ) {
+        return;
+      }
+      const isBackgroundRefresh = expectedActiveRemotePath !== undefined;
+      if (
+        isBackgroundRefresh &&
+        !shouldRunDeferredRefresh(
+          requestConnId,
+          expectedActiveRemotePath,
+          activeConnIdRef.current,
+          remotePathRef.current,
+          pendingRemoteNavRef.current
+        )
+      ) {
+        return;
+      }
+      if (!isBackgroundRefresh) {
+        clearRemoteRefreshTimers();
+        pendingRemoteNavRef.current = { connId: requestConnId, path: targetPath };
+      }
       const seq = ++reqSeqRef.current;
       setLoadingRemote(true);
       try {
-        const res = await api.sftpListRemote(activeConnId, targetPath);
-        if (seq !== reqSeqRef.current) return; // Discard stale response after pane switch
-        if (targetPath === "." && res.path) {
-          remoteHomeByConnRef.current[activeConnId] = res.path;
+        const res = await api.sftpListRemote(requestConnId, targetPath);
+        if (!shouldAcceptRemoteListing(seq, reqSeqRef.current, requestConnId, activeConnIdRef.current)) {
+          return;
         }
-        lastLoadedRef.current = { connId: activeConnId, path: res.path };
+        if (
+          isBackgroundRefresh &&
+          !shouldRunDeferredRefresh(
+            requestConnId,
+            expectedActiveRemotePath,
+            activeConnIdRef.current,
+            remotePathRef.current,
+            pendingRemoteNavRef.current
+          )
+        ) {
+          return;
+        }
+        if (targetPath === "." && res.path) {
+          remoteHomeByConnRef.current[requestConnId] = res.path;
+        }
+        lastLoadedRef.current = { connId: requestConnId, path: res.path };
+        remoteLoadedConnIdRef.current = requestConnId;
+        remotePathRef.current = res.path;
+        setRemoteLoadedConnId(requestConnId);
         setRemotePath(res.path);
         setRemotePathInput(res.path);
         setRemoteEntries(res.entries);
       } catch (err) {
-        if (seq !== reqSeqRef.current) return;
+        if (!shouldAcceptRemoteListing(seq, reqSeqRef.current, requestConnId, activeConnIdRef.current)) {
+          return;
+        }
         if (!silentError) {
           pushToast("error", t("sftp.opFailed", { err: String(err) }));
         }
       } finally {
-        if (seq === reqSeqRef.current) {
+        if (!isBackgroundRefresh && reqSeqRef.current === seq) {
+          pendingRemoteNavRef.current = null;
+        }
+        if (shouldAcceptRemoteListing(seq, reqSeqRef.current, requestConnId, activeConnIdRef.current)) {
           setLoadingRemote(false);
         }
       }
     },
-    [connId, isConnected, pushToast, t]
+    [pushToast, t, clearRemoteRefreshTimers]
+  );
+
+  const scheduleRemoteRefresh = useCallback(
+    (originConnId: string, originPath: string, delayMs: number) => {
+      const handle = setTimeout(() => {
+        remoteRefreshTimersRef.current.delete(handle);
+        if (
+          !isConnectedRef.current ||
+          !shouldRunDeferredRefresh(
+            originConnId,
+            originPath,
+            activeConnIdRef.current,
+            remotePathRef.current,
+            pendingRemoteNavRef.current
+          )
+        ) {
+          return;
+        }
+        void loadRemote(originPath, true, originConnId, originPath);
+      }, delayMs);
+      remoteRefreshTimersRef.current.add(handle);
+    },
+    [loadRemote]
   );
 
   useEffect(() => {
     void loadLocal();
   }, [loadLocal]);
 
+  // Prefer transfer completion events to refresh the current directory only when still viewing it
+  // and no explicit user navigation is currently in flight (#11)
+  useEffect(() => {
+    for (const task of transfers) {
+      if (task.status !== "completed") continue;
+      if (completedTransferIdsRef.current.has(task.id)) continue;
+      completedTransferIdsRef.current.add(task.id);
+      if (task.direction === "download") {
+        const destDir = parentLocalPath(task.localPath);
+        if (
+          shouldRunLocalDeferredRefresh(
+            destDir,
+            localPathRef.current,
+            pendingLocalNavPathRef.current
+          )
+        ) {
+          void loadLocal(destDir, destDir);
+        }
+      } else if (task.direction === "upload") {
+        const destDir = parentRemotePath(task.remotePath);
+        if (
+          shouldRunDeferredRefresh(
+            task.connectionId,
+            destDir,
+            activeConnIdRef.current,
+            remotePathRef.current,
+            pendingRemoteNavRef.current
+          )
+        ) {
+          void loadRemote(destDir, true, task.connectionId, destDir);
+        }
+      }
+    }
+  }, [transfers, loadLocal, loadRemote]);
+
+  // Clear pending timers, remote selection, and stale directory entries immediately on host switch
+  useEffect(() => {
+    clearRemoteRefreshTimers();
+    pendingRemoteNavRef.current = null;
+    reqSeqRef.current += 1;
+    setSelectedRemotePaths([]);
+    setRenamingKey(null);
+    setCreatingDir(false);
+    setNewDirName("");
+    setRemoteFilter("");
+    remoteLoadedConnIdRef.current = null;
+    setRemoteLoadedConnId(null);
+    setRemoteEntries([]);
+    setRemotePath(".");
+    setRemotePathInput("");
+    setLoadingRemote(false);
+    lastLoadedRef.current = { connId: null, path: null };
+  }, [connId, clearRemoteRefreshTimers]);
+
   // Unified atomic effect for connection switch + follow-terminal sync (eliminates race between loadRemote(".") and loadRemote(activeCwd))
   const activeCwd = isSshPane ? activePane?.currentCwd ?? null : null;
   useEffect(() => {
     if (!connId || !isConnected) {
+      clearRemoteRefreshTimers();
       reqSeqRef.current += 1;
       lastLoadedRef.current = { connId: null, path: null };
+      remoteLoadedConnIdRef.current = null;
+      setRemoteLoadedConnId(null);
       setRemoteEntries([]);
       setRemotePathInput("");
+      setSelectedRemotePaths([]);
+      setLoadingRemote(false);
       return;
     }
 
     let cancelled = false;
+    const targetConnId = connId;
     const syncRemote = async () => {
-      const switchedConn = lastLoadedRef.current.connId !== connId;
+      const switchedConn = lastLoadedRef.current.connId !== targetConnId;
 
       if (!sftpFollowTerminal) {
         if (switchedConn) {
-          await loadRemote(".", false, connId);
+          await loadRemote(".", false, targetConnId);
         }
         return;
       }
@@ -192,16 +438,24 @@ export const SftpPanel: React.FC = () => {
       // Follow-terminal mode: determine exact path for the currently focused pane
       let target = activeCwd ?? ".";
       if (target === "~" || target.startsWith("~/")) {
-        let home = remoteHomeByConnRef.current[connId];
+        let home = remoteHomeByConnRef.current[targetConnId];
         if (!home) {
           const seq = ++reqSeqRef.current;
           try {
-            const homeRes = await api.sftpListRemote(connId, ".");
-            if (cancelled || seq !== reqSeqRef.current) return;
+            const homeRes = await api.sftpListRemote(targetConnId, ".");
+            if (
+              cancelled ||
+              !shouldAcceptRemoteListing(seq, reqSeqRef.current, targetConnId, activeConnIdRef.current)
+            ) {
+              return;
+            }
             home = homeRes.path;
-            remoteHomeByConnRef.current[connId] = home;
+            remoteHomeByConnRef.current[targetConnId] = home;
             if (target === "~") {
-              lastLoadedRef.current = { connId, path: homeRes.path };
+              lastLoadedRef.current = { connId: targetConnId, path: homeRes.path };
+              remoteLoadedConnIdRef.current = targetConnId;
+              remotePathRef.current = homeRes.path;
+              setRemoteLoadedConnId(targetConnId);
               setRemotePath(homeRes.path);
               setRemotePathInput(homeRes.path);
               setRemoteEntries(homeRes.entries);
@@ -216,55 +470,279 @@ export const SftpPanel: React.FC = () => {
 
       if (
         !switchedConn &&
-        lastLoadedRef.current.connId === connId &&
+        lastLoadedRef.current.connId === targetConnId &&
         lastLoadedRef.current.path === target
       ) {
         return;
       }
 
-      await loadRemote(target, Boolean(activeCwd), connId);
+      await loadRemote(target, Boolean(activeCwd), targetConnId);
     };
 
     void syncRemote();
     return () => {
       cancelled = true;
     };
-  }, [connId, isConnected, sftpFollowTerminal, activeCwd, loadRemote]);
+  }, [connId, isConnected, sftpFollowTerminal, activeCwd, loadRemote, clearRemoteRefreshTimers]);
 
-  const handleUpload = async (entry: SftpEntry) => {
-    if (!connId || !isConnected) return;
-    const dest = joinRemotePath(remotePath || "/", entry.name);
+  const runUpload = async (
+    entry: SftpEntry,
+    opConnId = connId,
+    opRemotePath = remotePath,
+    destOverride?: string
+  ) => {
+    if (!opConnId || !isConnectedRef.current) return;
+    if (activeConnIdRef.current !== opConnId) {
+      pushToast("warning", "活动主机已切换，已取消先前的上传操作。");
+      return;
+    }
+    const dest = destOverride ?? joinRemotePath(opRemotePath || "/", entry.name);
     try {
       if (entry.isDir) {
-        const count = await api.sftpUploadDir(connId, entry.path, dest);
+        const count = await api.sftpUploadDir(opConnId, entry.path, dest);
         pushToast("success", t("sftp.dirUploadDone", { name: entry.name, count }));
-        void loadRemote(remotePath);
+        if (
+          shouldRunDeferredRefresh(
+            opConnId,
+            opRemotePath,
+            activeConnIdRef.current,
+            remotePathRef.current,
+            pendingRemoteNavRef.current
+          )
+        ) {
+          void loadRemote(opRemotePath, true, opConnId, opRemotePath);
+        }
       } else {
-        await api.sftpUpload(connId, entry.path, dest);
+        await api.sftpUpload(opConnId, entry.path, dest);
         pushToast("info", t("sftp.uploadStarted", { name: entry.name }));
-        setTimeout(() => void loadRemote(remotePath), 800);
+        scheduleRemoteRefresh(opConnId, opRemotePath, 800);
       }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
-  const handleDownload = async (entry: SftpEntry) => {
-    if (!connId || !isConnected) return;
-    const dest = joinLocalPath(localPath, entry.name);
+  const handleUpload = (entry: SftpEntry) => {
+    if (!connId || !isConnected || !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)) {
+      return;
+    }
+    const opConnId = connId;
+    const opRemotePath = remotePath;
+    const existingRemote = remoteEntries.find((r) => r.name === entry.name);
+    if (existingRemote) {
+      if (existingRemote.isDir !== entry.isDir) {
+        const occupied = new Set(
+          remoteEntries.map((r) =>
+            normalizeTransferTargetKey(joinRemotePath(opRemotePath || "/", r.name), false)
+          )
+        );
+        const renamed = generateUniqueTransferName(
+          entry.name,
+          opRemotePath || "/",
+          occupied,
+          joinRemotePath,
+          false
+        );
+        openConfirmDialog({
+          title: "检测到远程同名类型冲突（禁止覆盖目录）",
+          message: existingRemote.isDir
+            ? `远程目录已存在同名文件夹 “${entry.name}”，禁止用普通文件覆盖目录。是否自动重命名为 “${renamed.name}” 后上传？`
+            : `远程目录已存在同名文件 “${entry.name}”，禁止用文件夹直接覆盖文件。是否自动重命名为 “${renamed.name}” 后上传？`,
+          detail: renamed.destPath,
+          confirmLabel: "自动重命名并上传",
+          tone: "warning",
+          onConfirm: async () => {
+            await runUpload(entry, opConnId, opRemotePath, renamed.destPath);
+          },
+        });
+        return;
+      }
+      openConfirmDialog({
+        title: "确认覆盖远程文件？",
+        message: `远程目录已存在同名项 “${entry.name}”，上传将覆盖目标内容（写入临时文件并校验后再替换）。`,
+        detail: joinRemotePath(opRemotePath || "/", entry.name),
+        confirmLabel: "覆盖上传",
+        tone: "warning",
+        onConfirm: async () => {
+          await runUpload(entry, opConnId, opRemotePath);
+        },
+      });
+      return;
+    }
+    void runUpload(entry, opConnId, opRemotePath);
+  };
+
+  const executeDirDownload = async (
+    entry: SftpEntry,
+    opConnId: string,
+    opLocalPath: string,
+    dest: string,
+    strategy: "rename" | "skip" | "overwrite"
+  ) => {
+    if (activeConnIdRef.current !== opConnId || !isConnectedRef.current) {
+      pushToast("warning", "活动主机已切换，已取消先前的下载操作。");
+      return;
+    }
+    try {
+      const count = await api.sftpDownloadDir(opConnId, entry.path, dest, strategy);
+      pushToast("success", t("sftp.dirDownloadDone", { name: entry.name, count }));
+      void loadLocal(opLocalPath, opLocalPath);
+    } catch (err) {
+      pushToast("error", t("sftp.opFailed", { err: String(err) }));
+    }
+  };
+
+  const runDownload = async (
+    entry: SftpEntry,
+    opConnId = connId,
+    opLocalPath = localPath,
+    destOverride?: string
+  ) => {
+    if (!opConnId || !isConnectedRef.current) return;
+    if (activeConnIdRef.current !== opConnId) {
+      pushToast("warning", "活动主机已切换，已取消先前的下载操作。");
+      return;
+    }
+    if (!opLocalPath.trim()) {
+      pushToast("warning", "本地目录尚未就绪，已取消下载。");
+      return;
+    }
+    const dest = destOverride ?? joinLocalPath(opLocalPath, entry.name);
     try {
       if (entry.isDir) {
-        const count = await api.sftpDownloadDir(connId, entry.path, dest);
-        pushToast("success", t("sftp.dirDownloadDone", { name: entry.name, count }));
-        void loadLocal(localPath);
+        const report = await api.sftpInspectDirDownloadConflicts(opConnId, entry.path, dest);
+        if (activeConnIdRef.current !== opConnId || !isConnectedRef.current) {
+          return;
+        }
+        if (report.conflicts.length > 0) {
+          const hasHardDirConflict = report.conflicts.some(
+            (c) => c.kind === "case_collision" || c.kind === "type_mismatch"
+          );
+          const detailLines = report.conflicts
+            .slice(0, 6)
+            .map((c) => {
+              const tag =
+                c.kind === "case_collision"
+                  ? "[大小写重名]"
+                  : c.kind === "type_mismatch"
+                    ? "[文件/目录类型冲突]"
+                    : "[本地已存在]";
+              return `${tag} ${c.remotePath} → ${c.localPath}`;
+            })
+            .join("\n");
+          openConfirmDialog({
+            title: hasHardDirConflict
+              ? "检测到文件夹下载重名冲突"
+              : "确认覆盖本地文件夹内的同名文件？",
+            message: hasHardDirConflict
+              ? `远程目录 “${entry.name}” 内发现 ${report.conflicts.length} 处冲突（含目录内大小写重名或文件/目录类型冲突），为防止互相覆盖请选择处理方式：`
+              : `远程目录 “${entry.name}” 与本地目录存在 ${report.conflicts.length} 个同名文件，请选择直接覆盖或自动重命名保留原文件：`,
+            detail: detailLines,
+            confirmLabel: hasHardDirConflict ? "自动重命名并下载" : "覆盖已有文件",
+            secondaryLabel: hasHardDirConflict ? "跳过冲突项" : "自动重命名并下载",
+            secondaryTone: "neutral",
+            tone: "warning",
+            onConfirm: async () => {
+              await executeDirDownload(
+                entry,
+                opConnId,
+                opLocalPath,
+                dest,
+                hasHardDirConflict ? "rename" : "overwrite"
+              );
+            },
+            onSecondary: async () => {
+              await executeDirDownload(
+                entry,
+                opConnId,
+                opLocalPath,
+                dest,
+                hasHardDirConflict ? "skip" : "rename"
+              );
+            },
+          });
+          return;
+        }
+        await executeDirDownload(entry, opConnId, opLocalPath, dest, "rename");
       } else {
-        await api.sftpDownload(connId, entry.path, dest);
+        await api.sftpDownload(opConnId, entry.path, dest);
         pushToast("info", t("sftp.downloadStarted", { name: entry.name }));
-        setTimeout(() => void loadLocal(localPath), 800);
+        scheduleLocalRefresh(opLocalPath, 800);
       }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
+  };
+
+  const handleDownload = (entry: SftpEntry) => {
+    if (!connId || !isConnected || !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)) {
+      return;
+    }
+    const localGuard = canStartLocalDownload({
+      localPath: localPathRef.current,
+      loadingLocal: loadingLocalRef.current,
+      localLoadError: localLoadErrorRef.current,
+      pendingLocalNavPath: pendingLocalNavPathRef.current,
+    });
+    if (!localGuard.ok) {
+      pushToast("warning", localGuard.reason ?? "本地目录尚未就绪，无法下载。");
+      return;
+    }
+    const opConnId = connId;
+    const opLocalPath = localPathRef.current;
+    const caseInsensitive = isCaseInsensitiveLocalPath(opLocalPath);
+    const existingLocal = localEntries.find((l) =>
+      caseInsensitive
+        ? l.name.toLowerCase() === entry.name.toLowerCase()
+        : l.name === entry.name
+    );
+    if (existingLocal) {
+      if (existingLocal.isDir !== entry.isDir) {
+        const occupied = new Set(
+          localEntries.map((l) =>
+            normalizeTransferTargetKey(joinLocalPath(opLocalPath, l.name), caseInsensitive)
+          )
+        );
+        const renamed = generateUniqueTransferName(
+          entry.name,
+          opLocalPath,
+          occupied,
+          joinLocalPath,
+          caseInsensitive
+        );
+        openConfirmDialog({
+          title: "检测到本地同名类型冲突（禁止覆盖目录）",
+          message: existingLocal.isDir
+            ? `本地目录已存在同名文件夹 “${existingLocal.name}”，禁止用普通文件覆盖目录。是否自动重命名为 “${renamed.name}” 后下载？`
+            : `本地目录已存在同名文件 “${existingLocal.name}”，禁止用文件夹直接覆盖文件。是否自动重命名为 “${renamed.name}” 后下载？`,
+          detail: renamed.destPath,
+          confirmLabel: "自动重命名并下载",
+          tone: "warning",
+          onConfirm: async () => {
+            await runDownload(entry, opConnId, opLocalPath, renamed.destPath);
+          },
+        });
+        return;
+      }
+      if (entry.isDir) {
+        // Same-name local directory already exists: go directly into conflict inspection so the
+        // user gets ONE authoritative folder conflict dialog instead of two stacked dialogs (#9).
+        void runDownload(entry, opConnId, opLocalPath);
+        return;
+      }
+      openConfirmDialog({
+        title: "确认覆盖本地文件？",
+        message: `本地目录已存在同名项 “${entry.name}”，下载将覆盖目标内容（写入临时文件并校验后再替换）。`,
+        detail: joinLocalPath(opLocalPath, entry.name),
+        confirmLabel: "覆盖下载",
+        tone: "warning",
+        onConfirm: async () => {
+          await runDownload(entry, opConnId, opLocalPath);
+        },
+      });
+      return;
+    }
+    void runDownload(entry, opConnId, opLocalPath);
   };
 
   const toggleRemoteSelect = (path: string) => {
@@ -279,22 +757,31 @@ export const SftpPanel: React.FC = () => {
     );
   };
 
-  const handleBatchDownload = async () => {
-    if (!connId || !isConnected || selectedRemotePaths.length === 0) return;
-    const targets = remoteEntries.filter((e) => selectedRemotePaths.includes(e.path));
+  const runBatchDownload = async (
+    planned: { item: SftpEntry; name: string; destPath: string }[],
+    opConnId = connId,
+    opLocalPath = localPath,
+    dirStrategy: "rename" | "skip" | "overwrite" = "rename"
+  ) => {
+    if (!opConnId || !isConnectedRef.current || planned.length === 0) return;
+    if (activeConnIdRef.current !== opConnId) {
+      pushToast("warning", "活动主机已切换，已取消先前的批量下载。");
+      return;
+    }
     setBatchBusy(true);
     try {
-      for (const entry of targets) {
-        const dest = joinLocalPath(localPath, entry.name);
+      for (const { item: entry, destPath: dest } of planned) {
         if (entry.isDir) {
-          await api.sftpDownloadDir(connId, entry.path, dest);
+          await api.sftpDownloadDir(opConnId, entry.path, dest, dirStrategy);
         } else {
-          await api.sftpDownload(connId, entry.path, dest);
+          await api.sftpDownload(opConnId, entry.path, dest);
         }
       }
-      pushToast("success", t("sftp.batchDownloadDone", { count: targets.length }));
-      setSelectedRemotePaths([]);
-      setTimeout(() => void loadLocal(localPath), 600);
+      pushToast("success", t("sftp.batchDownloadDone", { count: planned.length }));
+      if (activeConnIdRef.current === opConnId) {
+        setSelectedRemotePaths([]);
+      }
+      scheduleLocalRefresh(opLocalPath, 600);
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     } finally {
@@ -302,8 +789,130 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
+  const handleBatchDownload = () => {
+    if (
+      !connId ||
+      !isConnected ||
+      selectedRemotePaths.length === 0 ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const localGuard = canStartLocalDownload({
+      localPath: localPathRef.current,
+      loadingLocal: loadingLocalRef.current,
+      localLoadError: localLoadErrorRef.current,
+      pendingLocalNavPath: pendingLocalNavPathRef.current,
+    });
+    if (!localGuard.ok) {
+      pushToast("warning", localGuard.reason ?? "本地目录尚未就绪，无法批量下载。");
+      return;
+    }
+    const opConnId = connId;
+    const opLocalPath = localPathRef.current;
+    const targets = remoteEntries.filter((e) => selectedRemotePaths.includes(e.path));
+    const items = targets.map((entry) => ({
+      item: entry,
+      name: entry.name,
+      destPath: joinLocalPath(opLocalPath, entry.name),
+      isDir: entry.isDir,
+    }));
+    const caseInsensitive = isCaseInsensitiveLocalPath(opLocalPath);
+    const activeTargets = transfersRef.current
+      .filter(
+        (tr) =>
+          tr.direction === "download" &&
+          (tr.status === "queued" || tr.status === "running" || tr.status === "paused")
+      )
+      .map((tr) => tr.localPath);
+    const existingLocalEntries = localEntries.map((l) => ({ name: l.name, isDir: l.isDir }));
+    const analysis = analyzeTransferBatchConflicts({
+      items,
+      destDir: opLocalPath,
+      existingEntries: existingLocalEntries,
+      activeTransferTargetPaths: activeTargets,
+      joinDest: joinLocalPath,
+      caseInsensitive,
+    });
+    if (analysis.hasConflicts) {
+      const hasHardConflict =
+        analysis.typeMismatches.length > 0 ||
+        analysis.batchDuplicates.length > 0 ||
+        analysis.inFlightConflicts.length > 0;
+      const detailLines = analysis.allConflicts
+        .slice(0, 6)
+        .map((c) => {
+          const tag =
+            c.kind === "type_mismatch"
+              ? "[文件/目录类型冲突]"
+              : c.kind === "duplicate_in_batch"
+                ? "[批内重名]"
+                : c.kind === "in_flight"
+                  ? "[正在传输]"
+                  : "[已存在]";
+          return `${tag} ${c.destPath}`;
+        })
+        .join("\n");
+      openConfirmDialog({
+        title: hasHardConflict ? "检测到批量下载目标冲突" : "确认覆盖本地同名文件？",
+        message: hasHardConflict
+          ? `本次批量下载存在 ${analysis.typeMismatches.length} 处文件/目录类型冲突、${analysis.batchDuplicates.length} 处批内重名与 ${analysis.inFlightConflicts.length} 处正在写入的任务冲突（禁止用文件覆盖目录），请选择自动重命名或跳过冲突项：`
+          : `本次批量下载中有 ${analysis.existingConflicts.length} 个项目在本地目录已存在同名项，请选择处理方式：`,
+        detail: detailLines,
+        confirmLabel: hasHardConflict ? "自动重命名并下载" : "覆盖下载",
+        secondaryLabel: hasHardConflict ? "跳过冲突项" : "自动重命名",
+        secondaryTone: "neutral",
+        tone: "warning",
+        onConfirm: async () => {
+          const resolved = resolveTransferBatchWithStrategy({
+            items,
+            strategy: hasHardConflict ? "rename" : "overwrite",
+            destDir: opLocalPath,
+            existingEntries: existingLocalEntries,
+            activeTransferTargetPaths: activeTargets,
+            joinDest: joinLocalPath,
+            caseInsensitive,
+          });
+          await runBatchDownload(
+            resolved,
+            opConnId,
+            opLocalPath,
+            hasHardConflict ? "rename" : "overwrite"
+          );
+        },
+        onSecondary: async () => {
+          const resolved = resolveTransferBatchWithStrategy({
+            items,
+            strategy: hasHardConflict ? "skip" : "rename",
+            destDir: opLocalPath,
+            existingEntries: existingLocalEntries,
+            activeTransferTargetPaths: activeTargets,
+            joinDest: joinLocalPath,
+            caseInsensitive,
+          });
+          await runBatchDownload(
+            resolved,
+            opConnId,
+            opLocalPath,
+            hasHardConflict ? "skip" : "rename"
+          );
+        },
+      });
+      return;
+    }
+    void runBatchDownload(items, opConnId, opLocalPath);
+  };
+
   const handleBatchDeleteRemote = () => {
-    if (!connId || selectedRemotePaths.length === 0) return;
+    if (
+      !connId ||
+      selectedRemotePaths.length === 0 ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const opConnId = connId;
+    const opRemotePath = remotePath;
     const targets = remoteEntries.filter((e) => selectedRemotePaths.includes(e.path));
     openConfirmDialog({
       title: t("sftp.batchDeleteTitle"),
@@ -312,13 +921,29 @@ export const SftpPanel: React.FC = () => {
       confirmLabel: t("common.delete"),
       tone: "danger",
       onConfirm: async () => {
+        if (activeConnIdRef.current !== opConnId || !isConnectedRef.current) {
+          pushToast("warning", "活动主机已切换，已取消先前的批量删除操作。");
+          return;
+        }
         setBatchBusy(true);
         try {
           for (const entry of targets) {
-            await api.sftpDeleteRemoteRecursive(connId, entry.path, entry.isDir);
+            await api.sftpDeleteRemoteRecursive(opConnId, entry.path, entry.isDir);
           }
-          setSelectedRemotePaths([]);
-          await loadRemote(remotePath);
+          if (activeConnIdRef.current === opConnId) {
+            setSelectedRemotePaths([]);
+          }
+          if (
+            shouldRunDeferredRefresh(
+              opConnId,
+              opRemotePath,
+              activeConnIdRef.current,
+              remotePathRef.current,
+              pendingRemoteNavRef.current
+            )
+          ) {
+            await loadRemote(opRemotePath, true, opConnId, opRemotePath);
+          }
           pushToast("success", t("sftp.batchDeleteDone", { count: targets.length }));
         } catch (err) {
           pushToast("error", t("sftp.opFailed", { err: String(err) }));
@@ -329,22 +954,29 @@ export const SftpPanel: React.FC = () => {
     });
   };
 
-  const handleBatchUpload = async () => {
-    if (!connId || !isConnected || selectedLocalPaths.length === 0) return;
-    const targets = localEntries.filter((e) => selectedLocalPaths.includes(e.path));
+  const runBatchUpload = async (
+    targets: SftpEntry[],
+    opConnId = connId,
+    opRemotePath = remotePath
+  ) => {
+    if (!opConnId || !isConnectedRef.current || targets.length === 0) return;
+    if (activeConnIdRef.current !== opConnId) {
+      pushToast("warning", "活动主机已切换，已取消先前的批量上传。");
+      return;
+    }
     setBatchBusy(true);
     try {
       for (const entry of targets) {
-        const dest = joinRemotePath(remotePath || "/", entry.name);
+        const dest = joinRemotePath(opRemotePath || "/", entry.name);
         if (entry.isDir) {
-          await api.sftpUploadDir(connId, entry.path, dest);
+          await api.sftpUploadDir(opConnId, entry.path, dest);
         } else {
-          await api.sftpUpload(connId, entry.path, dest);
+          await api.sftpUpload(opConnId, entry.path, dest);
         }
       }
       pushToast("success", t("sftp.batchUploadDone", { count: targets.length }));
       setSelectedLocalPaths([]);
-      setTimeout(() => void loadRemote(remotePath), 600);
+      scheduleRemoteRefresh(opConnId, opRemotePath, 600);
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     } finally {
@@ -352,23 +984,134 @@ export const SftpPanel: React.FC = () => {
     }
   };
 
+  const handleBatchUpload = () => {
+    if (
+      !connId ||
+      !isConnected ||
+      selectedLocalPaths.length === 0 ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const opConnId = connId;
+    const opRemotePath = remotePath;
+    const targets = localEntries.filter((e) => selectedLocalPaths.includes(e.path));
+    const items = targets.map((entry) => ({
+      item: entry,
+      name: entry.name,
+      destPath: joinRemotePath(opRemotePath, entry.name),
+      isDir: entry.isDir,
+    }));
+    const activeTargets = transfersRef.current
+      .filter(
+        (tr) =>
+          tr.direction === "upload" &&
+          tr.connectionId === opConnId &&
+          (tr.status === "queued" || tr.status === "running" || tr.status === "paused")
+      )
+      .map((tr) => tr.remotePath);
+    const existingRemoteEntries = remoteEntries.map((r) => ({ name: r.name, isDir: r.isDir }));
+    const analysis = analyzeTransferBatchConflicts({
+      items,
+      destDir: opRemotePath,
+      existingEntries: existingRemoteEntries,
+      activeTransferTargetPaths: activeTargets,
+      joinDest: joinRemotePath,
+      caseInsensitive: false,
+    });
+    const runPlannedUpload = async (planned: { item: SftpEntry; name: string; destPath: string }[]) => {
+      if (planned.length === 0) return;
+      const renamedTargets = planned.map((p) => ({ ...p.item, name: p.name }));
+      await runBatchUpload(renamedTargets, opConnId, opRemotePath);
+    };
+    if (analysis.hasConflicts) {
+      const hasHardConflict =
+        analysis.typeMismatches.length > 0 ||
+        analysis.batchDuplicates.length > 0 ||
+        analysis.inFlightConflicts.length > 0;
+      openConfirmDialog({
+        title: hasHardConflict ? "检测到批量上传目标冲突" : "确认覆盖远程同名文件？",
+        message: hasHardConflict
+          ? `本次批量上传存在 ${analysis.typeMismatches.length} 处文件/目录类型冲突、${analysis.batchDuplicates.length} 处批内重名与 ${analysis.inFlightConflicts.length} 处正在传输的任务冲突（禁止用文件覆盖目录），请选择自动重命名或跳过冲突项：`
+          : `本次批量上传中有 ${analysis.existingConflicts.length} 个项目在远程目录已存在同名项，请选择处理方式：`,
+        detail: analysis.allConflicts
+          .slice(0, 6)
+          .map((c) => `${c.kind === "type_mismatch" ? "[文件/目录类型冲突] " : ""}${c.destPath}`)
+          .join("\n"),
+        confirmLabel: hasHardConflict ? "自动重命名并上传" : "覆盖上传",
+        secondaryLabel: hasHardConflict ? "跳过冲突项" : "自动重命名",
+        secondaryTone: "neutral",
+        tone: "warning",
+        onConfirm: async () => {
+          const resolved = resolveTransferBatchWithStrategy({
+            items,
+            strategy: hasHardConflict ? "rename" : "overwrite",
+            destDir: opRemotePath,
+            existingEntries: existingRemoteEntries,
+            activeTransferTargetPaths: activeTargets,
+            joinDest: joinRemotePath,
+            caseInsensitive: false,
+          });
+          await runPlannedUpload(resolved);
+        },
+        onSecondary: async () => {
+          const resolved = resolveTransferBatchWithStrategy({
+            items,
+            strategy: hasHardConflict ? "skip" : "rename",
+            destDir: opRemotePath,
+            existingEntries: existingRemoteEntries,
+            activeTransferTargetPaths: activeTargets,
+            joinDest: joinRemotePath,
+            caseInsensitive: false,
+          });
+          await runPlannedUpload(resolved);
+        },
+      });
+      return;
+    }
+    void runBatchUpload(targets, opConnId, opRemotePath);
+  };
+
   const handleEditRemote = async (entry: SftpEntry) => {
-    if (!connId || entry.isDir) return;
+    if (
+      !connId ||
+      entry.isDir ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const opConnId = connId;
     try {
-      const content = await api.sftpReadText(connId, entry.path);
+      const file = await api.sftpReadText(opConnId, entry.path);
+      if (activeConnIdRef.current !== opConnId) return;
       setRemoteEditor({
-        connectionId: connId,
+        connectionId: opConnId,
         remotePath: entry.path,
         fileName: entry.name,
-        content,
+        content: file.content,
+        readOnly: file.readOnly,
+        truncated: file.truncated,
+        invalidUtf8: file.invalidUtf8,
+        sizeBytes: file.sizeBytes,
+        maxBytes: file.maxBytes,
+        readOnlyReason: file.reason ?? null,
       });
+      if (file.readOnly) {
+        pushToast(
+          "warning",
+          file.reason ||
+            "文件过大或含非 UTF-8 字节，已以只读模式打开以防覆盖截断。"
+        );
+      }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
   const handleDeleteRemote = (entry: SftpEntry) => {
-    if (!connId) return;
+    if (!connId || !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)) return;
+    const opConnId = connId;
+    const opRemotePath = remotePath;
     openConfirmDialog({
       title: t("sftp.deleteTitle"),
       message: t("sftp.deleteConfirm", { name: entry.name }),
@@ -376,9 +1119,23 @@ export const SftpPanel: React.FC = () => {
       confirmLabel: t("common.delete"),
       tone: "danger",
       onConfirm: async () => {
+        if (activeConnIdRef.current !== opConnId || !isConnectedRef.current) {
+          pushToast("warning", "活动主机已切换，已取消先前的删除操作。");
+          return;
+        }
         try {
-          await api.sftpDeleteRemoteRecursive(connId, entry.path, entry.isDir);
-          await loadRemote(remotePath);
+          await api.sftpDeleteRemoteRecursive(opConnId, entry.path, entry.isDir);
+          if (
+            shouldRunDeferredRefresh(
+              opConnId,
+              opRemotePath,
+              activeConnIdRef.current,
+              remotePathRef.current,
+              pendingRemoteNavRef.current
+            )
+          ) {
+            await loadRemote(opRemotePath, true, opConnId, opRemotePath);
+          }
           pushToast("success", t("sftp.deleted", { name: entry.name }));
         } catch (err) {
           pushToast("error", t("sftp.opFailed", { err: String(err) }));
@@ -390,11 +1147,30 @@ export const SftpPanel: React.FC = () => {
   const handleCommitRenameRemote = async (entry: SftpEntry) => {
     const nextName = renameValue.trim();
     setRenamingKey(null);
-    if (!connId || !nextName || nextName === entry.name) return;
+    if (
+      !connId ||
+      !nextName ||
+      nextName === entry.name ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const opConnId = connId;
+    const opRemotePath = remotePath;
     try {
       const newPath = joinRemotePath(parentRemotePath(entry.path), nextName);
-      await api.sftpRenameRemote(connId, entry.path, newPath);
-      await loadRemote(remotePath);
+      await api.sftpRenameRemote(opConnId, entry.path, newPath);
+      if (
+        shouldRunDeferredRefresh(
+          opConnId,
+          opRemotePath,
+          activeConnIdRef.current,
+          remotePathRef.current,
+          pendingRemoteNavRef.current
+        )
+      ) {
+        await loadRemote(opRemotePath, true, opConnId, opRemotePath);
+      }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
@@ -404,16 +1180,35 @@ export const SftpPanel: React.FC = () => {
     const name = newDirName.trim();
     setCreatingDir(false);
     setNewDirName("");
-    if (!connId || !name) return;
+    if (
+      !connId ||
+      !name ||
+      !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)
+    ) {
+      return;
+    }
+    const opConnId = connId;
+    const opRemotePath = remotePath;
     try {
-      await api.sftpMkdirRemote(connId, joinRemotePath(remotePath, name));
-      await loadRemote(remotePath);
+      await api.sftpMkdirRemote(opConnId, joinRemotePath(opRemotePath, name));
+      if (
+        shouldRunDeferredRefresh(
+          opConnId,
+          opRemotePath,
+          activeConnIdRef.current,
+          remotePathRef.current,
+          pendingRemoteNavRef.current
+        )
+      ) {
+        await loadRemote(opRemotePath, true, opConnId, opRemotePath);
+      }
     } catch (err) {
       pushToast("error", t("sftp.opFailed", { err: String(err) }));
     }
   };
 
   const handleDeleteLocal = (entry: SftpEntry) => {
+    const opLocalPath = localPath;
     openConfirmDialog({
       title: t("sftp.deleteTitle"),
       message: t("sftp.deleteConfirm", { name: entry.name }),
@@ -423,7 +1218,7 @@ export const SftpPanel: React.FC = () => {
       onConfirm: async () => {
         try {
           await api.sftpDeleteLocal(entry.path, entry.isDir);
-          await loadLocal(localPath);
+          await loadLocal(opLocalPath, opLocalPath);
           pushToast("success", t("sftp.deleted", { name: entry.name }));
         } catch (err) {
           pushToast("error", t("sftp.opFailed", { err: String(err) }));
@@ -441,16 +1236,17 @@ export const SftpPanel: React.FC = () => {
     saveSftpBookmarks(next);
   };
 
-  // Native OS file drag-and-drop upload directly into the SFTP Remote pane
+  // Native OS file drag-and-drop upload directly into the SFTP Remote pane (#3/#4)
   useEffect(() => {
     if (!isTauriRuntime() || !isConnected || !connId) {
       setOsDragOverRemote(false);
       return;
     }
-    let unlisten: (() => void) | null = null;
+    const binding = createAsyncListenerBinding();
     const win = getCurrentWindow();
     void win
       .onDragDropEvent((ev) => {
+        if (binding.isDisposed()) return;
         const payload = ev.payload;
         if (payload.type === "over" || payload.type === "enter") {
           const rect = remotePaneRef.current?.getBoundingClientRect();
@@ -475,32 +1271,155 @@ export const SftpPanel: React.FC = () => {
           }
           setOsDragOverRemote(false);
           if (!inside || !payload.paths || payload.paths.length === 0) return;
-          void (async () => {
-            let queued = 0;
-            for (const localFile of payload.paths) {
+
+          // Always read LIVE active connection and remote directory at drop time (never stale closure) (#3)
+          const opConnId = activeConnIdRef.current;
+          const opRemotePath = remotePathRef.current;
+          if (!opConnId || !isConnectedRef.current || opConnId !== connId) return;
+          if (pendingRemoteNavRef.current !== null) {
+            pushToast("warning", "远程目录正在切换中，请等待目录加载完成后再拖放上传。");
+            return;
+          }
+          if (!canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, opConnId)) return;
+
+          const dropItems = payload.paths
+            .map((localFile) => {
               const name = localFile.split(/[\\/]/).pop();
-              if (!name) continue;
-              const targetRemote = joinRemotePath(remotePath, name);
-              await api.sftpUpload(connId, localFile, targetRemote).catch((err) => {
+              if (!name) return null;
+              return { item: localFile, name, destPath: joinRemotePath(opRemotePath, name) };
+            })
+            .filter((x): x is { item: string; name: string; destPath: string } => Boolean(x));
+          if (dropItems.length === 0) return;
+
+          const existingRemoteEntries = remoteEntriesRef.current.map((e) => ({
+            name: e.name,
+            isDir: e.isDir,
+          }));
+          const activeTargets = transfersRef.current
+            .filter(
+              (tr) =>
+                tr.direction === "upload" &&
+                tr.connectionId === opConnId &&
+                (tr.status === "queued" || tr.status === "running" || tr.status === "paused")
+            )
+            .map((tr) => tr.remotePath);
+
+          const analysis = analyzeTransferBatchConflicts({
+            items: dropItems.map((d) => ({ ...d, isDir: false })),
+            destDir: opRemotePath,
+            existingEntries: existingRemoteEntries,
+            activeTransferTargetPaths: activeTargets,
+            joinDest: joinRemotePath,
+            caseInsensitive: false,
+          });
+
+          const executeDropUpload = async (
+            planned: { item: string; name: string; destPath: string }[]
+          ) => {
+            if (planned.length === 0) return;
+            if (activeConnIdRef.current !== opConnId || !isConnectedRef.current) {
+              pushToast("warning", "活动主机已切换，已取消先前的拖放上传。");
+              return;
+            }
+            let queued = 0;
+            let failed = 0;
+            for (const entry of planned) {
+              try {
+                await api.sftpUpload(opConnId, entry.item, entry.destPath);
+                queued++;
+              } catch (err) {
+                failed++;
                 pushToast("error", t("sftp.opFailed", { err: String(err) }));
-              });
-              queued++;
+              }
             }
             if (queued > 0) {
-              pushToast("success", t("sftp.dropUploadQueued", { count: queued }));
+              pushToast(
+                failed > 0 ? "warning" : "success",
+                failed > 0
+                  ? `${t("sftp.dropUploadQueued", { count: queued })}（${failed} 个失败）`
+                  : t("sftp.dropUploadQueued", { count: queued })
+              );
               void refreshTransfers();
-              setTimeout(() => void loadRemote(remotePath), 1200);
+              scheduleRemoteRefresh(opConnId, opRemotePath, 1200);
             }
-          })();
+          };
+
+          if (analysis.hasConflicts) {
+            const hasHardConflict =
+              analysis.typeMismatches.length > 0 ||
+              analysis.batchDuplicates.length > 0 ||
+              analysis.inFlightConflicts.length > 0;
+            const detailLines = analysis.allConflicts
+              .slice(0, 6)
+              .map((c) => {
+                const tag =
+                  c.kind === "type_mismatch"
+                    ? "[文件/目录类型冲突]"
+                    : c.kind === "duplicate_in_batch"
+                      ? "[批内重名]"
+                      : c.kind === "in_flight"
+                        ? "[正在传输]"
+                        : "[已存在]";
+                return `${tag} ${c.destPath}`;
+              })
+              .join("\n");
+            openConfirmDialog({
+              title: hasHardConflict ? "检测到拖放上传目标冲突" : "确认覆盖远端文件",
+              message: hasHardConflict
+                ? `本次拖放包含 ${analysis.typeMismatches.length} 处文件/目录类型冲突、${analysis.batchDuplicates.length} 处批内同名文件与 ${analysis.inFlightConflicts.length} 处正在传输的任务冲突（禁止用文件覆盖目录），请选择自动重命名或跳过冲突项：`
+                : analysis.existingConflicts.length === 1
+                  ? `远端目录已存在同名文件 "${analysis.existingConflicts[0]!.name}"，请选择覆盖或自动重命名：`
+                  : `远端目录已存在 ${analysis.existingConflicts.length} 个同名文件，请选择覆盖或自动重命名：`,
+              detail: detailLines,
+              confirmLabel: hasHardConflict ? "自动重命名并上传" : "覆盖上传",
+              secondaryLabel: hasHardConflict ? "跳过冲突项" : "自动重命名",
+              secondaryTone: "neutral",
+              tone: "warning",
+              onConfirm: () => {
+                const resolved = resolveTransferBatchWithStrategy({
+                  items: dropItems.map((d) => ({ ...d, isDir: false })),
+                  strategy: hasHardConflict ? "rename" : "overwrite",
+                  destDir: opRemotePath,
+                  existingEntries: existingRemoteEntries,
+                  activeTransferTargetPaths: activeTargets,
+                  joinDest: joinRemotePath,
+                  caseInsensitive: false,
+                });
+                void executeDropUpload(resolved);
+              },
+              onSecondary: () => {
+                const resolved = resolveTransferBatchWithStrategy({
+                  items: dropItems.map((d) => ({ ...d, isDir: false })),
+                  strategy: hasHardConflict ? "skip" : "rename",
+                  destDir: opRemotePath,
+                  existingEntries: existingRemoteEntries,
+                  activeTransferTargetPaths: activeTargets,
+                  joinDest: joinRemotePath,
+                  caseInsensitive: false,
+                });
+                void executeDropUpload(resolved);
+              },
+            });
+          } else {
+            void executeDropUpload(dropItems);
+          }
         }
       })
       .then((fn) => {
-        unlisten = fn;
-      });
+        binding.attach(fn);
+      })
+      .catch(() => {});
     return () => {
-      unlisten?.();
+      binding.dispose();
     };
-  }, [isConnected, connId, remotePath, pushToast, refreshTransfers, loadRemote, t]);
+  }, [isConnected, connId, openConfirmDialog, pushToast, refreshTransfers, scheduleRemoteRefresh, t]);
+
+  const localDownloadGuard = canStartLocalDownload({
+    localPath,
+    loadingLocal,
+    localLoadError,
+    pendingLocalNavPath: pendingLocalNavPathRef.current,
+  });
 
   return (
     <div className="flex h-full flex-col divide-y divide-border overflow-hidden text-xs">
@@ -696,7 +1615,8 @@ export const SftpPanel: React.FC = () => {
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                disabled={batchBusy}
+                disabled={batchBusy || !localDownloadGuard.ok}
+                title={localDownloadGuard.ok ? t("sftp.batchDownload") : localDownloadGuard.reason ?? undefined}
                 onClick={() => void handleBatchDownload()}
                 className="inline-flex items-center gap-0.5 rounded-sm bg-panel px-1.5 py-0.5 text-success hover:bg-hover disabled:opacity-40"
               >
@@ -723,6 +1643,11 @@ export const SftpPanel: React.FC = () => {
           </div>
         )}
 
+        {localLoadError && (
+          <div className="shrink-0 border-b border-error/40 bg-error/10 px-2 py-1 text-[0.6562rem] text-error">
+            本地目录加载失败：{localLoadError}
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto">
           {!isConnected ? (
             <div className="p-4 text-center text-text-muted">{t("sftp.noConnection")}</div>
@@ -799,24 +1724,27 @@ export const SftpPanel: React.FC = () => {
                   )}
                   <button
                     type="button"
-                    title={t("sftp.downloadToLocal")}
+                    disabled={!localDownloadGuard.ok}
+                    title={localDownloadGuard.ok ? t("sftp.downloadToLocal") : localDownloadGuard.reason ?? undefined}
                     onClick={() => void handleDownload(entry)}
-                    className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-success"
+                    className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-success disabled:opacity-40"
                   >
                     <Download className="h-3 w-3" />
                   </button>
                   <button
                     type="button"
                     title={t("sftp.chmod")}
-                    onClick={() =>
-                      connId &&
+                    onClick={() => {
+                      if (!connId || !canOperateOnRemoteEntry(remoteLoadedConnIdRef.current, connId)) {
+                        return;
+                      }
                       setChmodModal({
                         connectionId: connId,
                         remotePath: entry.path,
                         fileName: entry.name,
                         currentMode: entry.permissions,
-                      })
-                    }
+                      });
+                    }}
                     className="rounded-sm p-0.5 text-text-secondary hover:bg-panel hover:text-warning"
                   >
                     <Shield className="h-3 w-3" />
@@ -919,6 +1847,11 @@ export const SftpPanel: React.FC = () => {
                 <X className="h-3 w-3" />
               </button>
             </div>
+          </div>
+        )}
+        {localLoadError && (
+          <div className="shrink-0 border-b border-error/40 bg-error/10 px-2 py-1 text-[0.6562rem] text-error">
+            本地目录加载失败：{localLoadError}
           </div>
         )}
         <div className="min-h-0 flex-1 overflow-y-auto">

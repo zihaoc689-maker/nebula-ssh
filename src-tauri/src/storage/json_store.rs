@@ -162,4 +162,171 @@ impl JsonStore {
         let _guard = self.dbs_lock.write().unwrap();
         self.write_json_atomic("db_groups.json", &groups)
     }
+
+    /// Atomically replace all configuration files with a pre-restore snapshot and automatic
+    /// rollback if any file replacement fails partway through.
+    pub fn restore_all_configs_atomically_with<F>(
+        &self,
+        groups: &[SessionGroup],
+        sessions: &[Session],
+        db_groups: &[DbGroup],
+        db_connections: &[DbConnection],
+        snippets: &[Snippet],
+        settings: &AppSettings,
+        replace_fn: F,
+    ) -> AppResult<PathBuf>
+    where
+        F: FnMut(&Path, &Path, usize) -> std::io::Result<()>,
+    {
+        self.restore_all_configs_atomically_with_hooks(
+            groups,
+            sessions,
+            db_groups,
+            db_connections,
+            snippets,
+            settings,
+            replace_fn,
+            |snapshot_file, target, had_orig| {
+                if had_orig {
+                    fs::copy(snapshot_file, target).map(|_| ())
+                } else if target.exists() {
+                    fs::remove_file(target)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    pub fn restore_all_configs_atomically_with_hooks<F, R>(
+        &self,
+        groups: &[SessionGroup],
+        sessions: &[Session],
+        db_groups: &[DbGroup],
+        db_connections: &[DbConnection],
+        snippets: &[Snippet],
+        settings: &AppSettings,
+        mut replace_fn: F,
+        mut rollback_fn: R,
+    ) -> AppResult<PathBuf>
+    where
+        F: FnMut(&Path, &Path, usize) -> std::io::Result<()>,
+        R: FnMut(&Path, &Path, bool) -> std::io::Result<()>,
+    {
+        // Lock all config stores in a deterministic order to avoid concurrent writes during restore
+        let _g1 = self.sessions_lock.write().unwrap();
+        let _g2 = self.snippets_lock.write().unwrap();
+        let _g3 = self.settings_lock.write().unwrap();
+        let _g4 = self.dbs_lock.write().unwrap();
+
+        let sessions_file = SessionsFile {
+            groups: groups.to_vec(),
+            sessions: sessions.to_vec(),
+        };
+        let planned: Vec<(&str, String)> = vec![
+            ("sessions.json", serde_json::to_string_pretty(&sessions_file)?),
+            ("db_groups.json", serde_json::to_string_pretty(db_groups)?),
+            ("databases.json", serde_json::to_string_pretty(db_connections)?),
+            ("snippets.json", serde_json::to_string_pretty(snippets)?),
+            ("settings.json", serde_json::to_string_pretty(settings)?),
+        ];
+
+        // 1) Save automatic pre-restore snapshot of all existing config files
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let snapshot_dir = self
+            .base_dir
+            .join("snapshots")
+            .join(format!("pre-restore-{}-{}", stamp, &token[..8]));
+        fs::create_dir_all(&snapshot_dir)?;
+
+        let mut existed_originally: Vec<(&str, bool)> = Vec::with_capacity(planned.len());
+        for (filename, _) in &planned {
+            let orig = self.base_dir.join(filename);
+            if orig.exists() {
+                fs::copy(&orig, snapshot_dir.join(filename))?;
+                existed_originally.push((filename, true));
+            } else {
+                existed_originally.push((filename, false));
+            }
+        }
+
+        // 2) Stage all serialized files to temporary paths first
+        let mut staged: Vec<(&str, PathBuf)> = Vec::with_capacity(planned.len());
+        for (filename, content) in &planned {
+            let tmp = self
+                .base_dir
+                .join(format!("{}.restore.{}.tmp", filename, &token[..8]));
+            if let Err(e) = fs::write(&tmp, content) {
+                for (_, p) in &staged {
+                    let _ = fs::remove_file(p);
+                }
+                let _ = fs::remove_file(&tmp);
+                return Err(crate::error::AppError::Io(e));
+            }
+            staged.push((filename, tmp));
+        }
+
+        // 3) Commit staged files; if any step fails, roll back all previously committed files
+        //    and explicitly verify every rollback operation instead of swallowing errors.
+        let mut committed: Vec<&str> = Vec::new();
+        for (idx, (filename, tmp)) in staged.iter().enumerate() {
+            let dest = self.base_dir.join(filename);
+            if let Err(err) = replace_fn(tmp, &dest, idx) {
+                for (_, remaining_tmp) in &staged[idx..] {
+                    let _ = fs::remove_file(remaining_tmp);
+                }
+                let mut rollback_failures: Vec<String> = Vec::new();
+                for prev_name in committed.into_iter().rev() {
+                    let target = self.base_dir.join(prev_name);
+                    let had_orig = existed_originally
+                        .iter()
+                        .find(|(n, _)| *n == prev_name)
+                        .map(|(_, ex)| *ex)
+                        .unwrap_or(false);
+                    if let Err(rb_err) = rollback_fn(&snapshot_dir.join(prev_name), &target, had_orig) {
+                        rollback_failures.push(format!("{}: {}", prev_name, rb_err));
+                    }
+                }
+                if rollback_failures.is_empty() {
+                    return Err(crate::error::AppError::Other(format!(
+                        "Restore aborted on {} (original configuration restored from snapshot {}): {}",
+                        filename,
+                        snapshot_dir.display(),
+                        err
+                    )));
+                }
+                return Err(crate::error::AppError::Other(format!(
+                    "Restore aborted on {} ({}); CRITICAL: rollback failed for [{}]. Pre-restore snapshot remains preserved at '{}'.",
+                    filename,
+                    err,
+                    rollback_failures.join("; "),
+                    snapshot_dir.display()
+                )));
+            }
+            committed.push(filename);
+        }
+
+        Ok(snapshot_dir)
+    }
+
+    pub fn restore_all_configs_atomically(
+        &self,
+        groups: &[SessionGroup],
+        sessions: &[Session],
+        db_groups: &[DbGroup],
+        db_connections: &[DbConnection],
+        snippets: &[Snippet],
+        settings: &AppSettings,
+    ) -> AppResult<PathBuf> {
+        self.restore_all_configs_atomically_with(
+            groups,
+            sessions,
+            db_groups,
+            db_connections,
+            snippets,
+            settings,
+            |tmp, dest, _| fs::rename(tmp, dest),
+        )
+    }
 }

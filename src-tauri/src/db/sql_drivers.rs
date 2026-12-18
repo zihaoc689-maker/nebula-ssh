@@ -454,14 +454,161 @@ pub fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn is_select_like(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
+pub fn strip_leading_sql_comments(sql: &str) -> &str {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i < len && bytes[i] == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    &sql[i..]
+}
+
+fn contains_top_level_returning(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut paren_depth: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            } else if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < len && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if paren_depth == 0 && b.is_ascii_alphabetic() {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if sql[start..i].eq_ignore_ascii_case("RETURNING") {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn is_select_like(sql: &str) -> bool {
+    let trimmed = strip_leading_sql_comments(sql);
     let first = trimmed
-        .split_whitespace()
+        .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == ';')
         .next()
         .unwrap_or("")
         .to_ascii_uppercase();
-    matches!(
+    if matches!(
         first.as_str(),
         "SELECT"
             | "SHOW"
@@ -472,7 +619,10 @@ fn is_select_like(sql: &str) -> bool {
             | "WITH"
             | "VALUES"
             | "TABLE"
-    )
+    ) {
+        return true;
+    }
+    contains_top_level_returning(trimmed)
 }
 
 // ==================== MySQL / MariaDB ====================
@@ -648,7 +798,7 @@ pub async fn mysql_list_objects(
          FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME",
         quote_mysql_str(namespace)
     );
-    match pool.fetch_all(info_sql.as_str()).await {
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(info_sql)).fetch_all(pool).await {
         Ok(rows) => {
             let mut items = Vec::with_capacity(rows.len());
             for r in rows {
@@ -695,11 +845,12 @@ pub async fn mysql_list_objects(
         Err(_) => {
             // Fallback for MySQL-wire engines (e.g., older Doris / StarRocks / proxies)
             let show_sql = format!("SHOW FULL TABLES FROM {}", quote_mysql_ident(namespace));
-            let rows = match pool.fetch_all(show_sql.as_str()).await {
+            let rows = match sqlx::raw_sql(sqlx::AssertSqlSafe(show_sql)).fetch_all(pool).await {
                 Ok(r) => r,
                 Err(_) => {
                     let simple_sql = format!("SHOW TABLES FROM {}", quote_mysql_ident(namespace));
-                    pool.fetch_all(simple_sql.as_str())
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(simple_sql))
+                        .fetch_all(pool)
                         .await
                         .map_err(|e| AppError::Db(e.to_string()))?
                 }
@@ -748,7 +899,7 @@ pub async fn mysql_describe_object(
         quote_mysql_str(namespace),
         quote_mysql_str(object)
     );
-    match pool.fetch_all(info_sql.as_str()).await {
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(info_sql)).fetch_all(pool).await {
         Ok(rows) if !rows.is_empty() => {
             let mut cols = Vec::with_capacity(rows.len());
             for r in rows {
@@ -780,8 +931,8 @@ pub async fn mysql_describe_object(
                 quote_mysql_ident(namespace),
                 quote_mysql_ident(object)
             );
-            let rows = pool
-                .fetch_all(desc_sql.as_str())
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(desc_sql))
+                .fetch_all(pool)
                 .await
                 .map_err(|e| AppError::Db(e.to_string()))?;
             let mut cols = Vec::with_capacity(rows.len());
@@ -885,27 +1036,24 @@ pub(crate) fn mysql_cell_to_json(row: &MySqlRow, idx: usize) -> Value {
     Value::String(format!("<{}>", type_name))
 }
 
-pub async fn mysql_execute_query(
-    pool: &MySqlPool,
+pub async fn mysql_execute_query_on_conn(
+    conn: &mut sqlx::MySqlConnection,
     namespace: Option<&str>,
     sql: &str,
 ) -> AppResult<DbQueryResult> {
     let start = Instant::now();
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| AppError::Db(e.to_string()))?;
 
     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
         let use_sql = format!("USE {}", quote_mysql_ident(ns));
-        conn.execute(use_sql.as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(use_sql))
+            .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
     }
 
     if is_select_like(sql) {
-        let rows = (&mut *conn)
-            .fetch_all(sql)
+        let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         let columns: Vec<String> = rows
@@ -927,8 +1075,8 @@ pub async fn mysql_execute_query(
             total_rows: None,
         })
     } else {
-        let done = (&mut *conn)
-            .execute(sql)
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
         Ok(DbQueryResult {
@@ -941,6 +1089,18 @@ pub async fn mysql_execute_query(
             total_rows: None,
         })
     }
+}
+
+pub async fn mysql_execute_query(
+    pool: &MySqlPool,
+    namespace: Option<&str>,
+    sql: &str,
+) -> AppResult<DbQueryResult> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    mysql_execute_query_on_conn(&mut *conn, namespace, sql).await
 }
 
 // ==================== PostgreSQL ====================
@@ -1247,24 +1407,22 @@ pub(crate) fn pg_cell_to_json(row: &PgRow, idx: usize) -> Value {
     Value::String(format!("<{}>", type_name))
 }
 
-pub async fn pg_execute_query(
-    pool: &PgPool,
+pub async fn pg_execute_query_on_conn(
+    conn: &mut sqlx::PgConnection,
     namespace: Option<&str>,
     sql: &str,
 ) -> AppResult<DbQueryResult> {
     let start = Instant::now();
-    let mut conn = pool
-        .acquire()
-        .await
-        .map_err(|e| AppError::Db(e.to_string()))?;
 
     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
         let set_path = format!("SET search_path TO {}", quote_pg_ident(ns));
-        let _ = conn.execute(set_path.as_str()).await;
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(set_path))
+            .execute(&mut *conn)
+            .await;
     }
 
     if is_select_like(sql) {
-        let rows = sqlx::query(sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
@@ -1287,7 +1445,7 @@ pub async fn pg_execute_query(
             total_rows: None,
         })
     } else {
-        let done = sqlx::query(sql)
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Db(e.to_string()))?;
@@ -1301,6 +1459,18 @@ pub async fn pg_execute_query(
             total_rows: None,
         })
     }
+}
+
+pub async fn pg_execute_query(
+    pool: &PgPool,
+    namespace: Option<&str>,
+    sql: &str,
+) -> AppResult<DbQueryResult> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    pg_execute_query_on_conn(&mut *conn, namespace, sql).await
 }
 
 // ==================== SQLite ====================
@@ -1436,16 +1606,18 @@ pub async fn sqlite_execute_query(
 ) -> AppResult<DbQueryResult> {
     let start = Instant::now();
     let guard = conn.lock().await;
-    if is_select_like(sql) {
-        let mut stmt = guard
-            .prepare(sql)
-            .map_err(|e| AppError::Db(e.to_string()))?;
+    // Always prepare first and branch on stmt.column_count() so leading comments, WITH CTEs,
+    // PRAGMA, EXPLAIN, and INSERT/UPDATE/DELETE ... RETURNING execute exactly once without error.
+    let mut stmt = guard
+        .prepare(sql)
+        .map_err(|e| AppError::Db(e.to_string()))?;
+    let col_count = stmt.column_count();
+    if col_count > 0 {
         let columns: Vec<String> = stmt
             .column_names()
             .into_iter()
             .map(|s| s.to_string())
             .collect();
-        let col_count = columns.len();
         let mut rows_out = Vec::new();
         let mut rows = stmt.query([]).map_err(|e| AppError::Db(e.to_string()))?;
         while let Some(row) = rows.next().map_err(|e| AppError::Db(e.to_string()))? {
@@ -1483,8 +1655,8 @@ pub async fn sqlite_execute_query(
             total_rows: None,
         })
     } else {
-        let affected = guard
-            .execute(sql, [])
+        let affected = stmt
+            .execute([])
             .map_err(|e| AppError::Db(e.to_string()))? as u64;
         Ok(DbQueryResult {
             columns: vec![],
@@ -1718,6 +1890,7 @@ mod tests {
             ssl_mode,
             redis_db: 0,
             auth_source: None,
+            connection_uri: None,
             group_id: None,
             ssh_tunnel_session_id: None,
             environment: None,
@@ -1830,5 +2003,44 @@ mod tests {
     fn quotes_mysql_string_literals_safely() {
         assert_eq!(quote_mysql_str("doris_db"), "'doris_db'");
         assert_eq!(quote_mysql_str("a'b\\c"), "'a''b\\\\c'");
+    }
+
+    #[tokio::test]
+    async fn sqlite_executes_returning_and_leading_comments_once_without_error() {
+        let raw = rusqlite::Connection::open_in_memory().unwrap();
+        raw.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);")
+            .unwrap();
+        let conn = Arc::new(Mutex::new(raw));
+
+        // INSERT ... RETURNING should return the inserted row and execute exactly once
+        let ins = sqlite_execute_query(&conn, "INSERT INTO t (name) VALUES ('alice') RETURNING id, name")
+            .await
+            .expect("RETURNING must succeed");
+        assert_eq!(ins.columns, vec!["id", "name"]);
+        assert_eq!(ins.rows.len(), 1);
+        assert_eq!(ins.rows[0][0], json!(1));
+        assert_eq!(ins.rows[0][1], json!("alice"));
+
+        // Leading -- comment + /* block comment */ SELECT must return rows
+        let sel = sqlite_execute_query(
+            &conn,
+            "-- leading line comment\n/* block comment */\nSELECT COUNT(*) AS cnt FROM t",
+        )
+        .await
+        .expect("commented SELECT must succeed");
+        assert_eq!(sel.columns, vec!["cnt"]);
+        assert_eq!(sel.rows[0][0], json!(1));
+
+        // WITH CTE must return rows
+        let cte = sqlite_execute_query(&conn, "WITH x AS (SELECT name FROM t) SELECT * FROM x")
+            .await
+            .expect("WITH CTE must succeed");
+        assert_eq!(cte.rows.len(), 1);
+        assert_eq!(cte.rows[0][0], json!("alice"));
+
+        // Verify is_select_like handles leading comments and RETURNING
+        assert!(is_select_like("-- c\nSELECT 1"));
+        assert!(is_select_like("/* c */ INSERT INTO t VALUES (1) RETURNING id"));
+        assert!(!is_select_like("INSERT INTO t (name) VALUES ('RETURNING')"));
     }
 }

@@ -41,7 +41,7 @@ export const DbDumpModal: React.FC<DbDumpModalProps> = ({
     if (selected.length === 0) return;
     setDumping(true);
     try {
-      const sql = await api.dbDumpSql(
+      const result = await api.dbDumpSql(
         runtimeId,
         namespace,
         selected,
@@ -51,13 +51,23 @@ export const DbDumpModal: React.FC<DbDumpModalProps> = ({
       const defaultName = `${namespace || "dump"}-${new Date().toISOString().slice(0, 10)}.sql`;
       const savePath = await api.pickSavePath(t("db.dumpSqlTitle"), defaultName);
       if (savePath) {
-        await api.saveTextFile(savePath, sql);
-        pushToast("success", t("db.dumpSqlSuccess", { count: selected.length }), {
-          detail: savePath,
-          actionLabel: t("sidebar.openFileLocation"),
-          durationMs: 8000,
-          onClick: () => void api.revealInFolder(savePath),
-        });
+        await api.saveTextFile(savePath, result.sql);
+        const perTableSummary = result.tableStats
+          .slice(0, 6)
+          .map((s) => `${s.table}: ${s.rowsExported}`)
+          .join(" · ");
+        const extra =
+          result.tableStats.length > 6 ? ` (+${result.tableStats.length - 6})` : "";
+        pushToast(
+          "success",
+          `${t("db.dumpSqlSuccess", { count: result.tableStats.length })}（共 ${result.totalRows} 行）`,
+          {
+            detail: `${savePath}\n${perTableSummary}${extra}`,
+            actionLabel: t("sidebar.openFileLocation"),
+            durationMs: 9000,
+            onClick: () => void api.revealInFolder(savePath),
+          }
+        );
         onClose();
       }
     } catch (err) {

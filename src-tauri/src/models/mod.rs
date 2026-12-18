@@ -425,6 +425,19 @@ pub struct SftpEntry {
     pub modified_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTextFile {
+    pub content: String,
+    pub truncated: bool,
+    pub invalid_utf8: bool,
+    pub read_only: bool,
+    pub size_bytes: u64,
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TransferDirection {
@@ -610,6 +623,8 @@ pub struct DbConnection {
     #[serde(default)]
     pub auth_source: Option<String>,
     #[serde(default)]
+    pub connection_uri: Option<String>,
+    #[serde(default)]
     pub group_id: Option<String>,
     #[serde(default)]
     pub ssh_tunnel_session_id: Option<String>,
@@ -780,6 +795,22 @@ pub struct DbRoutineItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DbDumpTableStat {
+    pub table: String,
+    pub rows_exported: u64,
+    pub schema_exported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDumpResult {
+    pub sql: String,
+    pub table_stats: Vec<DbDumpTableStat>,
+    pub total_rows: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MongoIndexInfo {
     pub name: String,
     pub keys_json: String,
@@ -794,6 +825,23 @@ pub struct RedisKeyDetail {
     pub ttl_secs: i64,
     pub value: serde_json::Value,
     pub size_hint: Option<u64>,
+    #[serde(default)]
+    pub total_items: Option<u64>,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: u64,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisPrefixPreview {
+    pub prefix: String,
+    pub count: u64,
+    pub sample_keys: Vec<String>,
+    pub capped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -881,6 +929,25 @@ pub struct EncryptedBackupSummary {
     pub db_connections: usize,
     pub db_groups: usize,
     pub snippets: usize,
+    #[serde(default)]
+    pub snapshot_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirDownloadConflict {
+    pub remote_path: String,
+    pub local_path: String,
+    pub kind: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirDownloadConflictReport {
+    pub conflicts: Vec<DirDownloadConflict>,
+    pub total_files: u64,
+    pub total_dirs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -890,9 +957,22 @@ pub struct BatchExecResult {
     pub session_name: String,
     pub host: String,
     pub ok: bool,
+    /// Execution outcome status: "ok", "failed", or "unknown" (e.g. channel closed without exit status) (#6)
+    #[serde(default)]
+    pub status: String,
     pub exit_code: Option<u32>,
+    #[serde(default)]
+    pub exit_signal: Option<String>,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub stdout_dropped_bytes: u64,
+    #[serde(default)]
+    pub stderr_dropped_bytes: u64,
     pub duration_ms: u64,
     pub error: Option<String>,
 }
